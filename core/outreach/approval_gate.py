@@ -1259,13 +1259,51 @@ class HumanApprovalGate:
         operator_id: Optional[str] = None,
         owner_username: Optional[str] = None,
         tenant_id: Optional[str] = None,
+        is_admin: bool = False,
+        current_user: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        """Lists items held in the approval gate, filtered strictly by tenant."""
+        """Lists items held in the approval gate, reading live from MongoDB Atlas and merging with SQLite."""
         op_id = (operator_id or "").strip()
         owner = (owner_username or "").strip().lower()
         t_id = (tenant_id or "").strip()
+
+        mongo_items = []
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                user_ctx = current_user or {
+                    "role": "admin" if is_admin else "operator",
+                    "id": op_id,
+                    "tenant_id": t_id or op_id,
+                    "username": owner
+                }
+                mongo_items = mongo.find_outreach_items(
+                    current_user=user_ctx,
+                    operator_id=op_id if is_admin else None,
+                    status="PENDING_APPROVAL"
+                )
+        except Exception:
+            pass
+
         with self.db.get_connection() as conn:
-            if t_id:
+            if is_admin and not op_id:
+                rows = conn.execute("""
+                    SELECT id, lead_id, channel, recipient, company_name, subject,
+                           message_body, status, target_country, target_timezone,
+                           scheduled_for, operator_id, owner_username, created_at,
+                           COALESCE(industry_niche, 'Commercial Construction') as industry_niche,
+                           COALESCE(industry_niche, 'Commercial Construction') as niche,
+                           COALESCE(tenant_id, operator_id) as tenant_id
+                    FROM outreach_queue
+                    WHERE status = 'PENDING_APPROVAL' AND (
+                        tenant_id IN (?, 'admin', 'global', '') OR tenant_id IS NULL OR
+                        lower(owner_username) IN (?, 'admin', '') OR owner_username IS NULL OR
+                        operator_id IN (?, 'admin', 'global', '') OR operator_id IS NULL
+                    )
+                    ORDER BY created_at DESC
+                """, (t_id, owner or "admin", op_id or "admin")).fetchall()
+            elif t_id:
                 rows = conn.execute("""
                     SELECT id, lead_id, channel, recipient, company_name, subject,
                            message_body, status, target_country, target_timezone,
@@ -1301,20 +1339,71 @@ class HumanApprovalGate:
                     WHERE status = 'PENDING_APPROVAL'
                     ORDER BY created_at DESC
                 """).fetchall()
-            return [dict(r) for r in rows]
+
+            sql_items = [dict(r) for r in rows]
+
+        items_by_id = {}
+        for mi in mongo_items:
+            m_id = mi.get("id") or mi.get("queue_id")
+            items_by_id[m_id] = mi
+
+        for si in sql_items:
+            s_id = si.get("id") or si.get("queue_id")
+            if s_id not in items_by_id:
+                items_by_id[s_id] = si
+
+        return list(items_by_id.values())
 
     def get_all_queue_items(
         self,
         operator_id: Optional[str] = None,
         owner_username: Optional[str] = None,
         tenant_id: Optional[str] = None,
+        is_admin: bool = False,
+        current_user: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        """Returns full queue items, filtered strictly by tenant."""
+        """Returns full queue items, reading live from MongoDB Atlas and merging with SQLite."""
         op_id = (operator_id or "").strip()
         owner = (owner_username or "").strip().lower()
         t_id = (tenant_id or "").strip()
+
+        mongo_items = []
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                user_ctx = current_user or {
+                    "role": "admin" if is_admin else "operator",
+                    "id": op_id,
+                    "tenant_id": t_id or op_id,
+                    "username": owner
+                }
+                mongo_items = mongo.find_outreach_items(
+                    current_user=user_ctx,
+                    operator_id=op_id if is_admin else None
+                )
+        except Exception:
+            pass
+
         with self.db.get_connection() as conn:
-            if t_id:
+            if is_admin and not op_id:
+                rows = conn.execute("""
+                    SELECT id, lead_id, channel, recipient, company_name, subject,
+                           message_body, status, target_country, scheduled_for,
+                           approved_by, sent_at, mailbox_used, operator_id, owner_username,
+                           opened_at, bounced_at, bounce_reason, created_at,
+                           COALESCE(industry_niche, 'Commercial Construction') as industry_niche,
+                           COALESCE(industry_niche, 'Commercial Construction') as niche,
+                           COALESCE(tenant_id, operator_id) as tenant_id
+                    FROM outreach_queue
+                    WHERE (
+                        tenant_id IN (?, 'admin', 'global', '') OR tenant_id IS NULL OR
+                        lower(owner_username) IN (?, 'admin', '') OR owner_username IS NULL OR
+                        operator_id IN (?, 'admin', 'global', '') OR operator_id IS NULL
+                    )
+                    ORDER BY created_at DESC
+                """, (t_id, owner or "admin", op_id or "admin")).fetchall()
+            elif t_id:
                 rows = conn.execute("""
                     SELECT id, lead_id, channel, recipient, company_name, subject,
                            message_body, status, target_country, scheduled_for,
@@ -1352,7 +1441,20 @@ class HumanApprovalGate:
                     FROM outreach_queue
                     ORDER BY created_at DESC
                 """).fetchall()
-            return [dict(r) for r in rows]
+
+            sql_items = [dict(r) for r in rows]
+
+        items_by_id = {}
+        for mi in mongo_items:
+            m_id = mi.get("id") or mi.get("queue_id")
+            items_by_id[m_id] = mi
+
+        for si in sql_items:
+            s_id = si.get("id") or si.get("queue_id")
+            if s_id not in items_by_id:
+                items_by_id[s_id] = si
+
+        return list(items_by_id.values())
 
     def unblock_lead(
         self,

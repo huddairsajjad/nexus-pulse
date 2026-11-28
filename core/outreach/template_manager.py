@@ -95,8 +95,14 @@ class TemplateManager:
         operator_id: Optional[str] = None,
         owner_username: Optional[str] = None,
         tenant_id: Optional[str] = None,
+        is_admin: bool = False,
+        current_user: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        """Lists custom templates for an operator/user or global templates with strict tenant_id isolation."""
+        """
+        Lists custom templates for an operator/user or global templates with strict tenant_id isolation.
+        Reads live from MongoDB Atlas first across Railway container redeployments,
+        merging with SQLite local cache so all templates persist and remain visible.
+        """
         owner = (owner_username or "").strip().lower()
         t_id = (tenant_id or "").strip()
         if not owner and operator_id:
@@ -108,8 +114,39 @@ class TemplateManager:
             except Exception:
                 pass
         op_id = (operator_id or "").strip()
+
+        mongo_templates = []
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                user_ctx = current_user or {
+                    "role": "admin" if is_admin else "operator",
+                    "id": op_id,
+                    "tenant_id": t_id or op_id,
+                    "username": owner
+                }
+                mongo_templates = mongo.find_templates(
+                    current_user=user_ctx,
+                    operator_id=op_id if is_admin else None
+                )
+        except Exception:
+            pass
+
         with self.db.get_connection() as conn:
-            if t_id:
+            if is_admin and not op_id:
+                rows = conn.execute("""
+                    SELECT id, operator_id, owner_username, title, niche, subject_template, body_template,
+                           is_default, created_at, updated_at, COALESCE(tenant_id, operator_id) as tenant_id
+                    FROM service_templates
+                    WHERE (
+                        tenant_id IN (?, 'admin', 'global', '') OR tenant_id IS NULL OR
+                        lower(owner_username) IN (?, 'admin', '') OR owner_username IS NULL OR
+                        operator_id IN (?, 'admin', 'global', '') OR operator_id IS NULL
+                    )
+                    ORDER BY is_default DESC, title ASC
+                """, (t_id or "admin", owner or "admin", op_id or "admin")).fetchall()
+            elif t_id:
                 rows = conn.execute("""
                     SELECT id, operator_id, owner_username, title, niche, subject_template, body_template,
                            is_default, created_at, updated_at, COALESCE(tenant_id, operator_id) as tenant_id
@@ -148,7 +185,53 @@ class TemplateManager:
                     FROM service_templates
                     ORDER BY operator_id ASC, is_default DESC, title ASC
                 """).fetchall()
-            return [dict(r) for r in rows]
+
+            sql_templates = [dict(r) for r in rows]
+
+            # Sync any MongoDB templates into SQLite if missing
+            now_str = datetime.now(timezone.utc).isoformat()
+            for tpl in mongo_templates:
+                t_id_val = tpl.get("id")
+                t_title = tpl.get("title", "")
+                if not any(st["id"] == t_id_val or st["title"] == t_title for st in sql_templates):
+                    try:
+                        conn.execute("""
+                            INSERT OR REPLACE INTO service_templates (
+                                id, operator_id, owner_username, tenant_id, title, niche,
+                                subject_template, body_template, is_default, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, (
+                            t_id_val, tpl.get("operator_id", op_id), tpl.get("owner_username", owner),
+                            tpl.get("tenant_id", t_id or op_id), t_title,
+                            tpl.get("niche", "Commercial Construction"),
+                            tpl.get("subject_template", ""), tpl.get("body_template", ""),
+                            1 if tpl.get("is_default") else 0,
+                            tpl.get("created_at", now_str), tpl.get("updated_at", now_str)
+                        ))
+                        conn.commit()
+                    except Exception:
+                        pass
+
+        tpl_by_key = {}
+        for mt in mongo_templates:
+            tpl_by_key[mt["id"]] = mt
+            tpl_by_key[mt["title"]] = mt
+
+        for st in sql_templates:
+            s_id = st["id"]
+            s_title = st["title"]
+            if s_id not in tpl_by_key and s_title not in tpl_by_key:
+                tpl_by_key[s_id] = st
+
+        final_tpl = []
+        seen = set()
+        for t in list(tpl_by_key.values()):
+            k = t.get("id") or t.get("title")
+            if k not in seen:
+                seen.add(k)
+                final_tpl.append(t)
+
+        return sorted(final_tpl, key=lambda x: (not x.get("is_default", 0), x.get("title", "")))
 
     def get_template(self, template_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Retrieves a single template by ID, optionally verifying tenant_id."""

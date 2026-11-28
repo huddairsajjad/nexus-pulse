@@ -45,6 +45,10 @@ class InboxRotator:
         preventing workflow interruption.
         Supports strict multi-tenant tenant_id, operator and user isolation.
         """
+        t_id = (tenant_id or "").strip()
+        owner = (owner_username or "").strip().lower()
+        op_id = (operator_id or "").strip()
+
         with self.db.get_connection() as conn:
             self._reset_quotas_if_new_day(conn)
 
@@ -58,9 +62,6 @@ class InboxRotator:
                 WHERE is_active = 1 AND sent_today < daily_limit
             """
             params: List[Any] = []
-            t_id = (tenant_id or "").strip()
-            owner = (owner_username or "").strip().lower()
-            op_id = (operator_id or "").strip()
             if t_id or owner or op_id:
                 query += " AND (tenant_id = ? OR lower(owner_username) = ? OR operator_id = ?)"
                 params.extend([t_id or op_id, owner or t_id, op_id or t_id])
@@ -70,6 +71,48 @@ class InboxRotator:
 
             if row:
                 return dict(row)
+
+            # If not found in SQLite, check MongoDB Atlas directly and sync to SQLite
+            try:
+                from database.mongo_engine import get_mongo_engine
+                mongo = get_mongo_engine()
+                if mongo and mongo.db is not None:
+                    user_ctx = {
+                        "role": "admin" if (owner == "admin" or op_id == "admin") else "operator",
+                        "id": op_id,
+                        "tenant_id": t_id or op_id,
+                        "username": owner
+                    }
+                    m_mailboxes = mongo.find_mailboxes(current_user=user_ctx, operator_id=op_id if op_id else None)
+                    for mb in m_mailboxes:
+                        if mb.get("is_active", 1) and mb.get("sent_today", 0) < mb.get("daily_limit", 45):
+                            # Sync this mailbox to SQLite
+                            today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                            conn.execute("""
+                                INSERT OR REPLACE INTO mailbox_rotator (
+                                    id, email_address, display_name, domain, daily_limit, sent_today,
+                                    last_reset_date, is_active, operator_id, owner_username, tenant_id,
+                                    smtp_host, smtp_port, smtp_username, smtp_password,
+                                    imap_host, imap_port, imap_username, imap_password, webhook_url
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """, (
+                                mb["id"], mb["email_address"], mb.get("display_name", mb["email_address"]),
+                                mb.get("domain", mb["email_address"].split("@")[-1]),
+                                int(mb.get("daily_limit", 45)), int(mb.get("sent_today", 0)),
+                                today_str, int(mb.get("is_active", 1)),
+                                mb.get("operator_id", op_id), mb.get("owner_username", owner),
+                                mb.get("tenant_id", t_id or op_id),
+                                mb.get("smtp_host", ""), int(mb.get("smtp_port", 587)),
+                                mb.get("smtp_username", ""), mb.get("smtp_password", ""),
+                                mb.get("imap_host", ""), int(mb.get("imap_port", 993)),
+                                mb.get("imap_username", ""), mb.get("imap_password", ""),
+                                mb.get("webhook_url", "")
+                            ))
+                            conn.commit()
+                            return mb
+            except Exception:
+                pass
+
             return None
 
     def record_email_dispatched(
@@ -154,11 +197,37 @@ class InboxRotator:
         operator_id: Optional[str] = None,
         owner_username: Optional[str] = None,
         tenant_id: Optional[str] = None,
+        is_admin: bool = False,
+        current_user: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Returns live statistics across enrolled sending inboxes.
+        Reads live from MongoDB Atlas first across Railway container redeployments,
+        merging with SQLite local cache so all mailboxes persist and remain visible.
         Strictly filters by tenant_id / owner_username / operator_id for total multi-tenant isolation.
         """
+        t_id = (tenant_id or "").strip()
+        owner = (owner_username or "").strip().lower()
+        op_id = (operator_id or "").strip()
+
+        mongo_mailboxes = []
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                user_ctx = current_user or {
+                    "role": "admin" if is_admin else "operator",
+                    "id": op_id,
+                    "tenant_id": t_id or op_id,
+                    "username": owner
+                }
+                mongo_mailboxes = mongo.find_mailboxes(
+                    current_user=user_ctx,
+                    operator_id=op_id if is_admin else None
+                )
+        except Exception:
+            pass
+
         with self.db.get_connection() as conn:
             self._reset_quotas_if_new_day(conn)
 
@@ -179,16 +248,77 @@ class InboxRotator:
                 FROM mailbox_rotator
             """
             params: List[Any] = []
-            t_id = (tenant_id or "").strip()
-            owner = (owner_username or "").strip().lower()
-            op_id = (operator_id or "").strip()
-            if t_id or owner or op_id:
-                query += " WHERE (tenant_id = ? OR lower(owner_username) = ? OR operator_id = ?)"
+            if is_admin and not op_id:
+                query += """ WHERE (
+                    tenant_id IN (?, 'admin', 'global', '') OR tenant_id IS NULL OR
+                    lower(owner_username) IN (?, 'admin', '') OR owner_username IS NULL OR
+                    operator_id IN (?, 'admin', 'global', '') OR operator_id IS NULL
+                )"""
+                params.extend([t_id or "admin", owner or "admin", op_id or "admin"])
+            elif t_id or owner or op_id:
+                query += " WHERE (tenant_id = ? OR lower(owner_username) = ? OR operator_id = ? OR operator_id = 'global' OR tenant_id = 'global')"
                 params.extend([t_id or op_id, owner or t_id, op_id or t_id])
 
             query += " ORDER BY domain ASC, email_address ASC"
             rows = conn.execute(query, params).fetchall()
-            return [dict(r) for r in rows]
+            sql_mailboxes = [dict(r) for r in rows]
+
+            # Sync any MongoDB mailboxes into SQLite if missing
+            today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            for mb in mongo_mailboxes:
+                mb_id = mb.get("id") or mb.get("mailbox_id")
+                mb_email = (mb.get("email_address") or "").strip().lower()
+                if not any(smb["id"] == mb_id or smb["email_address"].lower() == mb_email for smb in sql_mailboxes):
+                    try:
+                        conn.execute("""
+                            INSERT OR REPLACE INTO mailbox_rotator (
+                                id, email_address, display_name, domain, daily_limit, sent_today,
+                                last_reset_date, is_active, operator_id, owner_username, tenant_id,
+                                smtp_host, smtp_port, smtp_username, smtp_password,
+                                imap_host, imap_port, imap_username, imap_password, webhook_url
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, (
+                            mb_id, mb_email, mb.get("display_name", mb_email.split("@")[0]),
+                            mb.get("domain", mb_email.split("@")[-1]),
+                            int(mb.get("daily_limit", 45)), int(mb.get("sent_today", 0)),
+                            today_str, int(mb.get("is_active", 1)),
+                            mb.get("operator_id", op_id), mb.get("owner_username", owner),
+                            mb.get("tenant_id", t_id or op_id),
+                            mb.get("smtp_host", ""), int(mb.get("smtp_port", 587)),
+                            mb.get("smtp_username", ""), mb.get("smtp_password", ""),
+                            mb.get("imap_host", ""), int(mb.get("imap_port", 993)),
+                            mb.get("imap_username", ""), mb.get("imap_password", ""),
+                            mb.get("webhook_url", "")
+                        ))
+                        conn.commit()
+                    except Exception:
+                        pass
+
+        mb_by_key = {}
+        for mmb in mongo_mailboxes:
+            m_id = mmb.get("id") or mmb.get("mailbox_id")
+            mb_by_key[m_id] = mmb
+            mb_by_key[mmb["email_address"].lower()] = mmb
+
+        for smb in sql_mailboxes:
+            s_id = smb["id"]
+            s_email = smb["email_address"].lower()
+            if s_id in mb_by_key:
+                mb_by_key[s_id].update(smb)
+            elif s_email in mb_by_key:
+                mb_by_key[s_email].update(smb)
+            else:
+                mb_by_key[s_id] = smb
+
+        final_mb = []
+        seen = set()
+        for mb in list(mb_by_key.values()):
+            k = mb.get("id") or mb.get("email_address")
+            if k not in seen:
+                seen.add(k)
+                final_mb.append(mb)
+
+        return sorted(final_mb, key=lambda x: (x.get("domain", ""), x.get("email_address", "")))
 
     def enroll_mailbox(
         self,
@@ -248,8 +378,9 @@ class InboxRotator:
             mongo = get_mongo_engine()
             if mongo and mongo.db is not None:
                 mongo.db.mailboxes.update_one(
-                    {"mailbox_id": mb_id},
+                    {"$or": [{"mailbox_id": mb_id}, {"id": mb_id}]},
                     {"$set": {
+                        "id": mb_id,
                         "mailbox_id": mb_id,
                         "tenant_id": t_id,
                         "email_address": email,

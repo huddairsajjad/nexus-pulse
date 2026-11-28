@@ -1056,17 +1056,74 @@ class UserManager:
     # REQUIREMENT 2: Role-Based User Management Portal
     # -------------------------------------------------------------
     def get_all_operators(self) -> List[Dict[str, Any]]:
-        """Lists all operator accounts with security and device lock telemetry."""
+        """
+        Lists all user/operator accounts with security and device lock telemetry.
+        Reads live from MongoDB Atlas first across Railway container redeployments,
+        merging with SQLite local cache so all accounts persist and remain visible.
+        """
+        mongo_users = []
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                mongo_users = mongo.find_all_users(is_admin=True)
+        except Exception:
+            pass
+
         with self.db.get_connection() as conn:
             rows = conn.execute("""
                 SELECT id, username, role, full_name, email, is_active,
                        device_lock_id, device_lock_enabled, expiry_date,
                        daily_scrape_quota, daily_send_quota, license_key,
-                       created_at, last_login, last_login_device
+                       created_at, last_login, last_login_device,
+                       COALESCE(tenant_id, id) as tenant_id
                 FROM users
                 ORDER BY role ASC, created_at DESC
             """).fetchall()
-            return [dict(r) for r in rows]
+            sql_users = [dict(r) for r in rows]
+
+            # Sync any MongoDB users into SQLite if not present
+            for mu in mongo_users:
+                if not any(su["id"] == mu["id"] or su["username"].lower() == mu["username"].lower() for su in sql_users):
+                    try:
+                        conn.execute("""
+                            INSERT OR REPLACE INTO users (
+                                id, tenant_id, username, role, full_name, email,
+                                is_active, device_lock_id, device_lock_enabled, expiry_date,
+                                daily_scrape_quota, daily_send_quota, license_key
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, (
+                            mu["id"], mu.get("tenant_id") or mu["id"], mu["username"],
+                            mu.get("role", "operator"), mu.get("full_name", mu["username"]),
+                            mu.get("email", ""), int(mu.get("is_active", 1)),
+                            mu.get("device_lock_id"), int(mu.get("device_lock_enabled", 1)),
+                            mu.get("expiry_date", "2099-12-31 23:59:59"),
+                            int(mu.get("daily_scrape_quota", 200)), int(mu.get("daily_send_quota", 50)),
+                            mu.get("license_key", "")
+                        ))
+                        conn.commit()
+                    except Exception:
+                        pass
+
+        users_by_id = {}
+        for mu in mongo_users:
+            users_by_id[mu["id"]] = mu
+            users_by_id[mu["username"].lower()] = mu
+
+        for su in sql_users:
+            if su["id"] not in users_by_id and su["username"].lower() not in users_by_id:
+                users_by_id[su["id"]] = su
+
+        # Dedup by id
+        final_list = []
+        seen_ids = set()
+        for u in list(users_by_id.values()):
+            uid = u.get("id") or u.get("username")
+            if uid not in seen_ids:
+                seen_ids.add(uid)
+                final_list.append(u)
+
+        return sorted(final_list, key=lambda x: (x.get("role", "operator") != "admin", x.get("created_at", "")))
 
     # Alias for backwards compatibility
     list_all_operators = get_all_operators

@@ -81,6 +81,8 @@ async def lifespan(app: FastAPI):
         if mongo and mongo.db is not None:
             safe_target = mongo.uri.split("@")[-1] if mongo.uri and "@" in mongo.uri else "persistent"
             print(f"  MongoDB Engine  : CONNECTED ({safe_target}/{mongo.db.name})")
+            synced_records = mongo.sync_from_mongo_to_sqlite()
+            print(f"  MongoDB Cache   : SYNCED to local SQLite ({synced_records})")
     except Exception as me:
         if not is_test_env:
             raise

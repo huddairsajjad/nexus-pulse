@@ -690,10 +690,17 @@ def delete_blacklist_rule(rule_id: str, admin_user: Dict[str, Any] = Depends(req
 def list_service_templates(current_user: Dict[str, Any] = Depends(get_current_user)):
     """Lists proposal templates belonging to the current tenant."""
     mgr = get_template_manager()
+    is_admin = current_user.get("role") == "admin"
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
     op_id = current_user["id"] if current_user.get("role") == "operator" else None
     owner_u = (current_user.get("username") or "").strip().lower()
-    return mgr.get_templates(operator_id=op_id, owner_username=owner_u, tenant_id=tenant_id)
+    return mgr.get_templates(
+        operator_id=op_id,
+        owner_username=owner_u,
+        tenant_id=tenant_id,
+        is_admin=is_admin,
+        current_user=current_user
+    )
 
 
 @router.post("/templates")
@@ -958,6 +965,8 @@ def get_kanban_leads(
     """
     Returns pipeline leads grouped by lifecycle status.
     Enforces multi-tenant data isolation: operators and admin view their own leads.
+    Reads live from MongoDB Atlas first across Railway container redeployments,
+    merging with SQLite local cache so existing records persist and remain visible.
     """
     db = get_db_engine()
     owner_u = (current_user.get("username") or "").strip().lower()
@@ -965,6 +974,17 @@ def get_kanban_leads(
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
     is_admin = current_user.get("role") == "admin"
 
+    # 1. Query persistent MongoDB Atlas first
+    mongo_items = []
+    try:
+        from database.mongo_engine import get_mongo_engine
+        mongo = get_mongo_engine()
+        if mongo and mongo.db is not None:
+            mongo_items = mongo.find_outreach_items(current_user=current_user, operator_id=operator_id)
+    except Exception as me:
+        logger.warning(f"[KANBAN] MongoDB query notice: {me}")
+
+    # 2. Query local SQLite
     with db.get_connection() as conn:
         if is_admin and operator_id:
             rows = conn.execute("""
@@ -989,7 +1009,11 @@ def get_kanban_leads(
                        COALESCE(industry_niche, 'Commercial Construction') as niche,
                        COALESCE(tenant_id, operator_id) as tenant_id
                 FROM outreach_queue
-                WHERE (tenant_id = ? OR lower(owner_username) = ? OR operator_id = ? OR owner_username = '' OR owner_username IS NULL)
+                WHERE (
+                    tenant_id IN (?, 'admin', 'global', '') OR tenant_id IS NULL OR
+                    lower(owner_username) IN (?, 'admin', '') OR owner_username IS NULL OR
+                    operator_id IN (?, 'admin', 'global', '') OR operator_id IS NULL
+                )
                 ORDER BY created_at DESC
             """, (tenant_id, owner_u, op_id)).fetchall()
         else:
@@ -1006,7 +1030,20 @@ def get_kanban_leads(
                 ORDER BY created_at DESC
             """, (tenant_id, owner_u, op_id)).fetchall()
 
-        items = [dict(r) for r in rows]
+        sql_items = [dict(r) for r in rows]
+
+        # 3. Merge MongoDB items and SQLite items by ID
+        items_by_id = {}
+        for m_item in mongo_items:
+            m_id = m_item.get("id") or m_item.get("queue_id")
+            items_by_id[m_id] = m_item
+
+        for s_item in sql_items:
+            s_id = s_item.get("id") or s_item.get("queue_id")
+            if s_id not in items_by_id:
+                items_by_id[s_id] = s_item
+
+        items = list(items_by_id.values())
 
         # Fetch tech stack and priority details from vault_leads if available
         lead_ids = [item["lead_id"] for item in items if item.get("lead_id")]
@@ -1037,9 +1074,9 @@ def get_kanban_leads(
                 item["priority_score"] = lead_meta_map[lid]["priority_score"]
                 item["tech_stack"] = lead_meta_map[lid]["tech_stack"]
             else:
-                item["quality_tag"] = "TIER-1-ESTIMATING"
-                item["priority_score"] = 85
-                item["tech_stack"] = []
+                item.setdefault("quality_tag", "TIER-1-ESTIMATING")
+                item.setdefault("priority_score", 85)
+                item.setdefault("tech_stack", [])
 
         return items
 
@@ -1051,10 +1088,17 @@ def get_kanban_leads(
 def get_pending_outreach_approvals(current_user: Dict[str, Any] = Depends(get_current_user)):
     """Lists items held in the mandatory approval gate for this tenant."""
     gate = get_approval_gate()
+    is_admin = current_user.get("role") == "admin"
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
     op_id = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
-    return gate.get_pending_approvals(operator_id=op_id, owner_username=owner_u, tenant_id=tenant_id)
+    return gate.get_pending_approvals(
+        operator_id=op_id,
+        owner_username=owner_u,
+        tenant_id=tenant_id,
+        is_admin=is_admin,
+        current_user=current_user
+    )
 
 
 @router.post("/outreach/approve")
@@ -1416,10 +1460,17 @@ def get_target_timezone_preview(
 def list_enrolled_mailboxes(current_user: Dict[str, Any] = Depends(get_current_user)):
     """Returns sending mailboxes. Strictly scoped per user workspace."""
     rotator = get_inbox_rotator()
+    is_admin = current_user.get("role") == "admin"
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
     target_op = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
-    return rotator.get_all_mailboxes_status(operator_id=target_op, owner_username=owner_u, tenant_id=tenant_id)
+    return rotator.get_all_mailboxes_status(
+        operator_id=target_op,
+        owner_username=owner_u,
+        tenant_id=tenant_id,
+        is_admin=is_admin,
+        current_user=current_user
+    )
 
 
 @router.post("/mailboxes")
@@ -1521,7 +1572,10 @@ def update_mailbox(mailbox_id: str, req: MailboxUpdateRequest, current_user: Dic
         try:
             from database.mongo_engine import get_mongo_engine
             mongo = get_mongo_engine()
-            mongo.db["mailboxes"].update_one({"id": mailbox_id}, {"$set": mongo_updates})
+            mongo.db["mailboxes"].update_one(
+                {"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]},
+                {"$set": mongo_updates}
+            )
         except Exception:
             pass
 
@@ -1550,7 +1604,7 @@ def delete_mailbox(mailbox_id: str, current_user: Dict[str, Any] = Depends(get_c
     try:
         from database.mongo_engine import get_mongo_engine
         mongo = get_mongo_engine()
-        mongo.db["mailboxes"].delete_one({"id": mailbox_id})
+        mongo.db["mailboxes"].delete_one({"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]})
     except Exception:
         pass
 

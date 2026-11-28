@@ -294,6 +294,80 @@ class MongoDatabaseEngine:
         return found is not None
 
     @staticmethod
+    def build_scope_filter(
+        current_user: Optional[Dict[str, Any]] = None,
+        operator_id: Optional[str] = None,
+        allow_global: bool = False
+    ) -> Dict[str, Any]:
+        """
+        Builds a comprehensive MongoDB query filter respecting Admin vs Operator roles.
+        - If current_user is Admin:
+          * If operator_id is specified: filters to that operator's data.
+          * If operator_id is NOT specified: returns admin data + legacy unassigned records
+            (where tenant_id, operator_id, or owner_username is 'admin', 'h.huddair', '', None, or missing).
+        - If current_user is Operator:
+          * Strictly scopes to operator's tenant_id, operator_id, user_id, or owner_username.
+          * If allow_global is True (e.g. for templates or mailboxes), also permits global/system entries.
+        """
+        if not current_user:
+            return {}
+
+        role = (current_user.get("role") or "operator").strip().lower()
+        u_name = (current_user.get("username") or "").strip().lower()
+        u_id = str(current_user.get("id") or "").strip()
+        t_id = str(current_user.get("tenant_id") or "").strip()
+        is_admin = (role == "admin" or u_name in ("admin", "h.huddair"))
+
+        if is_admin:
+            if operator_id and operator_id.strip():
+                op = operator_id.strip()
+                return {
+                    "$or": [
+                        {"operator_id": op},
+                        {"owner_username": op.lower()},
+                        {"tenant_id": op},
+                        {"user_id": op},
+                        {"owner_id": op}
+                    ]
+                }
+            # Admin broad scope: admin's own data + legacy/unassigned records
+            admin_identities = [k for k in [u_id, t_id, u_name, "admin", "h.huddair", "global", "", None] if k is not None]
+            clauses = [
+                {"tenant_id": {"$in": admin_identities}},
+                {"operator_id": {"$in": admin_identities}},
+                {"owner_username": {"$in": admin_identities}},
+                {"tenant_id": {"$exists": False}},
+                {"operator_id": {"$exists": False}},
+                {"owner_username": {"$exists": False}}
+            ]
+            if allow_global:
+                clauses.extend([
+                    {"operator_id": "global"},
+                    {"tenant_id": "global"},
+                    {"is_default": True},
+                    {"is_default": 1}
+                ])
+            return {"$or": clauses}
+        else:
+            # Regular operator: strict isolation!
+            op_identities = [k for k in [t_id, u_id, u_name] if k]
+            clauses = [
+                {"tenant_id": {"$in": op_identities}},
+                {"operator_id": {"$in": op_identities}},
+                {"owner_username": u_name},
+                {"user_id": {"$in": op_identities}},
+                {"owner_id": {"$in": op_identities}}
+            ]
+            if allow_global:
+                clauses.extend([
+                    {"operator_id": "global"},
+                    {"tenant_id": "global"},
+                    {"is_default": True},
+                    {"is_default": 1}
+                ])
+            return {"$or": clauses}
+
+    @staticmethod
     def _build_tenant_filter(
         owner_username: Optional[str] = None,
         operator_id: Optional[str] = None,
@@ -922,11 +996,439 @@ class MongoDatabaseEngine:
         )
         return res.modified_count > 0
 
+    def sync_from_mongo_to_sqlite(self) -> Dict[str, int]:
+        """
+        Synchronizes all persistent data from MongoDB Atlas collections
+        (users, mailboxes, service_templates, outreach, leads) into local SQLite.
+        Never drops or wipes collections so existing records in MongoDB Atlas
+        are immediately visible across Railway container restarts and redeployments.
+        """
+        self._ensure_connected()
+        synced_counts = {"users": 0, "mailboxes": 0, "service_templates": 0, "outreach": 0, "leads": 0}
+        if self.db is None:
+            return synced_counts
+
+        try:
+            from database.db_engine import get_db_engine
+            db = get_db_engine()
+        except Exception as e:
+            logger.warning(f"[MONGO SYNC] Could not load db_engine: {e}")
+            return synced_counts
+
+        with db.get_connection() as conn:
+            # 1. Sync users
+            try:
+                user_docs = list(self.db.users.find({}))
+                for u in user_docs:
+                    u_id = u.get("id") or str(u.get("_id"))
+                    u_tenant = u.get("tenant_id") or u_id
+                    u_user = (u.get("username") or "").strip().lower()
+                    if not u_user:
+                        continue
+                    u_pass = u.get("password_hash") or ""
+                    u_role = u.get("role", "operator")
+                    u_name = u.get("full_name", u_user)
+                    u_email = u.get("email", f"{u_user}@nexus-pulse.io")
+                    u_act = int(u.get("is_active", 1))
+                    u_dev = u.get("device_lock_id")
+                    u_dev_en = int(u.get("device_lock_enabled", 1))
+                    u_exp = u.get("expiry_date", "2099-12-31 23:59:59")
+                    u_scrape = int(u.get("daily_scrape_quota", 5000 if u_role == "admin" else 200))
+                    u_send = int(u.get("daily_send_quota", 1000 if u_role == "admin" else 50))
+                    u_lic = u.get("license_key", "")
+                    u_trial = u.get("trial_status", "active")
+                    u_sub = u.get("subscription_status", "none")
+
+                    conn.execute("""
+                        INSERT OR REPLACE INTO users (
+                            id, tenant_id, username, password_hash, role, full_name, email,
+                            is_active, device_lock_id, device_lock_enabled, expiry_date,
+                            daily_scrape_quota, daily_send_quota, license_key, trial_status, subscription_status
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (u_id, u_tenant, u_user, u_pass, u_role, u_name, u_email, u_act, u_dev, u_dev_en, u_exp, u_scrape, u_send, u_lic, u_trial, u_sub))
+                    synced_counts["users"] += 1
+            except Exception as ex:
+                logger.warning(f"[MONGO SYNC] Error syncing users: {ex}")
+
+            # 2. Sync mailboxes
+            try:
+                today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                mb_docs = list(self.db.mailboxes.find({}))
+                for mb in mb_docs:
+                    mb_id = mb.get("id") or mb.get("mailbox_id") or str(mb.get("_id"))
+                    mb_email = (mb.get("email_address") or "").strip().lower()
+                    if not mb_email:
+                        continue
+                    mb_name = mb.get("display_name", mb_email.split("@")[0])
+                    mb_dom = mb.get("domain") or mb_email.split("@")[-1]
+                    mb_limit = int(mb.get("daily_limit", 45))
+                    mb_sent = int(mb.get("sent_today", 0))
+                    mb_reset = mb.get("last_reset_date", today_str)
+                    mb_act = int(mb.get("is_active", 1))
+                    mb_op = mb.get("operator_id") or ""
+                    mb_owner = (mb.get("owner_username") or "").strip().lower()
+                    mb_tenant = mb.get("tenant_id") or mb_op or mb_owner
+                    mb_shost = mb.get("smtp_host", "")
+                    mb_sport = int(mb.get("smtp_port", 587))
+                    mb_suser = mb.get("smtp_username", "")
+                    mb_spass = mb.get("smtp_password", "")
+                    mb_ihost = mb.get("imap_host", "")
+                    mb_iport = int(mb.get("imap_port", 993))
+                    mb_iuser = mb.get("imap_username", "")
+                    mb_ipass = mb.get("imap_password", "")
+                    mb_hook = mb.get("webhook_url", "")
+
+                    conn.execute("""
+                        INSERT OR REPLACE INTO mailbox_rotator (
+                            id, email_address, display_name, domain, daily_limit, sent_today,
+                            last_reset_date, is_active, operator_id, owner_username, tenant_id,
+                            smtp_host, smtp_port, smtp_username, smtp_password,
+                            imap_host, imap_port, imap_username, imap_password, webhook_url
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (mb_id, mb_email, mb_name, mb_dom, mb_limit, mb_sent, mb_reset, mb_act, mb_op, mb_owner, mb_tenant,
+                          mb_shost, mb_sport, mb_suser, mb_spass, mb_ihost, mb_iport, mb_iuser, mb_ipass, mb_hook))
+                    synced_counts["mailboxes"] += 1
+            except Exception as ex:
+                logger.warning(f"[MONGO SYNC] Error syncing mailboxes: {ex}")
+
+            # 3. Sync service_templates
+            try:
+                tpl_docs = list(self.db.service_templates.find({}))
+                for tpl in tpl_docs:
+                    t_id = tpl.get("id") or str(tpl.get("_id"))
+                    t_op = tpl.get("operator_id", "")
+                    t_owner = (tpl.get("owner_username") or "").strip().lower()
+                    t_tenant = tpl.get("tenant_id") or t_op or t_owner
+                    t_title = tpl.get("title", "Service Proposal")
+                    t_niche = tpl.get("niche", "Commercial Construction")
+                    t_subj = tpl.get("subject_template", "")
+                    t_body = tpl.get("body_template", "")
+                    t_def = 1 if tpl.get("is_default") else 0
+                    t_created = tpl.get("created_at", datetime.now(timezone.utc).isoformat())
+                    t_updated = tpl.get("updated_at", t_created)
+
+                    conn.execute("""
+                        INSERT OR REPLACE INTO service_templates (
+                            id, operator_id, owner_username, tenant_id, title, niche,
+                            subject_template, body_template, is_default, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (t_id, t_op, t_owner, t_tenant, t_title, t_niche, t_subj, t_body, t_def, t_created, t_updated))
+                    synced_counts["service_templates"] += 1
+            except Exception as ex:
+                logger.warning(f"[MONGO SYNC] Error syncing service_templates: {ex}")
+
+            # 4. Sync outreach_queue
+            try:
+                outreach_docs = list(self.db.outreach.find({}))
+                for o in outreach_docs:
+                    o_id = o.get("id") or o.get("queue_id") or str(o.get("_id"))
+                    o_lead = o.get("lead_id", "")
+                    o_chan = o.get("channel", "EMAIL")
+                    o_recip = o.get("recipient") or o.get("recipient_email") or o.get("primary_email", "")
+                    if not o_recip:
+                        continue
+                    o_comp = o.get("company_name", "")
+                    o_subj = o.get("subject", "")
+                    o_msg = o.get("message_body") or o.get("body", "")
+                    o_stat = (o.get("status") or "PENDING_APPROVAL").upper()
+                    o_cntry = o.get("target_country", "Germany")
+                    o_tz = o.get("target_timezone", "CET")
+                    o_sched = o.get("scheduled_for")
+                    o_appr = o.get("approved_by")
+                    o_appr_at = o.get("approved_at")
+                    o_sent = o.get("sent_at") or o.get("dispatched_at")
+                    o_mb = o.get("mailbox_used")
+                    o_op = o.get("operator_id", "")
+                    o_owner = (o.get("owner_username") or "").strip().lower()
+                    o_tenant = o.get("tenant_id") or o_op or o_owner
+                    o_open = o.get("opened_at")
+                    o_bounce = o.get("bounced_at")
+                    o_bn_rsn = o.get("bounce_reason")
+                    o_rep = o.get("replied_at")
+                    o_rep_snip = o.get("reply_snippet")
+                    o_niche = o.get("industry_niche") or o.get("niche", "Commercial Construction")
+                    o_created = o.get("created_at", datetime.now(timezone.utc).isoformat())
+
+                    conn.execute("""
+                        INSERT OR REPLACE INTO outreach_queue (
+                            id, lead_id, channel, recipient, company_name, subject, message_body,
+                            status, target_country, target_timezone, scheduled_for, approved_by,
+                            approved_at, sent_at, mailbox_used, operator_id, owner_username, tenant_id,
+                            opened_at, bounced_at, bounce_reason, replied_at, reply_snippet, industry_niche, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (o_id, o_lead, o_chan, o_recip, o_comp, o_subj, o_msg, o_stat, o_cntry, o_tz, o_sched,
+                          o_appr, o_appr_at, o_sent, o_mb, o_op, o_owner, o_tenant, o_open, o_bounce, o_bn_rsn, o_rep, o_rep_snip, o_niche, o_created))
+                    synced_counts["outreach"] += 1
+            except Exception as ex:
+                logger.warning(f"[MONGO SYNC] Error syncing outreach: {ex}")
+
+            # 5. Sync leads
+            try:
+                lead_docs = list(self.db.leads.find({}))
+                crypto = None
+                try:
+                    from vault.crypto_vault import get_crypto_vault
+                    crypto = get_crypto_vault()
+                except Exception:
+                    pass
+
+                for l in lead_docs:
+                    l_id = l.get("id") or l.get("lead_id") or str(l.get("_id"))
+                    l_dom = (l.get("domain") or "").strip().lower()
+                    l_email = (l.get("primary_email") or "").strip().lower()
+                    if not l_dom and not l_email:
+                        continue
+                    l_comp = l.get("company_name", l_dom)
+                    l_cntry = l.get("country", "Germany")
+                    l_city = l.get("city", "")
+                    l_niche = l.get("niche", "Commercial Construction")
+                    l_tag = l.get("quality_tag", "TIER-1-ESTIMATING")
+                    l_score = int(l.get("priority_score", 0))
+                    l_op = l.get("operator_id", "")
+                    l_owner = (l.get("owner_username") or "").strip().lower()
+                    l_tenant = l.get("tenant_id") or l_op or l_owner
+                    l_unsub = 1 if l.get("unsubscribed") else 0
+                    l_created = l.get("created_at", datetime.now(timezone.utc).isoformat())
+
+                    payload = l.get("encrypted_payload")
+                    if not payload and crypto:
+                        try:
+                            payload = crypto.encrypt_json({
+                                "domain": l_dom,
+                                "primary_email": l_email,
+                                "company_name": l_comp,
+                                "city": l_city,
+                                "country": l_cntry,
+                                "niche": l_niche,
+                                "tech_stack": l.get("tech_stack", {})
+                            })
+                        except Exception:
+                            payload = ""
+
+                    conn.execute("""
+                        INSERT OR REPLACE INTO vault_leads (
+                            id, domain, primary_email, company_name, country, city, niche,
+                            quality_tag, priority_score, encrypted_payload, operator_id, owner_username,
+                            tenant_id, unsubscribed, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (l_id, l_dom, l_email, l_comp, l_cntry, l_city, l_niche, l_tag, l_score, payload or "", l_op, l_owner, l_tenant, l_unsub, l_created))
+                    synced_counts["leads"] += 1
+            except Exception as ex:
+                logger.warning(f"[MONGO SYNC] Error syncing leads: {ex}")
+
+            conn.commit()
+
+        logger.info(f"[MONGO SYNC] Successfully synced records from MongoDB Atlas to SQLite: {synced_counts}")
+        return synced_counts
+
+    def find_outreach_items(
+        self,
+        current_user: Dict[str, Any],
+        operator_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 500
+    ) -> List[Dict[str, Any]]:
+        """
+        Queries outreach items from MongoDB Atlas.
+        Enforces strict per-user/admin isolation:
+        - Admin sees all outreach items matching admin/system/legacy scope, or filtered by operator_id.
+        - Operators strictly see only their own items (tenant_id / operator_id / owner_username).
+        """
+        self._ensure_connected()
+        if self.db is None:
+            return []
+
+        scope_filter = self.build_scope_filter(current_user=current_user, operator_id=operator_id)
+        final_query = dict(scope_filter) if scope_filter else {}
+        if status:
+            final_query["status"] = {"$regex": f"^{status}$", "$options": "i"}
+
+        try:
+            sort_dir = pymongo.DESCENDING if pymongo else -1
+            cursor = self.db.outreach.find(final_query).sort("created_at", sort_dir).limit(limit)
+            items = []
+            for doc in cursor:
+                d = dict(doc)
+                d.pop("_id", None)
+                item_id = d.get("id") or d.get("queue_id") or str(d.get("_id") or "")
+                d["id"] = item_id
+                d.setdefault("queue_id", item_id)
+                d.setdefault("lead_id", d.get("lead_id", ""))
+                d.setdefault("channel", d.get("channel", "EMAIL"))
+                d.setdefault("recipient", d.get("recipient") or d.get("recipient_email") or d.get("primary_email", ""))
+                d.setdefault("company_name", d.get("company_name", ""))
+                d.setdefault("subject", d.get("subject", ""))
+                d.setdefault("message_body", d.get("message_body") or d.get("body", ""))
+                d.setdefault("status", (d.get("status") or "PENDING_APPROVAL").upper())
+                d.setdefault("target_country", d.get("target_country", "Germany"))
+                d.setdefault("target_timezone", d.get("target_timezone", "CET"))
+                d.setdefault("industry_niche", d.get("industry_niche") or d.get("niche", "Commercial Construction"))
+                d.setdefault("niche", d["industry_niche"])
+                d.setdefault("quality_tag", d.get("quality_tag", "TIER-1-ESTIMATING"))
+                d.setdefault("priority_score", d.get("priority_score", 0))
+                items.append(d)
+            return items
+        except Exception as ex:
+            logger.warning(f"[MONGO] find_outreach_items error: {ex}")
+            return []
+
+    def find_mailboxes(
+        self,
+        current_user: Dict[str, Any],
+        operator_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Queries mailboxes from MongoDB Atlas.
+        Enforces strict per-user/admin isolation:
+        - Admin sees all mailboxes or scoped by operator_id.
+        - Operators see their own mailboxes + global ones.
+        """
+        self._ensure_connected()
+        if self.db is None:
+            return []
+
+        scope_filter = self.build_scope_filter(current_user=current_user, operator_id=operator_id, allow_global=True)
+        try:
+            cursor = self.db.mailboxes.find(scope_filter)
+            items = []
+            for doc in cursor:
+                d = dict(doc)
+                d.pop("_id", None)
+                mb_id = d.get("id") or d.get("mailbox_id") or str(d.get("_id") or "")
+                d["id"] = mb_id
+                d.setdefault("mailbox_id", mb_id)
+                d.setdefault("email_address", d.get("email_address", ""))
+                d.setdefault("display_name", d.get("display_name", ""))
+                d.setdefault("domain", d.get("domain", ""))
+                daily = int(d.get("daily_limit", 45))
+                sent = int(d.get("sent_today", 0))
+                d["daily_limit"] = daily
+                d["sent_today"] = sent
+                d["remaining_quota"] = max(0, daily - sent)
+                d.setdefault("is_active", int(d.get("is_active", 1)))
+                d.setdefault("operator_id", d.get("operator_id", ""))
+                d.setdefault("owner_username", d.get("owner_username", ""))
+                d.setdefault("tenant_id", d.get("tenant_id") or d["operator_id"] or d["owner_username"])
+                items.append(d)
+            return items
+        except Exception as ex:
+            logger.warning(f"[MONGO] find_mailboxes error: {ex}")
+            return []
+
+    def find_templates(
+        self,
+        current_user: Dict[str, Any],
+        operator_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Queries proposal templates from MongoDB Atlas.
+        Enforces strict per-user/admin isolation:
+        - Admin sees all templates.
+        - Operators see their own templates + global templates.
+        """
+        self._ensure_connected()
+        if self.db is None:
+            return []
+
+        scope_filter = self.build_scope_filter(current_user=current_user, operator_id=operator_id, allow_global=True)
+        try:
+            cursor = self.db.service_templates.find(scope_filter).sort([("is_default", -1), ("title", 1)])
+            items = []
+            for doc in cursor:
+                d = dict(doc)
+                d.pop("_id", None)
+                t_id = d.get("id") or str(d.get("_id") or "")
+                d["id"] = t_id
+                d.setdefault("operator_id", d.get("operator_id", ""))
+                d.setdefault("owner_username", d.get("owner_username", ""))
+                d.setdefault("tenant_id", d.get("tenant_id") or d["operator_id"] or d["owner_username"])
+                d.setdefault("title", d.get("title", ""))
+                d.setdefault("niche", d.get("niche", "Commercial Construction"))
+                d.setdefault("subject_template", d.get("subject_template", ""))
+                d.setdefault("body_template", d.get("body_template", ""))
+                d.setdefault("is_default", 1 if d.get("is_default") else 0)
+                items.append(d)
+            return items
+        except Exception as ex:
+            logger.warning(f"[MONGO] find_templates error: {ex}")
+            return []
+
+    def find_all_users(self, is_admin: bool = False) -> List[Dict[str, Any]]:
+        """
+        Queries users from MongoDB Atlas with sensitive password_hash stripped.
+        """
+        self._ensure_connected()
+        if self.db is None:
+            return []
+        try:
+            cursor = self.db.users.find({}).sort([("role", 1), ("created_at", -1)])
+            results = []
+            for doc in cursor:
+                d = dict(doc)
+                d.pop("_id", None)
+                d.pop("password_hash", None)
+                u_id = d.get("id") or str(d.get("_id") or "")
+                d["id"] = u_id
+                d.setdefault("tenant_id", d.get("tenant_id") or u_id)
+                d.setdefault("username", d.get("username", ""))
+                d.setdefault("role", d.get("role", "operator"))
+                d.setdefault("full_name", d.get("full_name", d["username"]))
+                d.setdefault("email", d.get("email", f"{d['username']}@nexus-pulse.io"))
+                d.setdefault("is_active", int(d.get("is_active", 1)))
+                d.setdefault("device_lock_id", d.get("device_lock_id"))
+                d.setdefault("device_lock_enabled", int(d.get("device_lock_enabled", 1)))
+                d.setdefault("expiry_date", d.get("expiry_date", "2099-12-31 23:59:59"))
+                d.setdefault("daily_scrape_quota", int(d.get("daily_scrape_quota", 5000 if d["role"] == "admin" else 200)))
+                d.setdefault("daily_send_quota", int(d.get("daily_send_quota", 1000 if d["role"] == "admin" else 50)))
+                d.setdefault("license_key", d.get("license_key", ""))
+                results.append(d)
+            return results
+        except Exception as ex:
+            logger.warning(f"[MONGO] find_all_users error: {ex}")
+            return []
+
+    def find_all_leads(
+        self,
+        current_user: Dict[str, Any],
+        operator_id: Optional[str] = None,
+        limit: int = 500
+    ) -> List[Dict[str, Any]]:
+        """Queries leads from MongoDB Atlas with strict tenant scope filter."""
+        self._ensure_connected()
+        if self.db is None:
+            return []
+        scope_filter = self.build_scope_filter(current_user=current_user, operator_id=operator_id)
+        try:
+            sort_dir = pymongo.DESCENDING if pymongo else -1
+            cursor = self.db.leads.find(scope_filter).sort("created_at", sort_dir).limit(limit)
+            results = []
+            for doc in cursor:
+                d = dict(doc)
+                d.pop("_id", None)
+                lid = d.get("id") or d.get("lead_id") or str(d.get("_id") or "")
+                d["id"] = lid
+                d.setdefault("lead_id", lid)
+                results.append(d)
+            return results
+        except Exception as ex:
+            logger.warning(f"[MONGO] find_all_leads error: {ex}")
+            return []
+
     def purge_all(self) -> Dict[str, int]:
         """
         Permanently purges all documents across all collections in MongoDB.
-        Used for Step 8 strict database cleanup.
+        Only allowed in explicit test fixtures. Protected in production.
         """
+        is_test_env = bool(
+            os.getenv("PYTEST_CURRENT_TEST") or
+            os.getenv("NEXUS_TEST_MODE") or
+            os.getenv("TESTING") or
+            self.is_mock
+        )
+        if not is_test_env:
+            logger.warning("[MONGO PURGE] purge_all blocked in production to protect existing Atlas records.")
+            return {}
+
         self._ensure_connected()
         counts = {}
         if self.db is None:
