@@ -612,6 +612,11 @@ class HumanApprovalGate:
                     {"status": "PENDING_APPROVAL", "$or": m_or},
                     {"$set": {"status": "APPROVED", "approved_by": approver}}
                 )
+            else:
+                mongo.db["outreach"].update_many(
+                    {"status": "PENDING_APPROVAL"},
+                    {"$set": {"status": "APPROVED", "approved_by": approver}}
+                )
         except Exception:
             pass
 
@@ -687,7 +692,15 @@ class HumanApprovalGate:
             target_owner = owner or row_owner
             self._assert_tenant_access(row, op_id, owner, action_label="dispatch outreach", tenant_id=t_id)
 
-            if row["status"] not in ("APPROVED", "SCHEDULED", "FAILED"):
+            if row["status"] == "PENDING_APPROVAL":
+                # Auto-authorize on direct manual dispatch request
+                conn.execute("""
+                    UPDATE outreach_queue
+                    SET status = 'APPROVED', approved_by = ?, approved_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                """, (owner or op_id or "operator", queue_id))
+                row["status"] = "APPROVED"
+            elif row["status"] not in ("APPROVED", "SCHEDULED", "FAILED"):
                 raise PermissionError(f"CANNOT DISPATCH: Item is in '{row['status']}' state. Manual approval required.")
 
             recip_clean = row["recipient"].strip().lower()
@@ -1342,13 +1355,49 @@ class HumanApprovalGate:
 
             sql_items = [dict(r) for r in rows]
 
+        # Strictly exclude any already-dispatched, sent, authorized, replied, or hot-lead items
+        non_pending_ids = set()
+        with self.db.get_connection() as conn:
+            dispatched_rows = conn.execute("""
+                SELECT id FROM outreach_queue
+                WHERE status NOT IN ('PENDING_APPROVAL', 'pending_approval', 'PENDING', 'pending')
+            """).fetchall()
+            for dr in dispatched_rows:
+                if dr[0]:
+                    non_pending_ids.add(str(dr[0]))
+
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                non_pending_docs = mongo.db.outreach.find(
+                    {"status": {"$nin": ["PENDING_APPROVAL", "pending_approval", "PENDING", "pending"]}},
+                    {"id": 1, "queue_id": 1, "status": 1}
+                )
+                for doc in non_pending_docs:
+                    m_id = doc.get("id") or doc.get("queue_id")
+                    if m_id:
+                        non_pending_ids.add(str(m_id))
+        except Exception:
+            pass
+
         items_by_id = {}
         for mi in mongo_items:
-            m_id = mi.get("id") or mi.get("queue_id")
+            m_id = str(mi.get("id") or mi.get("queue_id") or "")
+            if not m_id or m_id in non_pending_ids:
+                continue
+            m_stat = str(mi.get("status") or "").upper()
+            if m_stat not in ("PENDING_APPROVAL", "PENDING"):
+                continue
             items_by_id[m_id] = mi
 
         for si in sql_items:
-            s_id = si.get("id") or si.get("queue_id")
+            s_id = str(si.get("id") or si.get("queue_id") or "")
+            if not s_id or s_id in non_pending_ids:
+                continue
+            s_stat = str(si.get("status") or "").upper()
+            if s_stat not in ("PENDING_APPROVAL", "PENDING"):
+                continue
             if s_id not in items_by_id:
                 items_by_id[s_id] = si
 

@@ -565,13 +565,15 @@ function NexusPulseApp() {
       const leadId = (item.lead_id || "").toLowerCase().trim();
       const itemId = (item.id || "").toLowerCase().trim();
 
-      if (email && seenEmails.has(email)) return true;
-      if (leadId && seenLeadIds.has(leadId)) return true;
-      if (itemId && seenItemIds.has(itemId)) return true;
+      // De-duplicate primarily by unique lead or item record ID so multi-lead senders are not dropped
+      if (leadId && (seenLeadIds.has(leadId) || seenItemIds.has(leadId))) return true;
+      if (itemId && (seenItemIds.has(itemId) || seenLeadIds.has(itemId))) return true;
+      // Fallback to email only when neither leadId nor itemId is present
+      if (!leadId && !itemId && email && seenEmails.has(email)) return true;
 
-      if (email) seenEmails.add(email);
       if (leadId) seenLeadIds.add(leadId);
       if (itemId) seenItemIds.add(itemId);
+      if (email) seenEmails.add(email);
       return false;
     };
 
@@ -585,7 +587,7 @@ function NexusPulseApp() {
     // 2. Hot leads from pipeline Kanban items
     (kanbanItems || []).forEach((item) => {
       const norm = normalizeLeadStatus(item.status);
-      if (norm === "HOT_LEAD" || promotedToHotLeadIds.has(item.id)) {
+      if (norm === "HOT_LEAD" || Boolean(item.is_hot_lead) || promotedToHotLeadIds.has(item.id)) {
         if (!isSeenAndMark(item)) {
           result.push(item);
         }
@@ -3944,13 +3946,11 @@ function doPost(e) {
               {KANBAN_STAGES.map((stage) => {
                 const stageLeads = kanbanItems.filter((item) => {
                   const norm = normalizeLeadStatus(item.status);
-                  if (stage.key === "REPLIED") {
-                    // Positive replies enter Replied column first without bypassing it
-                    return norm === "REPLIED" || (norm === "HOT_LEAD" && !promotedToHotLeadIds.has(item.id));
-                  }
                   if (stage.key === "HOT_LEAD") {
-                    // Promoted or active hot leads in Hot Lead column
-                    return norm === "HOT_LEAD" && promotedToHotLeadIds.has(item.id);
+                    return norm === "HOT_LEAD" || Boolean(item.is_hot_lead) || promotedToHotLeadIds.has(item.id);
+                  }
+                  if (stage.key === "REPLIED") {
+                    return (norm === "REPLIED" || norm === "NEUTRAL") && norm !== "HOT_LEAD" && !Boolean(item.is_hot_lead) && !promotedToHotLeadIds.has(item.id);
                   }
                   return norm === stage.key;
                 });

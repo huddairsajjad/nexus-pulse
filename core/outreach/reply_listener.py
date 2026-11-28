@@ -30,6 +30,24 @@ HOT_LEAD_PATTERNS = [
     r"(?:quote|proposal|rate card|scope of work)"
 ]
 
+# Short and single-word positive signals (must bypass opt-out and bounce, immediately HOT_LEAD / INTERESTED)
+SHORT_POSITIVE_REPLY_PATTERNS = [
+    # Single-word affirmations or positive indicators with optional punctuation
+    r"^\s*(?:y|yes|yeah|yep|sure|interested|certainly|definitely|absolutely)\b[.!?,]*\s*$",
+    r"^\s*(?:ok|okay|sounds good|count me in|looks good)\b[.!?,]*\s*$",
+    # Direct interest statements
+    r"\b(?:i(?:'m| am| would be|d be)?\s+(?:very\s+)?interested|we(?:'re| are| would be|d be)?\s+(?:very\s+)?interested)\b",
+    r"\b(?:yes[, ]+(?:i(?:'m| am| would be|d be)?\s+interested|we(?:'re| are| would be|d be)?\s+interested|please|sure|let's talk|send(?:\s+details|\s+info|\s+more)?))\b",
+    # Calls & discussions
+    r"\b(?:let's (?:talk|speak|chat|connect|discuss)|lets (?:talk|speak|chat|connect|discuss))\b",
+    r"\b(?:call me|give me a call|can you call|let's schedule|let's book|happy to connect)\b",
+    # Requests for details / pricing / quotes
+    r"\b(?:please send|send (?:me|us)?\s*(?:more|details|information|info|pricing|a quote|the proposal))\b",
+    r"\b(?:send|provide|share|forward|email)\b.{0,45}\b(?:pricing|prices?|rates?|quotes?|proposals?|details|info|documents?|package|specifications?)\b",
+    r"\b(?:what (?:are your|is your|is the) (?:rates|pricing|cost|availability))\b",
+    r"^\s*(?:sure|yes|yep|yeah|interested)[,\s]+.*",
+]
+
 # DNC / GDPR Opt-out signals — STRICT patterns only; require explicit opt-out intent
 # Positive/neutral context must NOT trigger these patterns
 UNSUBSCRIBE_PATTERNS = [
@@ -94,66 +112,90 @@ class ReplyClassifier:
     """Classifies incoming business responses and drafts contextual 1-click responses."""
 
     @classmethod
+    def clean_incoming_inquiry_body(cls, text: str) -> str:
+        """
+        Removes quoted previous email thread lines (> ...), reply headers
+        (On ... wrote:), separators, and email disclaimers so only the new message remains.
+        """
+        if not text:
+            return ""
+        # Normalize line breaks
+        norm = text.replace("\r\n", "\n").replace("\r", "\n")
+
+        # Strip multi-line "On ... wrote:" blocks (often spanning across lines)
+        norm = re.sub(r'(?i)\n\s*on\s+[\s\S]+?wrote:\s*\n[\s\S]*$', '', norm)
+        norm = re.sub(r'(?i)^\s*on\s+[\s\S]+?wrote:\s*\n[\s\S]*$', '', norm)
+        # Strip German/French/Spanish reply headers
+        norm = re.sub(r'(?i)\n\s*am\s+[\s\S]+?schrieb[\s\S]+?:\s*\n[\s\S]*$', '', norm)
+        norm = re.sub(r'(?i)\n\s*le\s+[\s\S]+?a écrit[\s\S]+?:\s*\n[\s\S]*$', '', norm)
+        norm = re.sub(r'(?i)\n\s*el\s+[\s\S]+?escribió[\s\S]+?:\s*\n[\s\S]*$', '', norm)
+
+        lines = []
+        for line in norm.splitlines():
+            stripped = line.strip()
+            # Stop or skip quoted lines starting with > or | or >>
+            if stripped.startswith(">") or stripped.startswith("|"):
+                continue
+            # Break markers for quoted thread headers and rules
+            if re.match(r'^-+\s*(?:original message|forwarded message)\s*-+', stripped, re.IGNORECASE):
+                break
+            if re.match(r'^_{5,}', stripped) or re.match(r'^-{5,}', stripped):
+                break
+            if re.match(r'^on\s+.+wrote\s*:\s*$', stripped, re.IGNORECASE):
+                break
+            if re.match(r'^(?:from|sent|to|subject|date)\s*:\s*.+', stripped, re.IGNORECASE) and len(lines) > 0:
+                break
+            lines.append(line)
+
+        cleaned = "\n".join(lines).strip()
+        cleaned = re.sub(r'\n{3,}', '\n\n', cleaned)
+        return cleaned or text.strip()
+
+    @classmethod
     def classify(cls, subject: str, body: str, sender: str = "") -> Tuple[str, bool]:
         """
         Returns: (classification: str, is_hot_lead: bool)
         Classifications: 'INTERESTED', 'UNSUBSCRIBE', 'BOUNCE', 'NEUTRAL'
 
         Priority order:
-          0. If positive engagement detected → bypass UNSUBSCRIBE, go straight to INTERESTED/NEUTRAL
-          1. UNSUBSCRIBE check (strict patterns only)
+          0. Strip quoted thread text and evaluate Short & Single-Word Positive Signals FIRST
+          1. HOT_LEAD & POSITIVE_ENGAGEMENT check
           2. BOUNCE check
-          3. HOT_LEAD / INTERESTED check
+          3. UNSUBSCRIBE check (strictly on cleaned text & subject, never quoted history)
           4. NEUTRAL fallback
         """
-        combined = f"{sender}\n{subject}\n{body}".lower()
-        body_lower = (body or "").lower()
+        clean_body = cls.clean_incoming_inquiry_body(body)
+        body_lower = (clean_body or "").lower().strip()
+        subj_lower = (subject or "").lower().strip()
+        combined_text = f"{subj_lower}\n{body_lower}".strip()
 
-        # 0. Check positive engagement FIRST — if present, never classify as UNSUBSCRIBE
-        is_positive = any(re.search(pat, body_lower, re.IGNORECASE) for pat in POSITIVE_ENGAGEMENT_PATTERNS)
+        # 0. Check Short & Single-Word Positive Signals FIRST (e.g. "yes", "y", "sure", "interested", "let's talk")
+        if any(re.search(pat, body_lower, re.IGNORECASE) for pat in SHORT_POSITIVE_REPLY_PATTERNS) or \
+           any(re.search(pat, subj_lower, re.IGNORECASE) for pat in SHORT_POSITIVE_REPLY_PATTERNS):
+            return "INTERESTED", True
 
-        if not is_positive:
-            # 1. Check Unsubscribe / Opt-Out (GDPR/CAN-SPAM)
-            for pat in UNSUBSCRIBE_PATTERNS:
-                if re.search(pat, combined, re.IGNORECASE):
-                    return "UNSUBSCRIBE", False
+        # 1. Check Hot Lead / High-Intent Interest
+        if any(re.search(pat, combined_text, re.IGNORECASE) for pat in HOT_LEAD_PATTERNS):
+            return "INTERESTED", True
 
-        # 2. Check Bounce / Delivery Failure
+        # 2. Check Positive Engagement Signals (bypasses unsubscribe)
+        is_positive = any(re.search(pat, combined_text, re.IGNORECASE) for pat in POSITIVE_ENGAGEMENT_PATTERNS)
+        if is_positive:
+            return "INTERESTED", True
+
+        # 3. Check Bounce / Delivery Failure (checked on raw text as delivery notifications quote headers)
+        raw_combined = f"{sender}\n{subject}\n{body}".lower()
         for pat in BOUNCE_PATTERNS:
-            if re.search(pat, combined, re.IGNORECASE):
+            if re.search(pat, raw_combined, re.IGNORECASE):
                 return "BOUNCE", False
 
-        # 3. Check Hot Lead / High-Intent Interest
-        for pat in HOT_LEAD_PATTERNS:
-            if re.search(pat, combined, re.IGNORECASE):
-                return "INTERESTED", True
+        # 4. Check Unsubscribe / Opt-Out (strictly on cleaned body + subject + sender, never on quoted thread)
+        clean_combined = f"{sender}\n{subject}\n{clean_body}".lower()
+        for pat in UNSUBSCRIBE_PATTERNS:
+            if re.search(pat, clean_combined, re.IGNORECASE):
+                return "UNSUBSCRIBE", False
 
         return "NEUTRAL", False
-
-    @classmethod
-    def clean_incoming_inquiry_body(cls, text: str) -> str:
-        """
-        Removes quoted previous email thread lines (> ...), reply headers
-        (On ... wrote:), and email disclaimers so only the new message remains.
-        """
-        if not text:
-            return ""
-        lines = []
-        for line in text.splitlines():
-            stripped = line.strip()
-            # Stop or skip quoted lines
-            if stripped.startswith(">"):
-                continue
-            if re.match(r'^-+\s*(?:original message|forwarded message)\s*-+', stripped, re.IGNORECASE):
-                break
-            if re.match(r'^on\s+.+wrote\s*:\s*$', stripped, re.IGNORECASE):
-                break
-            if re.match(r'^(?:from|sent|to|subject)\s*:\s*.+', stripped, re.IGNORECASE) and len(lines) > 0:
-                break
-            lines.append(line)
-        cleaned = "\n".join(lines).strip()
-        cleaned = re.sub(r'\n{3,}', '\n\n', cleaned)
-        return cleaned or text.strip()
 
     @classmethod
     def draft_1click_response(cls, sender_email: str, company_name: str, incoming_body: str, niche: Optional[str] = None) -> str:
@@ -492,49 +534,99 @@ class IMAPReplyListener:
                 """
                 matching_q = conn.execute(sql_ref, [clean_ref, f"%{clean_ref}%", references] + owner_params).fetchone()
 
-            # Vector B: Recipient email match (case-insensitive)
-            if not matching_q and clean_sender:
+            # Vector B: Recipient email AND Subject match on dispatched leads (prevents cross-lead collisions when multiple leads share the same recipient e.g. nusreensajjad@gmail.com)
+            if not matching_q and clean_sender and clean_subject and len(clean_subject) >= 3:
                 sql_b = f"""
                     SELECT * FROM outreach_queue
                     WHERE lower(recipient) = ?
+                      AND status IN ('SENT', 'DISPATCHED', 'sent', 'dispatched')
+                      AND (lower(trim(subject)) = lower(?)
+                         OR lower(trim(subject)) LIKE lower(?)
+                         OR lower(?) LIKE '%' || lower(trim(subject)) || '%')
                        {owner_filter_sql}
-                    ORDER BY created_at DESC LIMIT 1
+                    ORDER BY COALESCE(sent_at, dispatched_at, created_at) DESC LIMIT 1
                 """
-                matching_q = conn.execute(sql_b, [clean_sender] + owner_params).fetchone()
+                matching_q = conn.execute(sql_b, [clean_sender, clean_subject, f"%{clean_subject}%", clean_subject] + owner_params).fetchone()
 
-            # Vector C: Normalized Re: subject match
-            if not matching_q and clean_subject and len(clean_subject) >= 3:
+            # Vector C: Recipient email match against the most recently dispatched lead
+            if not matching_q and clean_sender:
                 sql_c = f"""
+                    SELECT * FROM outreach_queue
+                    WHERE lower(recipient) = ?
+                      AND status IN ('SENT', 'DISPATCHED', 'sent', 'dispatched')
+                       {owner_filter_sql}
+                    ORDER BY COALESCE(sent_at, dispatched_at, created_at) DESC LIMIT 1
+                """
+                matching_q = conn.execute(sql_c, [clean_sender] + owner_params).fetchone()
+
+            # Vector D: Normalized Re: subject match across dispatched leads
+            if not matching_q and clean_subject and len(clean_subject) >= 3:
+                sql_d = f"""
                     SELECT * FROM outreach_queue
                     WHERE (lower(trim(subject)) = lower(?)
                        OR lower(trim(subject)) LIKE lower(?)
                        OR lower(?) LIKE '%' || lower(trim(subject)) || '%')
+                      AND status IN ('SENT', 'DISPATCHED', 'sent', 'dispatched')
                        {owner_filter_sql}
-                    ORDER BY created_at DESC LIMIT 1
+                    ORDER BY COALESCE(sent_at, dispatched_at, created_at) DESC LIMIT 1
                 """
-                matching_q = conn.execute(sql_c, [clean_subject, f"%{clean_subject}%", clean_subject] + owner_params).fetchone()
+                matching_q = conn.execute(sql_d, [clean_subject, f"%{clean_subject}%", clean_subject] + owner_params).fetchone()
 
-            # Vector D: Sender email matches a lead's recipient (most recent SENT/DISPATCHED first)
+            # Vector E: Fallback recipient match across any status (e.g. APPROVED or SCHEDULED)
             if not matching_q and clean_sender:
-                sql_d = f"""
-                    SELECT * FROM outreach_queue
-                    WHERE lower(recipient) = ?
-                      AND status IN ('SENT', 'DISPATCHED', 'APPROVED', 'SCHEDULED')
-                      {owner_filter_sql}
-                    ORDER BY sent_at DESC, created_at DESC LIMIT 1
-                """
-                matching_q = conn.execute(sql_d, [clean_sender] + owner_params).fetchone()
-
-            # Vector E: Corporate domain fuzzy match (non-public domains only)
-            if not matching_q and domain_part and not is_public_email_domain(domain_part):
                 sql_e = f"""
                     SELECT * FROM outreach_queue
+                    WHERE lower(recipient) = ?
+                       {owner_filter_sql}
+                    ORDER BY COALESCE(sent_at, dispatched_at, created_at) DESC LIMIT 1
+                """
+                matching_q = conn.execute(sql_e, [clean_sender] + owner_params).fetchone()
+
+            # Vector F: Corporate domain fuzzy match on dispatched leads (non-public domains only)
+            if not matching_q and domain_part and not is_public_email_domain(domain_part):
+                sql_f = f"""
+                    SELECT * FROM outreach_queue
                     WHERE lower(recipient) LIKE ?
-                      AND status IN ('SENT', 'DISPATCHED', 'APPROVED', 'SCHEDULED')
+                      AND status IN ('SENT', 'DISPATCHED', 'sent', 'dispatched', 'APPROVED', 'SCHEDULED')
                       {owner_filter_sql}
                     ORDER BY sent_at DESC, created_at DESC LIMIT 1
                 """
-                matching_q = conn.execute(sql_e, [f"%@{domain_part}"] + owner_params).fetchone()
+                matching_q = conn.execute(sql_f, [f"%@{domain_part}"] + owner_params).fetchone()
+
+            # Fallback to MongoDB Atlas outreach if SQLite has no record yet
+            if not matching_q:
+                try:
+                    from database.mongo_engine import get_mongo_engine
+                    mongo = get_mongo_engine()
+                    if mongo and mongo.db is not None:
+                        m_query = None
+                        if in_reply_to:
+                            clean_irt = in_reply_to.strip().strip("<>")
+                            m_query = {"$or": [{"tracking_id": clean_irt}, {"message_id": in_reply_to.strip()}, {"message_id": f"<{clean_irt}>"}]}
+                        elif references:
+                            clean_ref = references.strip().strip("<>")
+                            m_query = {"$or": [{"tracking_id": clean_ref}, {"message_id": clean_ref}]}
+                        elif clean_sender and clean_subject and len(clean_subject) >= 3:
+                            m_query = {
+                                "$or": [{"recipient": clean_sender}, {"recipient_email": clean_sender}, {"primary_email": clean_sender}],
+                                "status": {"$in": ["SENT", "DISPATCHED", "sent", "dispatched"]}
+                            }
+                        elif clean_sender:
+                            m_query = {
+                                "$or": [{"recipient": clean_sender}, {"recipient_email": clean_sender}, {"primary_email": clean_sender}],
+                                "status": {"$in": ["SENT", "DISPATCHED", "sent", "dispatched"]}
+                            }
+                        if m_query:
+                            if owner or op_id:
+                                m_scope = []
+                                if owner: m_scope.append({"owner_username": owner})
+                                if op_id: m_scope.append({"operator_id": op_id})
+                                m_query = {"$and": [m_query, {"$or": m_scope}]}
+                            m_doc = mongo.db.outreach.find_one(m_query)
+                            if m_doc:
+                                matching_q = dict(m_doc)
+                except Exception:
+                    pass
 
             if matching_q:
                 matching_q_dict = dict(matching_q)
@@ -671,7 +763,15 @@ class IMAPReplyListener:
                           AND status IN ('SENT', 'DISPATCHED', 'APPROVED', 'SCHEDULED')
                     """, (snippet, clean_sender, owner, op_id))
 
-            # Log into inbox_replies — upsert in place to prevent duplicate cards per user
+            # Update lead lifecycle stage in vault_leads if lead_id resolved
+            if lead_id and classification in ("BOUNCED", "UNSUBSCRIBE"):
+                try:
+                    conn.execute("UPDATE vault_leads SET unsubscribed = 1 WHERE id = ?", (lead_id,))
+                except Exception:
+                    pass
+
+            # Log into inbox_replies — deduplicate strictly by message_id or (lead_id + identical message prefix)
+            # Distinct replies and multi-lead replies (such as nusreensajjad@gmail.com) are NEVER overwritten
             existing_rep = None
             if message_id:
                 if owner or op_id:
@@ -687,31 +787,20 @@ class IMAPReplyListener:
                     ).fetchone()
 
             if not existing_rep and lead_id:
+                body_prefix = (body or "").strip()[:80]
                 if owner or op_id:
                     existing_rep = conn.execute("""
                         SELECT id, is_hot_lead, status FROM inbox_replies
-                        WHERE lead_id = ? AND (lower(owner_username) = ? OR operator_id = ?)
+                        WHERE lead_id = ? AND substr(message_body, 1, 80) = ?
+                          AND (lower(owner_username) = ? OR operator_id = ?)
                         ORDER BY received_at DESC LIMIT 1
-                    """, (lead_id, owner, op_id)).fetchone()
-                else:
-                    existing_rep = conn.execute(
-                        "SELECT id, is_hot_lead, status FROM inbox_replies WHERE lead_id = ? ORDER BY received_at DESC LIMIT 1",
-                        (lead_id,)
-                    ).fetchone()
-
-            if not existing_rep and clean_sender:
-                if owner or op_id:
-                    existing_rep = conn.execute("""
-                        SELECT id, is_hot_lead, status FROM inbox_replies
-                        WHERE lower(sender_email) = ? AND (lower(owner_username) = ? OR operator_id = ?)
-                        ORDER BY received_at DESC LIMIT 1
-                    """, (clean_sender, owner, op_id)).fetchone()
+                    """, (lead_id, body_prefix, owner, op_id)).fetchone()
                 else:
                     existing_rep = conn.execute("""
                         SELECT id, is_hot_lead, status FROM inbox_replies
-                        WHERE lower(sender_email) = ?
+                        WHERE lead_id = ? AND substr(message_body, 1, 80) = ?
                         ORDER BY received_at DESC LIMIT 1
-                    """, (clean_sender,)).fetchone()
+                    """, (lead_id, body_prefix)).fetchone()
 
             if existing_rep:
                 reply_id = existing_rep["id"]
@@ -758,6 +847,32 @@ class IMAPReplyListener:
 
             conn.commit()
 
+        # Persist reply & status transitions directly into live MongoDB Atlas
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                mongo.record_incoming_reply(
+                    reply_id=reply_id,
+                    queue_id=matching_qid,
+                    lead_id=lead_id,
+                    sender_email=clean_sender,
+                    company_name=comp,
+                    subject=subject,
+                    body=body,
+                    cleaned_body=cleaned_body,
+                    snippet=snippet,
+                    classification=classification,
+                    is_hot_lead=is_hot,
+                    ai_suggested_reply=ai_reply,
+                    operator_id=op_id,
+                    owner_username=owner,
+                    tenant_id=op_id or owner,
+                    message_id=message_id,
+                )
+        except Exception as mex:
+            pass
+
         alert_msg = "STANDARD_REPLY"
         if is_hot:
             alert_msg = "HOT_LEAD_DETECTED"
@@ -770,6 +885,8 @@ class IMAPReplyListener:
             "reply_id": reply_id,
             "sender_email": clean_sender,
             "company_name": comp,
+            "matched_queue_id": matching_qid,
+            "matched_lead_id": lead_id,
             "classification": classification,
             "is_hot_lead": is_hot,
             "is_new_reply": is_new_reply,
@@ -981,98 +1098,170 @@ class IMAPReplyListener:
         owner_username: Optional[str] = None,
         is_admin: bool = False
     ) -> List[Dict[str, Any]]:
-        """Returns hot lead replies requiring action, filtered by tenant/user, strictly deduplicated by lead/sender."""
+        """Returns hot lead replies requiring action, filtered by tenant/user, backed by live MongoDB with SQLite fallback."""
         owner = (owner_username or "").strip().lower()
         op_id = (operator_id or "").strip()
 
+        # 1. Fetch from live MongoDB Atlas inbox_replies
+        mongo_hot = []
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                mongo_hot = mongo.find_hot_leads(operator_id=op_id, owner_username=owner, is_admin=is_admin)
+        except Exception:
+            pass
+
+        # 2. Fetch from SQLite inbox_replies
+        sql_rows = []
         with self.db.get_connection() as conn:
             if is_admin and not op_id:
-                rows = conn.execute("""
+                sql_rows = conn.execute("""
                     SELECT id, lead_id, sender_email, company_name, subject,
                            message_body, classification, ai_suggested_reply, received_at, status,
-                           operator_id, owner_username
+                           operator_id, owner_username, message_id
                     FROM inbox_replies
                     WHERE is_hot_lead = 1 AND (lower(owner_username) = ? OR operator_id = ? OR owner_username = '' OR owner_username IS NULL)
                     ORDER BY received_at DESC
                 """, (owner, op_id)).fetchall()
             elif owner or op_id:
-                rows = conn.execute("""
+                sql_rows = conn.execute("""
                     SELECT id, lead_id, sender_email, company_name, subject,
                            message_body, classification, ai_suggested_reply, received_at, status,
-                           operator_id, owner_username
+                           operator_id, owner_username, message_id
                     FROM inbox_replies
                     WHERE is_hot_lead = 1 AND (lower(owner_username) = ? OR operator_id = ?)
                     ORDER BY received_at DESC
                 """, (owner, op_id)).fetchall()
             else:
-                rows = conn.execute("""
+                sql_rows = conn.execute("""
                     SELECT id, lead_id, sender_email, company_name, subject,
                            message_body, classification, ai_suggested_reply, received_at, status,
-                           operator_id, owner_username
+                           operator_id, owner_username, message_id
                     FROM inbox_replies
                     WHERE is_hot_lead = 1
                     ORDER BY received_at DESC
                 """).fetchall()
 
-            seen = set()
-            deduped = []
-            for r in rows:
-                item = dict(r)
-                sender = (item.get("sender_email") or "").lower().strip()
-                lid = item.get("lead_id")
-                key = lid if lid else sender
-                if key and key in seen:
-                    continue
-                if key:
-                    seen.add(key)
-                if sender:
-                    seen.add(sender)
-                deduped.append(item)
-            return deduped
+        all_items = [dict(m) for m in mongo_hot]
+        seen_ids = {str(item.get("id") or item.get("_id") or "") for item in all_items if (item.get("id") or item.get("_id"))}
+        for r in sql_rows:
+            d = dict(r)
+            rid = str(d.get("id") or "")
+            if rid and rid not in seen_ids:
+                all_items.append(d)
+                seen_ids.add(rid)
+
+        seen = set()
+        deduped = []
+        for item in all_items:
+            msg_id = (item.get("message_id") or "").strip()
+            lid = (item.get("lead_id") or "").strip()
+            subj = (item.get("subject") or "").strip().lower()
+            sender = (item.get("sender_email") or "").strip().lower()
+            item_id = str(item.get("id") or item.get("_id") or "").strip()
+
+            if msg_id:
+                key = f"msg:{msg_id}"
+            elif lid and subj:
+                key = f"lead:{lid}:{subj}"
+            elif lid:
+                key = f"lead:{lid}"
+            elif item_id:
+                key = f"id:{item_id}"
+            else:
+                key = f"sender:{sender}:{subj}"
+
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(item)
+        return deduped
 
     def get_all_replies(
         self,
         operator_id: Optional[str] = None,
-        owner_username: Optional[str] = None
+        owner_username: Optional[str] = None,
+        is_admin: bool = False
     ) -> List[Dict[str, Any]]:
-        """Returns all logged replies, filtered by tenant/user, deduplicated by lead/sender."""
+        """Returns all logged replies, filtered by tenant/user, backed by live MongoDB with SQLite fallback."""
         owner = (owner_username or "").strip().lower()
         op_id = (operator_id or "").strip()
 
+        # 1. Fetch from live MongoDB Atlas inbox_replies
+        mongo_replies = []
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                mongo_replies = mongo.find_all_replies(operator_id=op_id, owner_username=owner, is_admin=is_admin)
+        except Exception:
+            pass
+
+        # 2. Fetch from SQLite inbox_replies
+        sql_rows = []
         with self.db.get_connection() as conn:
-            if owner or op_id:
-                rows = conn.execute("""
+            if is_admin and not op_id:
+                sql_rows = conn.execute("""
                     SELECT id, lead_id, sender_email, company_name, subject,
                            message_body, classification, is_hot_lead, received_at, status,
-                           operator_id, owner_username
+                           operator_id, owner_username, message_id
+                    FROM inbox_replies
+                    WHERE (lower(owner_username) = ? OR operator_id = ? OR owner_username = '' OR owner_username IS NULL)
+                    ORDER BY received_at DESC
+                """, (owner, op_id)).fetchall()
+            elif owner or op_id:
+                sql_rows = conn.execute("""
+                    SELECT id, lead_id, sender_email, company_name, subject,
+                           message_body, classification, is_hot_lead, received_at, status,
+                           operator_id, owner_username, message_id
                     FROM inbox_replies
                     WHERE (lower(owner_username) = ? OR operator_id = ?)
                     ORDER BY received_at DESC
                 """, (owner, op_id)).fetchall()
             else:
-                rows = conn.execute("""
+                sql_rows = conn.execute("""
                     SELECT id, lead_id, sender_email, company_name, subject,
                            message_body, classification, is_hot_lead, received_at, status,
-                           operator_id, owner_username
+                           operator_id, owner_username, message_id
                     FROM inbox_replies
                     ORDER BY received_at DESC
                 """).fetchall()
 
-            seen = set()
-            deduped = []
-            for r in rows:
-                item = dict(r)
-                sender = (item.get("sender_email") or "").lower().strip()
-                lid = item.get("lead_id")
-                key = lid if lid else sender
-                if key and key in seen:
-                    continue
-                if key:
-                    seen.add(key)
-                if sender:
-                    seen.add(sender)
-                deduped.append(item)
-            return deduped
+        all_items = [dict(m) for m in mongo_replies]
+        seen_ids = {str(item.get("id") or item.get("_id") or "") for item in all_items if (item.get("id") or item.get("_id"))}
+        for r in sql_rows:
+            d = dict(r)
+            rid = str(d.get("id") or "")
+            if rid and rid not in seen_ids:
+                all_items.append(d)
+                seen_ids.add(rid)
+
+        seen = set()
+        deduped = []
+        for item in all_items:
+            msg_id = (item.get("message_id") or "").strip()
+            lid = (item.get("lead_id") or "").strip()
+            subj = (item.get("subject") or "").strip().lower()
+            sender = (item.get("sender_email") or "").strip().lower()
+            item_id = str(item.get("id") or item.get("_id") or "").strip()
+
+            if msg_id:
+                key = f"msg:{msg_id}"
+            elif lid and subj:
+                key = f"lead:{lid}:{subj}"
+            elif lid:
+                key = f"lead:{lid}"
+            elif item_id:
+                key = f"id:{item_id}"
+            else:
+                key = f"sender:{sender}:{subj}"
+
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(item)
+        return deduped
 
     def get_suppressed_entities(
         self,
