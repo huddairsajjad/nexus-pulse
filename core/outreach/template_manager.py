@@ -151,7 +151,7 @@ class TemplateManager:
                     SELECT id, operator_id, owner_username, title, niche, subject_template, body_template,
                            is_default, created_at, updated_at, COALESCE(tenant_id, operator_id) as tenant_id
                     FROM service_templates
-                    WHERE (tenant_id = ? OR lower(owner_username) = ? OR operator_id = ? OR operator_id = 'global')
+                    WHERE (tenant_id = ? OR lower(owner_username) = ? OR operator_id = ?)
                     ORDER BY is_default DESC, title ASC
                 """, (t_id, owner or t_id, op_id or t_id)).fetchall()
             elif owner and op_id:
@@ -159,7 +159,7 @@ class TemplateManager:
                     SELECT id, operator_id, owner_username, title, niche, subject_template, body_template,
                            is_default, created_at, updated_at, COALESCE(tenant_id, operator_id) as tenant_id
                     FROM service_templates
-                    WHERE (lower(owner_username) = ? OR operator_id = ? OR operator_id = 'global')
+                    WHERE (lower(owner_username) = ? OR operator_id = ?)
                     ORDER BY is_default DESC, title ASC
                 """, (owner, op_id)).fetchall()
             elif owner:
@@ -167,7 +167,7 @@ class TemplateManager:
                     SELECT id, operator_id, owner_username, title, niche, subject_template, body_template,
                            is_default, created_at, updated_at, COALESCE(tenant_id, operator_id) as tenant_id
                     FROM service_templates
-                    WHERE (lower(owner_username) = ? OR operator_id = 'global')
+                    WHERE (lower(owner_username) = ?)
                     ORDER BY is_default DESC, title ASC
                 """, (owner,)).fetchall()
             elif op_id:
@@ -175,7 +175,7 @@ class TemplateManager:
                     SELECT id, operator_id, owner_username, title, niche, subject_template, body_template,
                            is_default, created_at, updated_at, COALESCE(tenant_id, operator_id) as tenant_id
                     FROM service_templates
-                    WHERE (operator_id = ? OR operator_id = 'global')
+                    WHERE (operator_id = ?)
                     ORDER BY is_default DESC, title ASC
                 """, (op_id,)).fetchall()
             else:
@@ -230,6 +230,32 @@ class TemplateManager:
             if k not in seen:
                 seen.add(k)
                 final_tpl.append(t)
+
+        # Auto-seed starter template under operator's own ownership if empty
+        if not is_admin and len(final_tpl) == 0 and (op_id or owner):
+            try:
+                starter = self.create_template(
+                    operator_id=op_id or owner,
+                    title="Commercial Tender Proposal",
+                    niche="Commercial Construction",
+                    subject_template="Commercial Collaboration // {{company_name}} [{{country}}]",
+                    body_template=(
+                        "Dear Estimating & Project Management Team at {{company_name}},\n\n"
+                        "We are reaching out to submit our credentials and commercial capacity for upcoming {{niche}} packages in {{country}}.\n\n"
+                        "Our team delivers high-precision takeoffs, competitive subcontractor pricing, and rapid estimating turnaround.\n\n"
+                        "Please confirm the right contact or portal to submit our credentials.\n\n"
+                        "Best regards,\n"
+                        "Commercial Estimating Department\n\n"
+                        "---\n"
+                        "To opt-out from future communications, reply 'STOP' to be removed immediately."
+                    ),
+                    is_default=True,
+                    owner_username=owner,
+                    tenant_id=t_id or op_id or owner
+                )
+                final_tpl.append(starter)
+            except Exception:
+                pass
 
         return sorted(final_tpl, key=lambda x: (not x.get("is_default", 0), x.get("title", "")))
 
@@ -381,7 +407,8 @@ class TemplateManager:
         body_template: Optional[str] = None,
         is_default: Optional[bool] = None,
         owner_username: Optional[str] = None,
-        tenant_id: Optional[str] = None
+        tenant_id: Optional[str] = None,
+        is_admin: bool = False
     ) -> Dict[str, Any]:
         """Updates an existing proposal template with strict tenant isolation and persistent storage."""
         owner = (owner_username or "").strip().lower()
@@ -399,19 +426,47 @@ class TemplateManager:
         with self.db.get_connection() as conn:
             existing = conn.execute("SELECT id, operator_id, owner_username, tenant_id FROM service_templates WHERE id = ?", (template_id,)).fetchone()
             if not existing:
+                try:
+                    from database.mongo_engine import get_mongo_engine
+                    mongo = get_mongo_engine()
+                    if mongo and mongo.db is not None:
+                        doc = mongo.db["service_templates"].find_one({"id": template_id})
+                        if doc:
+                            now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                            conn.execute("""
+                                INSERT OR REPLACE INTO service_templates (
+                                    id, operator_id, owner_username, tenant_id, title, niche,
+                                    subject_template, body_template, is_default, created_at, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """, (
+                                template_id, doc.get("operator_id", ""), doc.get("owner_username", ""),
+                                doc.get("tenant_id", ""), doc.get("title", ""), doc.get("niche", ""),
+                                doc.get("subject_template", ""), doc.get("body_template", ""),
+                                1 if doc.get("is_default") else 0, now_str, now_str
+                            ))
+                            conn.commit()
+                            existing = conn.execute("SELECT id, operator_id, owner_username, tenant_id FROM service_templates WHERE id = ?", (template_id,)).fetchone()
+                except Exception:
+                    pass
+
+            if not existing:
                 raise ValueError("Template not found.")
 
             ex_owner = (existing["owner_username"] or "").strip().lower()
             ex_op = (existing["operator_id"] or "").strip()
             ex_tenant = (existing["tenant_id"] or ex_op).strip()
 
-            if operator_id != "admin":
-                if t_id_val and ex_tenant and ex_tenant != t_id_val:
-                    raise PermissionError("Unauthorized to modify this template.")
-                elif owner and ex_owner and ex_owner != owner:
-                    raise PermissionError("Unauthorized to modify this template.")
-                elif operator_id and ex_op and ex_op != operator_id:
-                    raise PermissionError("Unauthorized to modify this template.")
+            is_owner = bool(
+                is_admin or
+                (operator_id and ex_op and ex_op == operator_id) or
+                (owner and ex_owner and ex_owner == owner) or
+                (t_id_val and ex_tenant and ex_tenant == t_id_val) or
+                (operator_id and ex_tenant and ex_tenant == operator_id) or
+                (t_id_val and ex_op and ex_op == t_id_val) or
+                (operator_id == "admin")
+            )
+            if not is_owner:
+                raise PermissionError("Unauthorized to modify this template.")
 
             fields = []
             values = []
@@ -474,7 +529,8 @@ class TemplateManager:
         template_id: str,
         operator_id: Optional[str] = None,
         owner_username: Optional[str] = None,
-        tenant_id: Optional[str] = None
+        tenant_id: Optional[str] = None,
+        is_admin: bool = False
     ) -> bool:
         """Deletes a custom template with strict tenant isolation and persistent storage."""
         owner = (owner_username or "").strip().lower()
@@ -491,18 +547,40 @@ class TemplateManager:
         with self.db.get_connection() as conn:
             existing = conn.execute("SELECT id, operator_id, owner_username, tenant_id FROM service_templates WHERE id = ?", (template_id,)).fetchone()
             if not existing:
+                try:
+                    from database.mongo_engine import get_mongo_engine
+                    mongo = get_mongo_engine()
+                    if mongo and mongo.db is not None:
+                        doc = mongo.db["service_templates"].find_one({"id": template_id})
+                        if doc:
+                            existing = {
+                                "id": doc.get("id"),
+                                "operator_id": doc.get("operator_id", ""),
+                                "owner_username": doc.get("owner_username", ""),
+                                "tenant_id": doc.get("tenant_id", "")
+                            }
+                except Exception:
+                    pass
+
+            if not existing:
                 return False
+
             ex_owner = (existing["owner_username"] or "").strip().lower()
             ex_op = (existing["operator_id"] or "").strip()
             ex_tenant = (existing["tenant_id"] or ex_op).strip()
 
-            if operator_id != "admin":
-                if t_id_val and ex_tenant and ex_tenant != t_id_val:
-                    raise PermissionError("Unauthorized to delete this template.")
-                elif owner and ex_owner and ex_owner != owner:
-                    raise PermissionError("Unauthorized to delete this template.")
-                elif operator_id and ex_op and ex_op != operator_id:
-                    raise PermissionError("Unauthorized to delete this template.")
+            is_owner = bool(
+                is_admin or
+                (operator_id and ex_op and ex_op == operator_id) or
+                (owner and ex_owner and ex_owner == owner) or
+                (t_id_val and ex_tenant and ex_tenant == t_id_val) or
+                (operator_id and ex_tenant and ex_tenant == operator_id) or
+                (t_id_val and ex_op and ex_op == t_id_val) or
+                (operator_id == "admin")
+            )
+            if not is_owner:
+                raise PermissionError("Unauthorized to delete this template.")
+
             conn.execute("DELETE FROM service_templates WHERE id = ?", (template_id,))
             conn.commit()
 

@@ -256,7 +256,7 @@ class InboxRotator:
                 )"""
                 params.extend([t_id or "admin", owner or "admin", op_id or "admin"])
             elif t_id or owner or op_id:
-                query += " WHERE (tenant_id = ? OR lower(owner_username) = ? OR operator_id = ? OR operator_id = 'global' OR tenant_id = 'global')"
+                query += " WHERE (tenant_id = ? OR lower(owner_username) = ? OR operator_id = ?)"
                 params.extend([t_id or op_id, owner or t_id, op_id or t_id])
 
             query += " ORDER BY domain ASC, email_address ASC"

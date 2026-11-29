@@ -729,8 +729,9 @@ def create_service_template(req: TemplateCreateRequest, current_user: Dict[str, 
 def update_service_template(template_id: str, req: TemplateUpdateRequest, current_user: Dict[str, Any] = Depends(get_current_user)):
     """Updates an existing custom proposal template."""
     mgr = get_template_manager()
+    is_admin = current_user.get("role") == "admin"
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
-    op_id = current_user["id"] if current_user.get("role") == "operator" else None
+    op_id = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
     try:
         return mgr.update_template(
@@ -742,7 +743,8 @@ def update_service_template(template_id: str, req: TemplateUpdateRequest, curren
             body_template=req.body_template,
             is_default=req.is_default,
             owner_username=owner_u,
-            tenant_id=tenant_id
+            tenant_id=tenant_id,
+            is_admin=is_admin
         )
     except (ValueError, PermissionError) as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -752,11 +754,18 @@ def update_service_template(template_id: str, req: TemplateUpdateRequest, curren
 def delete_service_template(template_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
     """Deletes a custom proposal template."""
     mgr = get_template_manager()
+    is_admin = current_user.get("role") == "admin"
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
-    op_id = current_user["id"] if current_user.get("role") == "operator" else None
+    op_id = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
     try:
-        deleted = mgr.delete_template(template_id, operator_id=op_id, owner_username=owner_u, tenant_id=tenant_id)
+        deleted = mgr.delete_template(
+            template_id=template_id,
+            operator_id=op_id,
+            owner_username=owner_u,
+            tenant_id=tenant_id,
+            is_admin=is_admin
+        )
         if not deleted:
             raise HTTPException(status_code=404, detail="Template not found.")
         return {"success": True, "deleted_template_id": template_id}
@@ -1511,16 +1520,50 @@ def enroll_mailbox(req: MailboxCreateRequest, current_user: Dict[str, Any] = Dep
 def update_mailbox(mailbox_id: str, req: MailboxUpdateRequest, current_user: Dict[str, Any] = Depends(get_current_user)):
     """Updates configuration for an enrolled mailbox."""
     db = get_db_engine()
+    is_admin = current_user.get("role") == "admin"
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
+    op_id = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
+
+    existing = None
     with db.get_connection() as conn:
-        existing = conn.execute("SELECT id, operator_id, owner_username, COALESCE(tenant_id, operator_id) as tenant_id FROM mailbox_rotator WHERE id = ?", (mailbox_id,)).fetchone()
+        row = conn.execute("SELECT id, operator_id, owner_username, email_address, COALESCE(tenant_id, operator_id) as tenant_id FROM mailbox_rotator WHERE id = ?", (mailbox_id,)).fetchone()
+        if row:
+            existing = dict(row)
+        else:
+            # Check MongoDB Atlas if missing from SQLite
+            try:
+                from database.mongo_engine import get_mongo_engine
+                mongo = get_mongo_engine()
+                if mongo and mongo.db is not None:
+                    doc = mongo.db.mailboxes.find_one({"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]})
+                    if doc:
+                        existing = {
+                            "id": doc.get("id") or doc.get("mailbox_id"),
+                            "operator_id": doc.get("operator_id", ""),
+                            "owner_username": doc.get("owner_username", ""),
+                            "email_address": doc.get("email_address", ""),
+                            "tenant_id": doc.get("tenant_id") or doc.get("operator_id", "")
+                        }
+            except Exception:
+                pass
+
         if not existing:
             raise HTTPException(status_code=404, detail="Mailbox not found.")
 
         ex_owner = (existing["owner_username"] or "").strip().lower()
-        ex_tenant = (existing["tenant_id"] or existing["operator_id"] or "").strip()
-        if current_user.get("role") != "admin" and existing["operator_id"] != current_user["id"] and ex_owner != owner_u and ex_tenant != tenant_id:
+        ex_op = (existing["operator_id"] or "").strip()
+        ex_tenant = (existing["tenant_id"] or ex_op).strip()
+
+        is_owner = bool(
+            is_admin or
+            ex_op == op_id or
+            ex_owner == owner_u or
+            ex_tenant == tenant_id or
+            ex_op == tenant_id or
+            ex_tenant == op_id
+        )
+        if not is_owner:
             raise HTTPException(status_code=403, detail="Forbidden: You can only edit your own mailboxes.")
 
         fields = []
@@ -1586,27 +1629,67 @@ def update_mailbox(mailbox_id: str, req: MailboxUpdateRequest, current_user: Dic
 def delete_mailbox(mailbox_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
     """Deletes an enrolled mailbox."""
     db = get_db_engine()
+    is_admin = current_user.get("role") == "admin"
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
+    op_id = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
+
+    existing = None
     with db.get_connection() as conn:
-        existing = conn.execute("SELECT id, operator_id, owner_username, email_address, COALESCE(tenant_id, operator_id) as tenant_id FROM mailbox_rotator WHERE id = ?", (mailbox_id,)).fetchone()
+        row = conn.execute("SELECT id, operator_id, owner_username, email_address, COALESCE(tenant_id, operator_id) as tenant_id FROM mailbox_rotator WHERE id = ?", (mailbox_id,)).fetchone()
+        if row:
+            existing = dict(row)
+        else:
+            # Check MongoDB Atlas if missing from SQLite
+            try:
+                from database.mongo_engine import get_mongo_engine
+                mongo = get_mongo_engine()
+                if mongo and mongo.db is not None:
+                    doc = mongo.db.mailboxes.find_one({"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]})
+                    if doc:
+                        existing = {
+                            "id": doc.get("id") or doc.get("mailbox_id"),
+                            "operator_id": doc.get("operator_id", ""),
+                            "owner_username": doc.get("owner_username", ""),
+                            "email_address": doc.get("email_address", ""),
+                            "tenant_id": doc.get("tenant_id") or doc.get("operator_id", "")
+                        }
+            except Exception:
+                pass
+
         if not existing:
             raise HTTPException(status_code=404, detail="Mailbox not found.")
 
         ex_owner = (existing["owner_username"] or "").strip().lower()
-        ex_tenant = (existing["tenant_id"] or existing["operator_id"] or "").strip()
-        if current_user.get("role") != "admin" and existing["operator_id"] != current_user["id"] and ex_owner != owner_u and ex_tenant != tenant_id:
+        ex_op = (existing["operator_id"] or "").strip()
+        ex_tenant = (existing["tenant_id"] or ex_op).strip()
+
+        is_owner = bool(
+            is_admin or
+            ex_op == op_id or
+            ex_owner == owner_u or
+            ex_tenant == tenant_id or
+            ex_op == tenant_id or
+            ex_tenant == op_id
+        )
+        if not is_owner:
             raise HTTPException(status_code=403, detail="Forbidden: You can only delete your own mailboxes.")
 
-        conn.execute("DELETE FROM mailbox_rotator WHERE id = ?", (mailbox_id,))
+        conn.execute("DELETE FROM mailbox_rotator WHERE id = ? OR lower(email_address) = ?", (mailbox_id, str(existing.get("email_address", "")).lower()))
         conn.commit()
 
     try:
         from database.mongo_engine import get_mongo_engine
         mongo = get_mongo_engine()
-        mongo.db["mailboxes"].delete_one({"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]})
+        mongo.db["mailboxes"].delete_many({"$or": [
+            {"id": mailbox_id},
+            {"mailbox_id": mailbox_id},
+            {"email_address": str(existing.get("email_address", "")).lower()}
+        ]})
     except Exception:
         pass
+
+    return {"success": True, "deleted_id": mailbox_id, "email": existing.get("email_address", "")}
 
     return {"success": True, "deleted_id": mailbox_id, "email": existing["email_address"]}
 

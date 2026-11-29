@@ -330,22 +330,24 @@ class MongoDatabaseEngine:
                         {"owner_id": op}
                     ]
                 }
-            # Admin broad scope: admin's own data + legacy/unassigned records
-            admin_identities = [k for k in [u_id, t_id, u_name, "admin", "h.huddair", "global", "", None] if k is not None]
+            # Admin workspace scope: admin's own data + legacy/unassigned records (never operator personal data)
+            admin_identities = [k for k in [u_id, t_id, u_name, "admin", "h.huddair", "global"] if k]
             clauses = [
                 {"tenant_id": {"$in": admin_identities}},
                 {"operator_id": {"$in": admin_identities}},
-                {"owner_username": {"$in": admin_identities}},
-                {"tenant_id": {"$exists": False}},
-                {"operator_id": {"$exists": False}},
-                {"owner_username": {"$exists": False}}
+                {"owner_username": {"$in": ["admin", "h.huddair", u_name] if u_name else ["admin", "h.huddair"]}},
+                {"user_id": {"$in": admin_identities}},
+                {"owner_id": {"$in": admin_identities}},
+                {
+                    "operator_id": {"$in": [None, "", "admin", "global"]},
+                    "owner_username": {"$in": [None, "", "admin", "h.huddair"]},
+                    "tenant_id": {"$in": [None, "", "admin", "global"]}
+                }
             ]
             if allow_global:
                 clauses.extend([
                     {"operator_id": "global"},
-                    {"tenant_id": "global"},
-                    {"is_default": True},
-                    {"is_default": 1}
+                    {"tenant_id": "global"}
                 ])
             return {"$or": clauses}
         else:
@@ -358,13 +360,6 @@ class MongoDatabaseEngine:
                 {"user_id": {"$in": op_identities}},
                 {"owner_id": {"$in": op_identities}}
             ]
-            if allow_global:
-                clauses.extend([
-                    {"operator_id": "global"},
-                    {"tenant_id": "global"},
-                    {"is_default": True},
-                    {"is_default": 1}
-                ])
             return {"$or": clauses}
 
     @staticmethod
@@ -769,10 +764,25 @@ class MongoDatabaseEngine:
                 {"status": {"$in": ["HOT_LEAD", "hot_lead"]}},
             ]
         }
-        if not (is_admin and not op_id):
+        if is_admin and not op_id:
+            admin_identities = [k for k in ["admin", "h.huddair", owner, op_id] if k]
+            admin_filter = {
+                "$or": [
+                    {"owner_username": {"$in": admin_identities}},
+                    {"operator_id": {"$in": admin_identities}},
+                    {"tenant_id": {"$in": admin_identities}},
+                    {
+                        "owner_username": {"$in": [None, "", "admin", "h.huddair"]},
+                        "operator_id": {"$in": [None, "", "admin", "global"]},
+                        "tenant_id": {"$in": [None, "", "admin", "global"]}
+                    }
+                ]
+            }
+            q = {"$and": [q, admin_filter]} if q else admin_filter
+        else:
             tenant_filter = self._build_tenant_filter(owner_username=owner, operator_id=op_id, tenant_id=t_id)
             if tenant_filter:
-                q = {"$and": [q, tenant_filter]}
+                q = {"$and": [q, tenant_filter]} if q else tenant_filter
 
         try:
             cursor = self.db.inbox_replies.find(q).sort("received_at", -1)
@@ -802,7 +812,22 @@ class MongoDatabaseEngine:
         t_id = (tenant_id or "").strip() or op_id or owner
 
         q: Dict[str, Any] = {}
-        if not (is_admin and not op_id):
+        if is_admin and not op_id:
+            admin_identities = [k for k in ["admin", "h.huddair", owner, op_id] if k]
+            admin_filter = {
+                "$or": [
+                    {"owner_username": {"$in": admin_identities}},
+                    {"operator_id": {"$in": admin_identities}},
+                    {"tenant_id": {"$in": admin_identities}},
+                    {
+                        "owner_username": {"$in": [None, "", "admin", "h.huddair"]},
+                        "operator_id": {"$in": [None, "", "admin", "global"]},
+                        "tenant_id": {"$in": [None, "", "admin", "global"]}
+                    }
+                ]
+            }
+            q = admin_filter
+        else:
             tenant_filter = self._build_tenant_filter(owner_username=owner, operator_id=op_id, tenant_id=t_id)
             if tenant_filter:
                 q = tenant_filter
@@ -1518,7 +1543,7 @@ class MongoDatabaseEngine:
         if self.db is None:
             return []
 
-        scope_filter = self.build_scope_filter(current_user=current_user, operator_id=operator_id, allow_global=True)
+        scope_filter = self.build_scope_filter(current_user=current_user, operator_id=operator_id, allow_global=False)
         try:
             cursor = self.db.mailboxes.find(scope_filter)
             items = []
@@ -1561,7 +1586,7 @@ class MongoDatabaseEngine:
         if self.db is None:
             return []
 
-        scope_filter = self.build_scope_filter(current_user=current_user, operator_id=operator_id, allow_global=True)
+        scope_filter = self.build_scope_filter(current_user=current_user, operator_id=operator_id, allow_global=False)
         try:
             cursor = self.db.service_templates.find(scope_filter).sort([("is_default", -1), ("title", 1)])
             items = []
