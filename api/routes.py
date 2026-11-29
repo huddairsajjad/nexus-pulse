@@ -1680,18 +1680,37 @@ def delete_mailbox(mailbox_id: str, current_user: Dict[str, Any] = Depends(get_c
 
     try:
         from database.mongo_engine import get_mongo_engine
+        import re
+        from bson import ObjectId
         mongo = get_mongo_engine()
-        mongo.db["mailboxes"].delete_many({"$or": [
-            {"id": mailbox_id},
-            {"mailbox_id": mailbox_id},
-            {"email_address": str(existing.get("email_address", "")).lower()}
-        ]})
+        if mongo and mongo.db is not None:
+            del_or = [
+                {"id": mailbox_id},
+                {"mailbox_id": mailbox_id},
+                {"_id": mailbox_id}
+            ]
+            if existing and existing.get("id"):
+                del_or.append({"id": existing["id"]})
+                del_or.append({"mailbox_id": existing["id"]})
+            if existing and existing.get("email_address"):
+                em = str(existing["email_address"]).strip().lower()
+                del_or.append({"email_address": em})
+                try:
+                    del_or.append({"email_address": {"$regex": f"^{re.escape(em)}$", "$options": "i"}})
+                except Exception:
+                    pass
+            try:
+                if ObjectId.is_valid(mailbox_id):
+                    del_or.append({"_id": ObjectId(mailbox_id)})
+                if existing and existing.get("id") and ObjectId.is_valid(str(existing["id"])):
+                    del_or.append({"_id": ObjectId(str(existing["id"]))})
+            except Exception:
+                pass
+            mongo.db["mailboxes"].delete_many({"$or": del_or})
     except Exception:
         pass
 
     return {"success": True, "deleted_id": mailbox_id, "email": existing.get("email_address", "")}
-
-    return {"success": True, "deleted_id": mailbox_id, "email": existing["email_address"]}
 
 
 # -------------------------------------------------------------

@@ -2178,8 +2178,9 @@ function doPost(e) {
         method: "DELETE",
         headers: token ? { Authorization: `Bearer ${token}` } : {}
       });
-      const data = await resp.json();
+      const data = await resp.json().catch(() => ({}));
       if (resp.ok) {
+        setMailboxes(prev => prev.filter(m => m.id !== mb.id && m.email_address !== mb.email_address));
         setAlertBanner({ type: "info", message: `Mailbox '${mb.email_address}' removed from rotator pool.` });
         fetchData();
       } else {
@@ -2564,11 +2565,16 @@ function doPost(e) {
         headers: token ? { Authorization: `Bearer ${token}` } : {}
       });
       if (resp.ok) {
+        setTemplatesList(prev => prev.filter(t => t.id !== tplId));
         setAlertBanner({ type: "info", message: "Template removed." });
         fetchData();
+      } else {
+        const err = await resp.json().catch(() => ({}));
+        alert(err.detail || "Failed to delete template.");
       }
     } catch (e) {
       console.error(e);
+      alert("Template delete error.");
     }
   };
 

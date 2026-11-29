@@ -73,22 +73,40 @@ class TestOperatorSelfServiceE2E(unittest.TestCase):
         except Exception:
             pass
 
-    def test_01_operator_auto_seeded_starter_template_and_edit_delete(self):
-        """New operator with 0 templates gets an owned, editable starter template (no uneditable admin template)."""
+    def test_01_operator_zero_seed_template_crud_and_persistent_deletion(self):
+        """New operator with 0 templates sees clean empty state; creates, edits, and deletes template which stays deleted."""
         headers_a = {"Authorization": f"Bearer {self.op_a_token}"}
 
-        # 1. GET /api/templates should auto-seed a template owned by Operator A
+        # 1. Zero-seed policy: New operator with 0 templates gets clean empty list (no auto-seeding/synthetic records)
         res = self.client.get("/api/templates", headers=headers_a)
         self.assertEqual(res.status_code, 200, res.text)
-        templates = res.json()
-        self.assertEqual(len(templates), 1, "New operator must receive exactly 1 starter template")
-        tpl = templates[0]
-        self.assertEqual(tpl["title"], "Commercial Tender Proposal")
-        self.assertEqual(tpl["operator_id"], self.op_a_id)
+        self.assertEqual(res.json(), [], "Operator with 0 templates must see empty list without auto-seed")
 
-        # 2. Operator A can edit this starter template without 'Unauthorized to modify' error
+        # 2. Operator A creates a template
+        create_res = self.client.post(
+            "/api/templates",
+            headers=headers_a,
+            json={
+                "title": "Commercial Tender Proposal",
+                "niche": "Commercial Construction",
+                "subject_template": "Commercial Collaboration // {{company_name}} [{{country}}]",
+                "body_template": "Dear {{company_name}} estimating team,\nWe deliver takeoffs.",
+                "is_default": True
+            }
+        )
+        self.assertEqual(create_res.status_code, 200, create_res.text)
+        tpl = create_res.json()
+        self.assertEqual(tpl["operator_id"], self.op_a_id)
+        tpl_id = tpl["id"]
+
+        # 3. GET /api/templates reflects exactly 1 template (sidebar badge = 1)
+        res_after_create = self.client.get("/api/templates", headers=headers_a)
+        self.assertEqual(res_after_create.status_code, 200)
+        self.assertEqual(len(res_after_create.json()), 1)
+
+        # 4. Operator A can edit this template without 'Unauthorized to modify' error
         edit_res = self.client.put(
-            f"/api/templates/{tpl['id']}",
+            f"/api/templates/{tpl_id}",
             headers=headers_a,
             json={
                 "title": "Commercial Tender Proposal - Updated",
@@ -101,10 +119,21 @@ class TestOperatorSelfServiceE2E(unittest.TestCase):
         self.assertEqual(edit_res.status_code, 200, edit_res.text)
         self.assertTrue(edit_res.json()["updated"])
 
-        # 3. Operator A can delete this template without error
-        del_res = self.client.delete(f"/api/templates/{tpl['id']}", headers=headers_a)
+        # 5. Operator A can delete this template without error
+        del_res = self.client.delete(f"/api/templates/{tpl_id}", headers=headers_a)
         self.assertEqual(del_res.status_code, 200, del_res.text)
         self.assertTrue(del_res.json()["success"])
+
+        # 6. Re-fetching /api/templates confirms template stays deleted (0 templates, badge count = 0, no zero-seed re-injection)
+        res_after_del = self.client.get("/api/templates", headers=headers_a)
+        self.assertEqual(res_after_del.status_code, 200)
+        self.assertEqual(len(res_after_del.json()), 0, "Deleted template must not reappear or be re-seeded")
+        self.assertEqual(res_after_del.json(), [])
+
+        # 7. Confirm record is truly deleted from MongoDB
+        if self.mongo and self.mongo.db is not None:
+            m_doc = self.mongo.db["service_templates"].find_one({"id": tpl_id})
+            self.assertIsNone(m_doc, "Template must be deleted from persistent MongoDB Atlas")
 
     def test_02_operator_custom_template_crud_and_cross_isolation(self):
         """Operator A creates a template; Operator A can edit/delete it; Operator B cannot see or modify it."""

@@ -231,32 +231,6 @@ class TemplateManager:
                 seen.add(k)
                 final_tpl.append(t)
 
-        # Auto-seed starter template under operator's own ownership if empty
-        if not is_admin and len(final_tpl) == 0 and (op_id or owner):
-            try:
-                starter = self.create_template(
-                    operator_id=op_id or owner,
-                    title="Commercial Tender Proposal",
-                    niche="Commercial Construction",
-                    subject_template="Commercial Collaboration // {{company_name}} [{{country}}]",
-                    body_template=(
-                        "Dear Estimating & Project Management Team at {{company_name}},\n\n"
-                        "We are reaching out to submit our credentials and commercial capacity for upcoming {{niche}} packages in {{country}}.\n\n"
-                        "Our team delivers high-precision takeoffs, competitive subcontractor pricing, and rapid estimating turnaround.\n\n"
-                        "Please confirm the right contact or portal to submit our credentials.\n\n"
-                        "Best regards,\n"
-                        "Commercial Estimating Department\n\n"
-                        "---\n"
-                        "To opt-out from future communications, reply 'STOP' to be removed immediately."
-                    ),
-                    is_default=True,
-                    owner_username=owner,
-                    tenant_id=t_id or op_id or owner
-                )
-                final_tpl.append(starter)
-            except Exception:
-                pass
-
         return sorted(final_tpl, key=lambda x: (not x.get("is_default", 0), x.get("title", "")))
 
     def get_template(self, template_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -277,13 +251,21 @@ class TemplateManager:
         # Fallback to persistent MongoDB
         try:
             from database.mongo_engine import get_mongo_engine
+            from bson import ObjectId
             mongo = get_mongo_engine()
-            doc = mongo.db["service_templates"].find_one({"id": template_id})
-            if doc:
-                doc.pop("_id", None)
-                if tenant_id and doc.get("tenant_id") and doc["tenant_id"] not in (tenant_id, "global", "admin"):
-                    return None
-                return doc
+            if mongo and mongo.db is not None:
+                or_conds = [{"id": template_id}, {"_id": template_id}]
+                try:
+                    if ObjectId.is_valid(template_id):
+                        or_conds.append({"_id": ObjectId(template_id)})
+                except Exception:
+                    pass
+                doc = mongo.db["service_templates"].find_one({"$or": or_conds})
+                if doc:
+                    doc.pop("_id", None)
+                    if tenant_id and doc.get("tenant_id") and doc["tenant_id"] not in (tenant_id, "global", "admin"):
+                        return None
+                    return doc
         except Exception:
             pass
         return None
@@ -424,7 +406,8 @@ class TemplateManager:
                 pass
 
         with self.db.get_connection() as conn:
-            existing = conn.execute("SELECT id, operator_id, owner_username, tenant_id FROM service_templates WHERE id = ?", (template_id,)).fetchone()
+            row = conn.execute("SELECT id, operator_id, owner_username, tenant_id FROM service_templates WHERE id = ?", (template_id,)).fetchone()
+            existing = dict(row) if row else None
             if not existing:
                 try:
                     from database.mongo_engine import get_mongo_engine
@@ -545,16 +528,24 @@ class TemplateManager:
             except Exception:
                 pass
         with self.db.get_connection() as conn:
-            existing = conn.execute("SELECT id, operator_id, owner_username, tenant_id FROM service_templates WHERE id = ?", (template_id,)).fetchone()
+            row = conn.execute("SELECT id, operator_id, owner_username, tenant_id FROM service_templates WHERE id = ?", (template_id,)).fetchone()
+            existing = dict(row) if row else None
             if not existing:
                 try:
                     from database.mongo_engine import get_mongo_engine
+                    from bson import ObjectId
                     mongo = get_mongo_engine()
                     if mongo and mongo.db is not None:
-                        doc = mongo.db["service_templates"].find_one({"id": template_id})
+                        or_conds = [{"id": template_id}, {"_id": template_id}]
+                        try:
+                            if ObjectId.is_valid(template_id):
+                                or_conds.append({"_id": ObjectId(template_id)})
+                        except Exception:
+                            pass
+                        doc = mongo.db["service_templates"].find_one({"$or": or_conds})
                         if doc:
                             existing = {
-                                "id": doc.get("id"),
+                                "id": doc.get("id") or str(doc.get("_id")),
                                 "operator_id": doc.get("operator_id", ""),
                                 "owner_username": doc.get("owner_username", ""),
                                 "tenant_id": doc.get("tenant_id", "")
@@ -581,14 +572,31 @@ class TemplateManager:
             if not is_owner:
                 raise PermissionError("Unauthorized to delete this template.")
 
-            conn.execute("DELETE FROM service_templates WHERE id = ?", (template_id,))
+            target_id = str(existing.get("id") or template_id)
+            conn.execute("DELETE FROM service_templates WHERE id = ? OR id = ?", (template_id, target_id))
             conn.commit()
 
         # Delete from persistent MongoDB
         try:
             from database.mongo_engine import get_mongo_engine
+            from bson import ObjectId
             mongo = get_mongo_engine()
-            mongo.db["service_templates"].delete_one({"id": template_id})
+            if mongo and mongo.db is not None:
+                del_filters = [
+                    {"id": template_id},
+                    {"_id": template_id}
+                ]
+                if existing and existing.get("id"):
+                    del_filters.append({"id": existing["id"]})
+                    del_filters.append({"_id": existing["id"]})
+                try:
+                    if ObjectId.is_valid(template_id):
+                        del_filters.append({"_id": ObjectId(template_id)})
+                    if existing and existing.get("id") and ObjectId.is_valid(str(existing["id"])):
+                        del_filters.append({"_id": ObjectId(str(existing["id"]))})
+                except Exception:
+                    pass
+                mongo.db["service_templates"].delete_many({"$or": del_filters})
         except Exception:
             pass
 
