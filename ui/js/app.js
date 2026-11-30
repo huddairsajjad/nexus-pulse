@@ -906,6 +906,8 @@ function NexusPulseApp() {
             localStorage.removeItem("nexus_user");
             setUser(null);
             setToken("");
+            setLoginUsername("");
+            setLoginPassword("");
           } else {
             setSetupRequired(false);
           }
@@ -1087,6 +1089,9 @@ function NexusPulseApp() {
     localStorage.removeItem("nexus_user");
     setUser(null);
     setToken("");
+    // Reset all auth form fields to blank on sign-out — no pre-filled credentials
+    setLoginUsername("");
+    setLoginPassword("");
     adminProfileLoadedRef.current = false;
     adminFormDirtyRef.current = false;
     const defaultTheme = localStorage.getItem("nexus_theme") || "obsidian-glass";

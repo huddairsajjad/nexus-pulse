@@ -8,6 +8,7 @@ Auto-matches target category to the corresponding user-defined template.
 
 import os
 import re
+import random
 import urllib.parse
 import uuid
 from datetime import datetime, timezone
@@ -691,7 +692,74 @@ class TemplateManager:
 
         # Sanitize spam triggers (normalize excessive '!' and ALL-CAPS subject)
         sanitized = self.sanitize_content(subj, body)
-        return {"subject": sanitized["subject"], "body": sanitized["body"]}
+        # Apply light spintax variation on greetings/closings for deliverability
+        spun_body = self._apply_light_spintax(sanitized["body"])
+        return {"subject": sanitized["subject"], "body": spun_body}
+
+    @staticmethod
+    def _apply_light_spintax(text: str) -> str:
+        """
+        Applies light synonym variation on email greetings and closings for deliverability.
+        Only replaces the FIRST occurrence to avoid over-spinning.
+        Uses a content-hash seed so variation is consistent within a session but differs
+        across different leads/sends for natural variation.
+
+        Deliverability notes:
+        - Use clean plain-text, no HTML tracking pixels or encoded redirect links.
+        - Configure SPF/DKIM/DMARC on your sending domain (avoid free @gmail.com for bulk).
+        - Respect daily send caps per mailbox (set in Inbox Rotator > daily_limit).
+        """
+        _SPINTAX_MAP = [
+            (
+                "Dear Team at",
+                ["Dear Team at", "Hello Team at", "Hi Team at", "Good day, Team at"],
+            ),
+            (
+                "Dear Estimating & Project Management Team at",
+                [
+                    "Dear Estimating & Project Management Team at",
+                    "Hello Project Management Team at",
+                    "Dear Commercial Estimating Team at",
+                ],
+            ),
+            (
+                "Dear Commercial Procurement Team at",
+                [
+                    "Dear Commercial Procurement Team at",
+                    "Hello Procurement Team at",
+                    "Dear Procurement Team at",
+                ],
+            ),
+            (
+                "Dear Commercial Team at",
+                ["Dear Commercial Team at", "Hello Commercial Team at", "Hi Commercial Team at"],
+            ),
+            (
+                "Best regards,",
+                ["Best regards,", "Kind regards,", "Warm regards,", "Sincerely,"],
+            ),
+            (
+                "Thank you for your response.",
+                [
+                    "Thank you for your response.",
+                    "Thank you for getting back to us.",
+                    "Many thanks for your reply.",
+                    "Thanks for reaching out.",
+                ],
+            ),
+            (
+                "We are reaching out",
+                ["We are reaching out", "We wanted to connect", "We're writing to you"],
+            ),
+        ]
+        # Seed randomness from content hash so each unique lead gets its own variation
+        seed_val = hash(text[:80]) & 0xFFFFFFFF
+        rng = random.Random(seed_val)
+        for phrase, variants in _SPINTAX_MAP:
+            if phrase in text:
+                choice = rng.choice(variants)
+                text = text.replace(phrase, choice, 1)
+        return text
 
 
 _global_template_manager = None

@@ -1148,13 +1148,33 @@ class UserManager:
         and cryptographically signed license key.
         """
         clean_user = username.strip()
+        clean_email = email.strip().lower() if email else ""
         if len(password) < 6:
             raise ValueError("Password must be at least 6 characters.")
+        if not clean_email:
+            raise ValueError("Email address is required.")
+
+        # --- Unique email check: MongoDB first, then SQLite ---
+        try:
+            from database.mongo_engine import get_mongo_engine
+            _m = get_mongo_engine()
+            if _m and _m.db is not None:
+                import re as _re
+                _email_match = _m.db.users.find_one({"email": {"$regex": f"^{_re.escape(clean_email)}$", "$options": "i"}})
+                if _email_match:
+                    raise ValueError("An account with this email address already exists.")
+        except ValueError:
+            raise
+        except Exception:
+            pass
 
         with self.db.get_connection() as conn:
             existing = conn.execute("SELECT id FROM users WHERE lower(username) = lower(?)", (clean_user,)).fetchone()
             if existing:
                 raise ValueError(f"Username '{clean_user}' already exists.")
+            email_existing = conn.execute("SELECT id FROM users WHERE lower(email) = lower(?)", (clean_email,)).fetchone()
+            if email_existing:
+                raise ValueError("An account with this email address already exists.")
 
             user_id = str(uuid.uuid4())
             pass_hash = hash_password(password)  # BCRYPT
@@ -1177,7 +1197,7 @@ class UserManager:
                     trial_active, trial_status, subscription_status
                 ) VALUES (?, ?, ?, ?, 'operator', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
-                user_id, user_id, clean_user, pass_hash, full_name.strip(), email.strip().lower(),
+                user_id, user_id, clean_user, pass_hash, full_name.strip(), clean_email,
                 target_device, 1 if device_lock_enabled else 0, exp_date,
                 daily_scrape_quota, daily_send_quota, license_token,
                 trial_active, trial_status, subscription_status
@@ -1196,7 +1216,7 @@ class UserManager:
                     "password_hash": pass_hash,
                     "role": "operator",
                     "full_name": full_name.strip(),
-                    "email": email.strip().lower(),
+                    "email": clean_email,
                     "is_active": 1,
                     "device_lock_id": target_device,
                     "device_lock_enabled": 1 if device_lock_enabled else 0,
@@ -1332,9 +1352,11 @@ class UserManager:
 
     def delete_operator_account(self, user_id: str) -> Dict[str, Any]:
         """
-        Permanently deletes an operator account.
+        Permanently deletes an operator account with full cascade deletion.
         Enforces strict protection: Master Administrator accounts cannot be deleted.
-        Revokes active sessions and clears user record while preserving production data.
+        Revokes active sessions and cascade-deletes ALL associated records from
+        every MongoDB collection (leads, outreach, mailboxes, templates, replies,
+        hot_leads, blacklist, deliverability) for strict multi-tenant cleanup.
         """
         with self.db.get_connection() as conn:
             row = conn.execute("SELECT id, username, role, full_name FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -1350,14 +1372,50 @@ class UserManager:
             except Exception:
                 pass
 
-            # 2. Delete user record
+            # 2. Cascade delete all operator-scoped SQLite records
+            cascade_tables = [
+                ("leads", "operator_id"),
+                ("outreach_queue", "operator_id"),
+                ("mailbox_rotator", "operator_id"),
+                ("service_templates", "operator_id"),
+                ("inbox_replies", "operator_id"),
+                ("hot_leads", "operator_id"),
+                ("blacklist_rules", "operator_id"),
+                ("deliverability_stats", "operator_id"),
+                ("outreach_logs", "operator_id"),
+            ]
+            for table, col in cascade_tables:
+                try:
+                    conn.execute(f"DELETE FROM {table} WHERE {col} = ?", (user_id,))
+                except Exception:
+                    pass
+
+            # 3. Delete user record
             conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
             conn.commit()
 
+            # 4. Cascade delete from MongoDB (all collections)
             try:
                 from database.mongo_engine import get_mongo_engine
                 m_eng = get_mongo_engine()
                 if m_eng and m_eng.db is not None:
+                    # Scope filter: match by operator_id or owner_username
+                    cascade_filter = {"$or": [
+                        {"operator_id": user_id},
+                        {"owner_username": username.lower()},
+                        {"tenant_id": user_id},
+                    ]}
+                    for coll_name in [
+                        "leads", "outreach_queue", "mailboxes", "service_templates",
+                        "inbox_replies", "hot_leads", "blacklist_rules", "deliverability_stats",
+                        "outreach_logs", "approval_queue"
+                    ]:
+                        try:
+                            coll = m_eng.db[coll_name]
+                            coll.delete_many(cascade_filter)
+                        except Exception:
+                            pass
+                    # Delete user document
                     m_eng.delete_user(user_id)
             except Exception:
                 pass
@@ -1366,7 +1424,7 @@ class UserManager:
                 "success": True,
                 "deleted_id": user_id,
                 "username": username,
-                "message": f"Operator '{username}' was permanently removed."
+                "message": f"Operator '{username}' and all associated records were permanently removed."
             }
 
     # -------------------------------------------------------------
@@ -1663,6 +1721,91 @@ class UserManager:
             "status": "REJECTED",
             "message": "Subscription request rejected."
         }
+
+    # -------------------------------------------------------------
+    # STARTUP CLEANUP: Remove extra admin accounts (keep only h.huddair)
+    # -------------------------------------------------------------
+    def cleanup_extra_admin_accounts(self) -> Dict[str, Any]:
+        """
+        One-time startup cleanup: removes any admin accounts other than the
+        single Master Admin ('h.huddair') and cascade-deletes their associated records.
+        Also removes legacy test accounts ('prod_master_admin', 'operator' admin).
+        Runs at startup and is a no-op if only h.huddair exists.
+        """
+        MASTER_USERNAME = "h.huddair"
+        removed = []
+
+        try:
+            from database.mongo_engine import get_mongo_engine
+            m_eng = get_mongo_engine()
+            if m_eng and m_eng.db is not None:
+                # Find all admin accounts that are NOT the master admin
+                extra_admins = list(m_eng.db.users.find(
+                    {"role": "admin", "username": {"$not": {"$regex": f"^{MASTER_USERNAME}$", "$options": "i"}}}
+                ))
+                for doc in extra_admins:
+                    uid = doc.get("id") or str(doc.get("_id", ""))
+                    uname = doc.get("username", "")
+                    if not uid:
+                        continue
+                    cascade_filter = {"$or": [
+                        {"operator_id": uid},
+                        {"owner_username": uname.lower()},
+                        {"tenant_id": uid},
+                    ]}
+                    for coll_name in [
+                        "leads", "outreach_queue", "mailboxes", "service_templates",
+                        "inbox_replies", "hot_leads", "blacklist_rules", "deliverability_stats",
+                        "outreach_logs", "approval_queue"
+                    ]:
+                        try:
+                            m_eng.db[coll_name].delete_many(cascade_filter)
+                        except Exception:
+                            pass
+                    m_eng.delete_user(uid)
+                    removed.append(uname)
+
+                # Also remove known legacy test/non-operator accounts
+                legacy_names = ["prod_master_admin"]
+                for legacy in legacy_names:
+                    if legacy not in [r.lower() for r in removed]:
+                        try:
+                            res = m_eng.db.users.delete_many({
+                                "username": {"$regex": f"^{legacy}$", "$options": "i"}
+                            })
+                            if res.deleted_count > 0:
+                                removed.append(legacy)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+        # Mirror cleanup in SQLite
+        try:
+            with self.db.get_connection() as conn:
+                extra_rows = conn.execute(
+                    "SELECT id, username FROM users WHERE role = 'admin' AND lower(username) != ?",
+                    (MASTER_USERNAME,)
+                ).fetchall()
+                for row in extra_rows:
+                    uid, uname = row["id"], row["username"]
+                    for table, col in [
+                        ("leads", "operator_id"), ("outreach_queue", "operator_id"),
+                        ("mailbox_rotator", "operator_id"), ("service_templates", "operator_id"),
+                        ("inbox_replies", "operator_id"),
+                    ]:
+                        try:
+                            conn.execute(f"DELETE FROM {table} WHERE {col} = ?", (uid,))
+                        except Exception:
+                            pass
+                    conn.execute("DELETE FROM users WHERE id = ?", (uid,))
+                    if uname not in removed:
+                        removed.append(uname)
+                conn.commit()
+        except Exception:
+            pass
+
+        return {"cleaned_up": removed, "master_admin": MASTER_USERNAME}
 
 
 _global_user_manager = None

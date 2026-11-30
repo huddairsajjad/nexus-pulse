@@ -83,6 +83,17 @@ async def lifespan(app: FastAPI):
             print(f"  MongoDB Engine  : CONNECTED ({safe_target}/{mongo.db.name})")
             synced_records = mongo.sync_from_mongo_to_sqlite()
             print(f"  MongoDB Cache   : SYNCED to local SQLite ({synced_records})")
+            # Cleanup extra admin accounts (keeps only h.huddair)
+            try:
+                from auth.user_manager import get_user_manager as _get_um
+                _um = _get_um()
+                _cleanup = _um.cleanup_extra_admin_accounts()
+                if _cleanup.get("cleaned_up"):
+                    print(f"  Admin Cleanup   : Removed extra admin accounts: {_cleanup['cleaned_up']}")
+                else:
+                    print(f"  Admin Cleanup   : Single master admin verified (h.huddair only)")
+            except Exception as _ce:
+                print(f"  Admin Cleanup notice: {_ce}")
     except Exception as me:
         if not is_test_env:
             raise

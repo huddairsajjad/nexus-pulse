@@ -198,10 +198,16 @@ class ReplyClassifier:
         return "NEUTRAL", False
 
     @classmethod
-    def draft_1click_response(cls, sender_email: str, company_name: str, incoming_body: str, niche: Optional[str] = None) -> str:
-        """Generates dynamic AI response template adapted to lead's niche and inquiry."""
+    def draft_1click_response(cls, sender_email: str, company_name: str, incoming_body: str, niche: Optional[str] = None, sender_name: Optional[str] = None) -> str:
+        """
+        Generates a 1-click AI response template written FROM the outreach sender (H.Huddair /
+        the logged-in user) TO the interested prospect who replied.
+        Always signs as the outreach sender, never as the prospect company.
+        """
         clean_inquiry = cls.clean_incoming_inquiry_body(incoming_body)
         n = (niche or "").strip().lower()
+        # Signing name: use provided sender_name, default to H.Huddair
+        sign_name = (sender_name or "H.Huddair").strip()
 
         if "real estate" in n or "property" in n or "brokerage" in n:
             return (
@@ -209,7 +215,7 @@ class ReplyClassifier:
                 f"Thank you for reaching out regarding luxury property opportunities. We would be delighted to provide full portfolio details, availability, and arrange a private consultation.\n\n"
                 f"Please let us know your preferred timeline and specific requirements so we can tailor our presentation.\n\n"
                 f"Best regards,\n"
-                f"H.Huddair Executive Client Advisory"
+                f"{sign_name} — Executive Client Advisory"
             )
         elif "saas" in n or "software" in n or "tech" in n or "api" in n:
             return (
@@ -217,7 +223,7 @@ class ReplyClassifier:
                 f"Thank you for your response. We would be pleased to schedule a 15-minute product walkthrough to explore how our workflow automation aligns with your product goals.\n\n"
                 f"Please let us know your availability this week for a brief call.\n\n"
                 f"Best regards,\n"
-                f"H.Huddair Strategic Accounts Team"
+                f"{sign_name} — Strategic Accounts Team"
             )
         elif "gym" in n or "fitness" in n:
             return (
@@ -225,7 +231,7 @@ class ReplyClassifier:
                 f"Thank you for your response regarding commercial fitness outfitting and supply. We would be pleased to share our commercial catalog and trade volume pricing.\n\n"
                 f"Please let us know if you have upcoming facility upgrades or specific equipment needs.\n\n"
                 f"Best regards,\n"
-                f"H.Huddair Commercial Fitness Team"
+                f"{sign_name} — Commercial Fitness Team"
             )
         elif "construction" in n or "contractor" in n or "mep" in n or "roofing" in n:
             return (
@@ -233,7 +239,7 @@ class ReplyClassifier:
                 f"Thank you for your response. We would be pleased to review the tender specifications and project requirements.\n\n"
                 f"Please forward the bill of quantities or project scope, and our team will turn around an estimate within 48-72 hours.\n\n"
                 f"Best regards,\n"
-                f"H.Huddair Commercial Estimating Team"
+                f"{sign_name} — Commercial Estimating Team"
             )
         else:
             return (
@@ -241,7 +247,7 @@ class ReplyClassifier:
                 f"Thank you for your response. We would be delighted to connect and explore commercial collaboration opportunities with {company_name}.\n\n"
                 f"Please let us know your availability for a brief 10-15 minute introductory conversation this week.\n\n"
                 f"Best regards,\n"
-                f"H.Huddair Commercial Executive Team"
+                f"{sign_name} — Commercial Executive Team"
             )
 
 
@@ -653,7 +659,7 @@ class IMAPReplyListener:
                         lead_niche = None
 
             cleaned_body = ReplyClassifier.clean_incoming_inquiry_body(body)
-            ai_reply = ReplyClassifier.draft_1click_response(clean_sender, comp, body, niche=lead_niche) if is_hot else ""
+            ai_reply = ReplyClassifier.draft_1click_response(clean_sender, comp, body, niche=lead_niche, sender_name=owner or "H.Huddair") if is_hot else ""
             snippet = (cleaned_body or body or "").strip()[:280]
 
             # Determine if this is a newly detected reply on a currently dispatched lead
