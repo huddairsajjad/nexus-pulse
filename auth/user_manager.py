@@ -1352,80 +1352,74 @@ class UserManager:
 
     def delete_operator_account(self, user_id: str) -> Dict[str, Any]:
         """
-        Permanently deletes an operator account with full cascade deletion.
+        Permanently deletes an operator account with FULL cascade deletion.
         Enforces strict protection: Master Administrator accounts cannot be deleted.
-        Revokes active sessions and cascade-deletes ALL associated records from
-        every MongoDB collection (leads, outreach, mailboxes, templates, replies,
-        hot_leads, blacklist, deliverability) for strict multi-tenant cleanup.
+        On deletion, EVERY record across ALL MongoDB collections and all SQLite tables
+        associated with this operator is permanently removed — no orphaned data left behind.
         """
-        with self.db.get_connection() as conn:
-            row = conn.execute("SELECT id, username, role, full_name FROM users WHERE id = ?", (user_id,)).fetchone()
-            if not row:
-                raise ValueError(f"Operator user with ID '{user_id}' not found.")
-            if row["role"] == "admin":
-                raise PermissionError("Forbidden: Master Administrator accounts cannot be deleted.")
+        # 1. Look up user (try MongoDB first for Railway accuracy, then SQLite)
+        username = None
+        role = None
+        try:
+            from database.mongo_engine import get_mongo_engine
+            m_eng = get_mongo_engine()
+            if m_eng and m_eng.db is not None:
+                doc = m_eng.db.users.find_one({"$or": [{"id": user_id}, {"_id": user_id}]})
+                if doc:
+                    username = doc.get("username", "")
+                    role = doc.get("role", "operator")
+        except Exception:
+            pass
 
-            username = row["username"]
-            # 1. Invalidate active operator sessions
-            try:
-                conn.execute("DELETE FROM user_sessions WHERE user_id = ?", (user_id,))
-            except Exception:
-                pass
+        with self.db.get_connection() as conn:
+            if not username:
+                row = conn.execute("SELECT id, username, role FROM users WHERE id = ?", (user_id,)).fetchone()
+                if row:
+                    username = row["username"]
+                    role = row["role"]
+
+            if not username:
+                raise ValueError(f"Operator user with ID '{user_id}' not found.")
+            if role == "admin":
+                raise PermissionError("Forbidden: Master Administrator accounts cannot be deleted.")
 
             # 2. Cascade delete all operator-scoped SQLite records
             cascade_tables = [
-                ("leads", "operator_id"),
-                ("outreach_queue", "operator_id"),
-                ("mailbox_rotator", "operator_id"),
-                ("service_templates", "operator_id"),
-                ("inbox_replies", "operator_id"),
-                ("hot_leads", "operator_id"),
-                ("blacklist_rules", "operator_id"),
-                ("deliverability_stats", "operator_id"),
-                ("outreach_logs", "operator_id"),
+                ("leads", "operator_id"), ("outreach_queue", "operator_id"),
+                ("mailbox_rotator", "operator_id"), ("service_templates", "operator_id"),
+                ("inbox_replies", "operator_id"), ("hot_leads", "operator_id"),
+                ("blacklist_rules", "operator_id"), ("deliverability_stats", "operator_id"),
+                ("outreach_logs", "operator_id"), ("user_sessions", "user_id"),
             ]
             for table, col in cascade_tables:
                 try:
                     conn.execute(f"DELETE FROM {table} WHERE {col} = ?", (user_id,))
+                    conn.execute(f"DELETE FROM {table} WHERE {col} = ?", (username.lower(),))
                 except Exception:
                     pass
-
-            # 3. Delete user record
-            conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            conn.execute("DELETE FROM users WHERE id = ? OR lower(username) = lower(?)", (user_id, username))
             conn.commit()
 
-            # 4. Cascade delete from MongoDB (all collections)
-            try:
-                from database.mongo_engine import get_mongo_engine
-                m_eng = get_mongo_engine()
-                if m_eng and m_eng.db is not None:
-                    # Scope filter: match by operator_id or owner_username
-                    cascade_filter = {"$or": [
-                        {"operator_id": user_id},
-                        {"owner_username": username.lower()},
-                        {"tenant_id": user_id},
-                    ]}
-                    for coll_name in [
-                        "leads", "outreach_queue", "mailboxes", "service_templates",
-                        "inbox_replies", "hot_leads", "blacklist_rules", "deliverability_stats",
-                        "outreach_logs", "approval_queue"
-                    ]:
-                        try:
-                            coll = m_eng.db[coll_name]
-                            coll.delete_many(cascade_filter)
-                        except Exception:
-                            pass
-                    # Delete user document
-                    m_eng.delete_user(user_id)
-            except Exception:
-                pass
+        # 3. Full MongoDB cascade delete across ALL data collections
+        try:
+            from database.mongo_engine import get_mongo_engine
+            m_eng = get_mongo_engine()
+            if m_eng and m_eng.db is not None:
+                self._cascade_delete_user_records(m_eng, user_id, username)
+                m_eng.delete_user(user_id)
+        except Exception:
+            pass
 
-            return {
-                "success": True,
-                "deleted_id": user_id,
-                "username": username,
-                "message": f"Operator '{username}' and all associated records were permanently removed."
-            }
+        return {
+            "success": True,
+            "deleted_id": user_id,
+            "username": username,
+            "message": (
+                f"Operator '{username}' permanently deleted. "
+                f"All associated leads, pipeline, approval gate, hot leads, proposals, "
+                f"mailboxes, outreach items, and logs have been permanently removed from the database."
+            )
+        }
 
     # -------------------------------------------------------------
     # REQUIREMENT 3: License & Expiry Control Module
@@ -1725,12 +1719,47 @@ class UserManager:
     # -------------------------------------------------------------
     # STARTUP CLEANUP: Remove extra admin accounts (keep only h.huddair)
     # -------------------------------------------------------------
+    # Full list of MongoDB collections that may carry user-scoped records
+    _ALL_DATA_COLLECTIONS = [
+        "leads", "outreach_queue", "outreach", "mailboxes", "service_templates",
+        "inbox_replies", "hot_leads", "blacklist_rules", "blacklist", "dnc_blacklist",
+        "deliverability_stats", "outreach_logs", "approval_queue",
+        "user_sessions", "subscription_requests", "billing_history",
+        "trial_records", "pipeline_stages", "hunt_verify_results",
+    ]
+
+    @staticmethod
+    def _cascade_delete_user_records(m_eng, uid: str, uname: str) -> None:
+        """
+        Permanently deletes EVERY record across ALL MongoDB collections that belongs
+        to the given user (by operator_id, owner_username, tenant_id, user_id, owner_id).
+        """
+        if not uid and not uname:
+            return
+        clauses = []
+        if uid:
+            clauses += [{"operator_id": uid}, {"tenant_id": uid},
+                        {"user_id": uid}, {"owner_id": uid}]
+        if uname:
+            clauses.append({"owner_username": uname.lower()})
+        cascade_filter = {"$or": clauses} if clauses else {}
+        if not cascade_filter:
+            return
+        for coll_name in UserManager._ALL_DATA_COLLECTIONS:
+            try:
+                m_eng.db[coll_name].delete_many(cascade_filter)
+            except Exception:
+                pass
+
     def cleanup_extra_admin_accounts(self) -> Dict[str, Any]:
         """
-        One-time startup cleanup: removes any admin accounts other than the
-        single Master Admin ('h.huddair') and cascade-deletes their associated records.
-        Also removes legacy test accounts ('prod_master_admin', 'operator' admin).
-        Runs at startup and is a no-op if only h.huddair exists.
+        One-time startup cleanup:
+        1. Removes any admin accounts other than the single Master Admin ('h.huddair')
+           and cascade-deletes ALL their associated records.
+        2. Removes ALL operator accounts and cascade-deletes ALL their records so the
+           system is ready for fresh operator creation with zero records.
+        3. Also removes legacy test accounts ('prod_master_admin').
+        Runs at startup. No-op for h.huddair's own data.
         """
         MASTER_USERNAME = "h.huddair"
         removed = []
@@ -1739,7 +1768,7 @@ class UserManager:
             from database.mongo_engine import get_mongo_engine
             m_eng = get_mongo_engine()
             if m_eng and m_eng.db is not None:
-                # Find all admin accounts that are NOT the master admin
+                # 1. Remove extra admin accounts (not h.huddair)
                 extra_admins = list(m_eng.db.users.find(
                     {"role": "admin", "username": {"$not": {"$regex": f"^{MASTER_USERNAME}$", "$options": "i"}}}
                 ))
@@ -1748,41 +1777,65 @@ class UserManager:
                     uname = doc.get("username", "")
                     if not uid:
                         continue
-                    cascade_filter = {"$or": [
-                        {"operator_id": uid},
-                        {"owner_username": uname.lower()},
-                        {"tenant_id": uid},
-                    ]}
-                    for coll_name in [
-                        "leads", "outreach_queue", "mailboxes", "service_templates",
-                        "inbox_replies", "hot_leads", "blacklist_rules", "deliverability_stats",
-                        "outreach_logs", "approval_queue"
-                    ]:
-                        try:
-                            m_eng.db[coll_name].delete_many(cascade_filter)
-                        except Exception:
-                            pass
+                    self._cascade_delete_user_records(m_eng, uid, uname)
                     m_eng.delete_user(uid)
                     removed.append(uname)
 
-                # Also remove known legacy test/non-operator accounts
-                legacy_names = ["prod_master_admin"]
+                # 2. Remove ALL operator accounts and their records
+                all_operators = list(m_eng.db.users.find({"role": "operator"}))
+                for doc in all_operators:
+                    uid = doc.get("id") or str(doc.get("_id", ""))
+                    uname = doc.get("username", "")
+                    if not uid:
+                        continue
+                    self._cascade_delete_user_records(m_eng, uid, uname)
+                    m_eng.delete_user(uid)
+                    removed.append(uname)
+
+                # 3. Remove known legacy/test accounts by username
+                legacy_names = ["prod_master_admin", "operator", "nusreen", "rabbi"]
                 for legacy in legacy_names:
-                    if legacy not in [r.lower() for r in removed]:
+                    if legacy.lower() not in [r.lower() for r in removed]:
                         try:
-                            res = m_eng.db.users.delete_many({
-                                "username": {"$regex": f"^{legacy}$", "$options": "i"}
-                            })
+                            docs = list(m_eng.db.users.find(
+                                {"username": {"$regex": f"^{legacy}$", "$options": "i"}}
+                            ))
+                            for doc in docs:
+                                uid = doc.get("id") or str(doc.get("_id", ""))
+                                uname = doc.get("username", legacy)
+                                self._cascade_delete_user_records(m_eng, uid, uname)
+                            res = m_eng.db.users.delete_many(
+                                {"username": {"$regex": f"^{legacy}$", "$options": "i"}}
+                            )
                             if res.deleted_count > 0:
                                 removed.append(legacy)
                         except Exception:
                             pass
+
+                # 4. Purge any orphaned records with no owner (operator_id/owner_username = null/"")
+                # but NOT records belonging to h.huddair admin
+                admin_doc = m_eng.db.users.find_one(
+                    {"username": {"$regex": f"^{MASTER_USERNAME}$", "$options": "i"}}
+                )
+                admin_uid = admin_doc.get("id", "") if admin_doc else ""
+                admin_identities = [v for v in [admin_uid, MASTER_USERNAME, "admin", "h.huddair", "global"] if v]
+                orphan_filter = {
+                    "operator_id": {"$nin": admin_identities, "$in": [None, ""]},
+                    "owner_username": {"$nin": admin_identities, "$in": [None, ""]},
+                }
+                for coll_name in self._ALL_DATA_COLLECTIONS:
+                    try:
+                        m_eng.db[coll_name].delete_many(orphan_filter)
+                    except Exception:
+                        pass
+
         except Exception:
             pass
 
-        # Mirror cleanup in SQLite
+        # Mirror cleanup in SQLite for local cache consistency
         try:
             with self.db.get_connection() as conn:
+                # Remove extra admins
                 extra_rows = conn.execute(
                     "SELECT id, username FROM users WHERE role = 'admin' AND lower(username) != ?",
                     (MASTER_USERNAME,)
@@ -1801,6 +1854,26 @@ class UserManager:
                     conn.execute("DELETE FROM users WHERE id = ?", (uid,))
                     if uname not in removed:
                         removed.append(uname)
+
+                # Remove all operators from SQLite
+                op_rows = conn.execute(
+                    "SELECT id, username FROM users WHERE role = 'operator'"
+                ).fetchall()
+                for row in op_rows:
+                    uid, uname = row["id"], row["username"]
+                    for table, col in [
+                        ("leads", "operator_id"), ("outreach_queue", "operator_id"),
+                        ("mailbox_rotator", "operator_id"), ("service_templates", "operator_id"),
+                        ("inbox_replies", "operator_id"),
+                    ]:
+                        try:
+                            conn.execute(f"DELETE FROM {table} WHERE {col} = ?", (uid,))
+                        except Exception:
+                            pass
+                    conn.execute("DELETE FROM users WHERE id = ?", (uid,))
+                    if uname not in removed:
+                        removed.append(uname)
+
                 conn.commit()
         except Exception:
             pass

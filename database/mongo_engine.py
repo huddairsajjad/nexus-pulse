@@ -300,14 +300,17 @@ class MongoDatabaseEngine:
         allow_global: bool = False
     ) -> Dict[str, Any]:
         """
-        Builds a comprehensive MongoDB query filter respecting Admin vs Operator roles.
-        - If current_user is Admin:
-          * If operator_id is specified: filters to that operator's data.
-          * If operator_id is NOT specified: returns admin data + legacy unassigned records
-            (where tenant_id, operator_id, or owner_username is 'admin', 'h.huddair', '', None, or missing).
-        - If current_user is Operator:
-          * Strictly scopes to operator's tenant_id, operator_id, user_id, or owner_username.
-          * If allow_global is True (e.g. for templates or mailboxes), also permits global/system entries.
+        Builds a strict MongoDB query filter for per-user data isolation.
+
+        Admin (h.huddair):
+          - If operator_id specified: scopes to that exact operator's records only.
+          - Otherwise: scopes ONLY to the admin's own identity fields (u_id, t_id, 'h.huddair',
+            'admin'). NEVER includes null/empty-owner records that may belong to deleted operators.
+
+        Operator:
+          - Strictly scopes to operator's tenant_id, operator_id, user_id, owner_id, owner_username.
+          - Never returns records owned by other operators or the admin.
+          - allow_global is now IGNORED — strict isolation always enforced.
         """
         if not current_user:
             return {}
@@ -330,35 +333,29 @@ class MongoDatabaseEngine:
                         {"owner_id": op}
                     ]
                 }
-            # Admin workspace scope: admin's own data + legacy/unassigned records (never operator personal data)
-            admin_identities = [k for k in [u_id, t_id, u_name, "admin", "h.huddair", "global"] if k]
+            # Admin workspace scope: STRICTLY admin's own identity — no null/orphan leak
+            admin_identities = [k for k in [u_id, t_id, u_name, "admin", "h.huddair"] if k]
+            admin_names = list({v for v in ["admin", "h.huddair", u_name] if v})
             clauses = [
                 {"tenant_id": {"$in": admin_identities}},
                 {"operator_id": {"$in": admin_identities}},
-                {"owner_username": {"$in": ["admin", "h.huddair", u_name] if u_name else ["admin", "h.huddair"]}},
+                {"owner_username": {"$in": admin_names}},
                 {"user_id": {"$in": admin_identities}},
                 {"owner_id": {"$in": admin_identities}},
-                {
-                    "operator_id": {"$in": [None, "", "admin", "global"]},
-                    "owner_username": {"$in": [None, "", "admin", "h.huddair"]},
-                    "tenant_id": {"$in": [None, "", "admin", "global"]}
-                }
             ]
-            if allow_global:
-                clauses.extend([
-                    {"operator_id": "global"},
-                    {"tenant_id": "global"}
-                ])
             return {"$or": clauses}
         else:
-            # Regular operator: strict isolation!
-            op_identities = [k for k in [t_id, u_id, u_name] if k]
+            # Strict per-operator isolation — no cross-contamination, no null/orphan records
+            if not u_id and not t_id and not u_name:
+                # No identity available — return empty set rather than leaking anything
+                return {"_id": {"$exists": False}}
+            op_identities = list({k for k in [t_id, u_id, u_name] if k})
             clauses = [
                 {"tenant_id": {"$in": op_identities}},
                 {"operator_id": {"$in": op_identities}},
                 {"owner_username": u_name},
                 {"user_id": {"$in": op_identities}},
-                {"owner_id": {"$in": op_identities}}
+                {"owner_id": {"$in": op_identities}},
             ]
             return {"$or": clauses}
 

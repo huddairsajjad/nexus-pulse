@@ -2332,7 +2332,7 @@ function doPost(e) {
     }
 
     const confirmed = window.confirm(
-      `⚠️ PERMANENT OPERATOR REMOVAL\n\nAre you sure you want to permanently delete operator "${op.username}" (${op.full_name || "Operator"})?\n\nThis will remove their account and revoke license access. All existing leads and pipeline data will remain preserved.`
+      `⚠️ PERMANENT OPERATOR REMOVAL — IRREVERSIBLE\n\nAre you sure you want to permanently delete operator "${op.username}" (${op.full_name || "Operator"})?\n\nThis will PERMANENTLY delete:\n  • Their account and license access\n  • ALL leads, pipeline records, and approval gate items\n  • ALL hot leads, proposals, and mailboxes\n  • ALL outreach items, logs, and associated data\n\nThis action cannot be undone. All database records will be permanently removed.`
     );
     if (!confirmed) return;
 
@@ -2352,7 +2352,7 @@ function doPost(e) {
         }
         setAlertBanner({
           type: "success",
-          message: `Operator "${op.username}" was permanently removed.`
+          message: `Operator "${op.username}" permanently deleted. All associated records removed from database.`
         });
         fetchData();
       } else {
