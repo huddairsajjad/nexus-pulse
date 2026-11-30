@@ -268,6 +268,32 @@ class DispatcherWorker:
                 """).fetchall()
                 tenants = [(r["op_id"] or None, r["owner_u"] or None) for r in t_rows]
 
+            # MongoDB supplement: only when SQLite returned NO tenants
+            # (operators' outreach records persist in MongoDB Atlas; SQLite is populated via sync at startup)
+            if not tenants:
+                try:
+                    from database.mongo_engine import get_mongo_engine as _mge_dw
+                    _mdw = _mge_dw()
+                    if _mdw and _mdw.db is not None:
+                        _mt_pipeline = [
+                            {"$match": {"status": {"$in": ["APPROVED", "SCHEDULED", "FAILED"]}}},
+                            {"$group": {
+                                "_id": {
+                                    "op_id": "$operator_id",
+                                    "owner_u": {"$toLower": {"$ifNull": ["$owner_username", ""]}}
+                                }
+                            }}
+                        ]
+                        _existing_tenants: set = set()
+                        for _tg in _mdw.db.outreach.aggregate(_mt_pipeline):
+                            _t_op = (_tg["_id"].get("op_id") or "").strip() or None
+                            _t_ow = (_tg["_id"].get("owner_u") or "").strip() or None
+                            if (_t_op, _t_ow) not in _existing_tenants:
+                                tenants.append((_t_op, _t_ow))
+                                _existing_tenants.add((_t_op, _t_ow))
+                except Exception as _dw_ex:
+                    logger.debug(f"[DISPATCHER] MongoDB tenant supplement notice: {_dw_ex}")
+
             gate = get_approval_gate()
             for t_op, t_owner in tenants:
                 t_bypass = self.get_bypass_window(t_op, t_owner) if bypass_window is None else bool(bypass_window)

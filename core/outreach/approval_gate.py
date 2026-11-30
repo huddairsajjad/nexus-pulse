@@ -681,6 +681,55 @@ class HumanApprovalGate:
         with self.db.get_connection() as conn:
             row = conn.execute("SELECT * FROM outreach_queue WHERE id = ?", (queue_id,)).fetchone()
             if not row:
+                # MongoDB fallback: operators' outreach lives in MongoDB Atlas
+                try:
+                    from database.mongo_engine import get_mongo_engine as _mge_disp
+                    _md = _mge_disp()
+                    if _md and _md.db is not None:
+                        _mdoc = _md.db.outreach.find_one(
+                            {"$or": [{"id": queue_id}, {"queue_id": queue_id}]}
+                        )
+                        if _mdoc:
+                            # Sync into SQLite so the rest of the function works unchanged
+                            import datetime as _dt_mod
+                            _now = _dt_mod.datetime.now(_dt_mod.timezone.utc).isoformat()
+                            conn.execute("""
+                                INSERT OR REPLACE INTO outreach_queue (
+                                    id, lead_id, channel, recipient, company_name, subject,
+                                    message_body, status, target_country, target_timezone,
+                                    scheduled_for, approved_by, approved_at, sent_at,
+                                    mailbox_used, operator_id, owner_username, tenant_id,
+                                    opened_at, bounced_at, bounce_reason, created_at
+                                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            """, (
+                                _mdoc.get("id") or queue_id,
+                                _mdoc.get("lead_id", ""),
+                                _mdoc.get("channel", "EMAIL"),
+                                _mdoc.get("recipient") or _mdoc.get("recipient_email", ""),
+                                _mdoc.get("company_name", ""),
+                                _mdoc.get("subject", ""),
+                                _mdoc.get("message_body") or _mdoc.get("body", ""),
+                                (_mdoc.get("status") or "PENDING_APPROVAL").upper(),
+                                _mdoc.get("target_country", "Germany"),
+                                _mdoc.get("target_timezone", "CET"),
+                                _mdoc.get("scheduled_for"),
+                                _mdoc.get("approved_by"),
+                                _mdoc.get("approved_at"),
+                                _mdoc.get("sent_at") or _mdoc.get("dispatched_at"),
+                                _mdoc.get("mailbox_used"),
+                                _mdoc.get("operator_id", ""),
+                                (_mdoc.get("owner_username") or "").strip().lower(),
+                                _mdoc.get("tenant_id") or _mdoc.get("operator_id", ""),
+                                _mdoc.get("opened_at"),
+                                _mdoc.get("bounced_at"),
+                                _mdoc.get("bounce_reason"),
+                                _mdoc.get("created_at", _now),
+                            ))
+                            conn.commit()
+                            row = conn.execute("SELECT * FROM outreach_queue WHERE id = ?", (queue_id,)).fetchone()
+                except Exception:
+                    pass
+            if not row:
                 raise ValueError(f"Queue item '{queue_id}' not found.")
 
             # Convert sqlite3.Row to dict for safe attribute access
@@ -1161,6 +1210,56 @@ class HumanApprovalGate:
                     if vr["city"]:
                         lead_city_map[vr["id"]] = vr["city"]
 
+        # MongoDB supplement: only when SQLite returned NO rows (operator outreach in MongoDB Atlas not yet synced)
+        # When SQLite has items, sync already populated them from MongoDB — no supplement needed.
+        if not rows:
+            try:
+                from database.mongo_engine import get_mongo_engine as _mge_drq
+                _mdrq = _mge_drq()
+                if _mdrq and _mdrq.db is not None:
+                    _mq: Dict[str, Any] = {"status": {"$in": ["APPROVED", "SCHEDULED", "FAILED"]}}
+                    if owner or op_id:
+                        _mc_clauses = []
+                        if owner:
+                            _mc_clauses.append({"owner_username": owner})
+                        if op_id:
+                            _mc_clauses.append({"operator_id": op_id})
+                        _mq["$or"] = _mc_clauses
+                    _mongo_rows = list(_mdrq.db.outreach.find(
+                        _mq,
+                        {"id": 1, "lead_id": 1, "target_country": 1, "recipient": 1,
+                         "recipient_email": 1, "status": 1, "operator_id": 1,
+                         "owner_username": 1, "scheduled_for": 1}
+                    ))
+                    existing_ids = {r["id"] for r in rows}
+                    for _mr in _mongo_rows:
+                        _mr_id = _mr.get("id") or str(_mr.get("_id", ""))
+                        if _mr_id and _mr_id not in existing_ids:
+                            rows.append({
+                                "id": _mr_id,
+                                "lead_id": _mr.get("lead_id", ""),
+                                "target_country": _mr.get("target_country", "Germany"),
+                                "recipient": _mr.get("recipient") or _mr.get("recipient_email", ""),
+                                "status": _mr.get("status", "APPROVED"),
+                                "operator_id": _mr.get("operator_id", ""),
+                                "owner_username": (_mr.get("owner_username") or "").strip().lower(),
+                                "scheduled_for": _mr.get("scheduled_for"),
+                            })
+                            existing_ids.add(_mr_id)
+                    # Supplement lead_city_map from MongoDB leads for newly added rows
+                    _new_lead_ids = [r["lead_id"] for r in rows if r.get("lead_id") and r["lead_id"] not in lead_city_map]
+                    if _new_lead_ids:
+                        for _ld in _mdrq.db.leads.find(
+                            {"$or": [{"id": {"$in": _new_lead_ids}}, {"lead_id": {"$in": _new_lead_ids}}]},
+                            {"id": 1, "lead_id": 1, "city": 1}
+                        ):
+                            _lid = _ld.get("id") or _ld.get("lead_id")
+                            _lc = _ld.get("city", "")
+                            if _lid and _lc:
+                                lead_city_map[_lid] = _lc
+            except Exception as _drq_ex:
+                logger.debug(f"[DISPATCH_READY_QUEUE] MongoDB supplement notice: {_drq_ex}")
+
         dispatched = []
         scheduled = []
         errors = []
@@ -1522,6 +1621,55 @@ class HumanApprovalGate:
         t_id = (tenant_id or "").strip()
         with self.db.get_connection() as conn:
             row = conn.execute("SELECT * FROM outreach_queue WHERE id = ?", (queue_id,)).fetchone()
+            if not row:
+                # MongoDB fallback: operators' outreach lives in MongoDB Atlas
+                try:
+                    from database.mongo_engine import get_mongo_engine as _mge_disp
+                    _md = _mge_disp()
+                    if _md and _md.db is not None:
+                        _mdoc = _md.db.outreach.find_one(
+                            {"$or": [{"id": queue_id}, {"queue_id": queue_id}]}
+                        )
+                        if _mdoc:
+                            # Sync into SQLite so the rest of the function works unchanged
+                            import datetime as _dt_mod
+                            _now = _dt_mod.datetime.now(_dt_mod.timezone.utc).isoformat()
+                            conn.execute("""
+                                INSERT OR REPLACE INTO outreach_queue (
+                                    id, lead_id, channel, recipient, company_name, subject,
+                                    message_body, status, target_country, target_timezone,
+                                    scheduled_for, approved_by, approved_at, sent_at,
+                                    mailbox_used, operator_id, owner_username, tenant_id,
+                                    opened_at, bounced_at, bounce_reason, created_at
+                                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            """, (
+                                _mdoc.get("id") or queue_id,
+                                _mdoc.get("lead_id", ""),
+                                _mdoc.get("channel", "EMAIL"),
+                                _mdoc.get("recipient") or _mdoc.get("recipient_email", ""),
+                                _mdoc.get("company_name", ""),
+                                _mdoc.get("subject", ""),
+                                _mdoc.get("message_body") or _mdoc.get("body", ""),
+                                (_mdoc.get("status") or "PENDING_APPROVAL").upper(),
+                                _mdoc.get("target_country", "Germany"),
+                                _mdoc.get("target_timezone", "CET"),
+                                _mdoc.get("scheduled_for"),
+                                _mdoc.get("approved_by"),
+                                _mdoc.get("approved_at"),
+                                _mdoc.get("sent_at") or _mdoc.get("dispatched_at"),
+                                _mdoc.get("mailbox_used"),
+                                _mdoc.get("operator_id", ""),
+                                (_mdoc.get("owner_username") or "").strip().lower(),
+                                _mdoc.get("tenant_id") or _mdoc.get("operator_id", ""),
+                                _mdoc.get("opened_at"),
+                                _mdoc.get("bounced_at"),
+                                _mdoc.get("bounce_reason"),
+                                _mdoc.get("created_at", _now),
+                            ))
+                            conn.commit()
+                            row = conn.execute("SELECT * FROM outreach_queue WHERE id = ?", (queue_id,)).fetchone()
+                except Exception:
+                    pass
             if not row:
                 raise ValueError(f"Queue item '{queue_id}' not found.")
             row = dict(row)

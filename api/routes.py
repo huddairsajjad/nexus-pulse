@@ -1583,20 +1583,28 @@ def update_mailbox(mailbox_id: str, req: MailboxUpdateRequest, current_user: Dic
             mongo_updates["daily_limit"] = req.daily_limit
         if req.smtp_host is not None:
             fields.append("smtp_host = ?"); values.append(req.smtp_host.strip())
+            mongo_updates["smtp_host"] = req.smtp_host.strip()
         if req.smtp_port is not None:
             fields.append("smtp_port = ?"); values.append(req.smtp_port)
+            mongo_updates["smtp_port"] = req.smtp_port
         if req.smtp_username is not None:
             fields.append("smtp_username = ?"); values.append(req.smtp_username.strip())
+            mongo_updates["smtp_username"] = req.smtp_username.strip()
         if req.smtp_password is not None:
             fields.append("smtp_password = ?"); values.append(req.smtp_password)
+            mongo_updates["smtp_password"] = req.smtp_password
         if req.imap_host is not None:
             fields.append("imap_host = ?"); values.append(req.imap_host.strip())
+            mongo_updates["imap_host"] = req.imap_host.strip()
         if req.imap_port is not None:
             fields.append("imap_port = ?"); values.append(req.imap_port)
+            mongo_updates["imap_port"] = req.imap_port
         if req.imap_username is not None:
             fields.append("imap_username = ?"); values.append(req.imap_username.strip())
+            mongo_updates["imap_username"] = req.imap_username.strip()
         if req.imap_password is not None:
             fields.append("imap_password = ?"); values.append(req.imap_password)
+            mongo_updates["imap_password"] = req.imap_password
         if req.webhook_url is not None:
             wh_val = req.webhook_url.strip()
             if wh_val and not wh_val.startswith("https://"):
@@ -1839,6 +1847,8 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
 
     rotator.record_email_dispatched(mb["id"])
 
+    _rep_lead_id = None
+    _rep_sender_email = None
     with db.get_connection() as conn:
         conn.execute("""
             UPDATE inbox_replies
@@ -1847,10 +1857,33 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
         """, (req.reply_id,))
         rep_row = conn.execute("SELECT lead_id, sender_email FROM inbox_replies WHERE id = ?", (req.reply_id,)).fetchone()
         if rep_row:
-            if rep_row["lead_id"]:
-                conn.execute("UPDATE outreach_queue SET status = 'CLOSED' WHERE lead_id = ?", (rep_row["lead_id"],))
-            conn.execute("UPDATE outreach_queue SET status = 'CLOSED' WHERE lower(recipient) = ?", (rep_row["sender_email"].lower().strip(),))
+            _rep_lead_id = rep_row["lead_id"]
+            _rep_sender_email = (rep_row["sender_email"] or "").lower().strip()
+            if _rep_lead_id:
+                conn.execute("UPDATE outreach_queue SET status = 'CLOSED' WHERE lead_id = ?", (_rep_lead_id,))
+            conn.execute("UPDATE outreach_queue SET status = 'CLOSED' WHERE lower(recipient) = ?", (_rep_sender_email,))
         conn.commit()
+
+    # Dual-write status changes to MongoDB Atlas (durable across container restarts)
+    try:
+        from database.mongo_engine import get_mongo_engine as _mge_conv
+        _mc = _mge_conv()
+        if _mc and _mc.db is not None:
+            # Mark inbox_reply as RESOLVED in MongoDB
+            _mc.db.inbox_replies.update_one(
+                {"$or": [{"id": req.reply_id}, {"reply_id": req.reply_id}]},
+                {"$set": {"status": "RESOLVED"}}
+            )
+            # Mark matched outreach records as CLOSED in MongoDB
+            if _rep_lead_id:
+                _mc.db.outreach.update_many({"lead_id": _rep_lead_id}, {"$set": {"status": "CLOSED"}})
+            if _rep_sender_email:
+                _mc.db.outreach.update_many(
+                    {"$or": [{"recipient": _rep_sender_email}, {"recipient_email": _rep_sender_email}, {"primary_email": _rep_sender_email}]},
+                    {"$set": {"status": "CLOSED"}}
+                )
+    except Exception:
+        pass
 
     return {
         "success": True,
@@ -1871,17 +1904,49 @@ def update_outreach_lead_status(req: UpdateLeadStatusRequest, current_user: Dict
     op_id = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
     new_status = req.status.upper().strip()
+    _queue_id = req.queue_id
     with db.get_connection() as conn:
-        row = conn.execute("SELECT id, operator_id, owner_username FROM outreach_queue WHERE id = ?", (req.queue_id,)).fetchone()
+        row = conn.execute("SELECT id, operator_id, owner_username FROM outreach_queue WHERE id = ?", (_queue_id,)).fetchone()
         if not row:
+            # Check MongoDB Atlas when record is not yet in SQLite cache
+            try:
+                from database.mongo_engine import get_mongo_engine as _mge
+                _m = _mge()
+                if _m and _m.db is not None:
+                    _mdoc = _m.db.outreach.find_one({"$or": [{"id": _queue_id}, {"queue_id": _queue_id}]})
+                    if _mdoc:
+                        _mdoc_owner = (_mdoc.get("owner_username") or "").strip().lower()
+                        _mdoc_op = (_mdoc.get("operator_id") or "").strip()
+                        if (_mdoc_owner or _mdoc_op) and _mdoc_owner != owner_u and _mdoc_op != op_id:
+                            raise HTTPException(status_code=403, detail="Access denied: You cannot update outreach for another workspace.")
+                        _m.db.outreach.update_one(
+                            {"$or": [{"id": _queue_id}, {"queue_id": _queue_id}]},
+                            {"$set": {"status": new_status}}
+                        )
+                        return {"success": True, "queue_id": _queue_id, "status": new_status}
+            except HTTPException:
+                raise
+            except Exception:
+                pass
             raise HTTPException(status_code=404, detail="Queue item not found.")
         row_owner = (row["owner_username"] or "").strip().lower()
         row_op = (row["operator_id"] or "").strip()
         if (row_owner or row_op) and row_owner != owner_u and row_op != op_id:
             raise HTTPException(status_code=403, detail="Access denied: You cannot update outreach for another workspace.")
-        conn.execute("UPDATE outreach_queue SET status = ? WHERE id = ?", (new_status, req.queue_id))
+        conn.execute("UPDATE outreach_queue SET status = ? WHERE id = ?", (new_status, _queue_id))
         conn.commit()
-    return {"success": True, "queue_id": req.queue_id, "status": new_status}
+    # Dual-write to MongoDB Atlas so status is durable across container restarts
+    try:
+        from database.mongo_engine import get_mongo_engine as _mge2
+        _m2 = _mge2()
+        if _m2 and _m2.db is not None:
+            _m2.db.outreach.update_one(
+                {"$or": [{"id": _queue_id}, {"queue_id": _queue_id}]},
+                {"$set": {"status": new_status}}
+            )
+    except Exception:
+        pass
+    return {"success": True, "queue_id": _queue_id, "status": new_status}
 
 
 @router.post("/replies/simulate")
@@ -2076,10 +2141,22 @@ def get_deliverability_analytics(
 @router.get("/track/open/{queue_id}.png")
 def track_email_open(queue_id: str):
     """Tracking pixel endpoint: increments open metrics upon receipt rendering."""
+    _opened_now = __import__("datetime").datetime.utcnow().isoformat()
     db = get_db_engine()
     with db.get_connection() as conn:
         conn.execute("UPDATE outreach_queue SET opened_at = CURRENT_TIMESTAMP WHERE id = ? OR tracking_id = ?", (queue_id, queue_id))
         conn.commit()
+    # Dual-write opened_at to MongoDB Atlas (durable across container restarts)
+    try:
+        from database.mongo_engine import get_mongo_engine as _mge_open
+        _mo = _mge_open()
+        if _mo and _mo.db is not None:
+            _mo.db.outreach.update_many(
+                {"$or": [{"id": queue_id}, {"queue_id": queue_id}, {"tracking_id": queue_id}]},
+                {"$set": {"opened_at": _opened_now}}
+            )
+    except Exception:
+        pass
     transparent_png_bytes = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82'
     return Response(content=transparent_png_bytes, media_type="image/png")
 
@@ -2100,6 +2177,22 @@ def handle_unsubscribe_link(token: Optional[str] = Query(None), email: Optional[
             row = conn.execute("SELECT recipient FROM outreach_queue WHERE tracking_id = ? OR id = ?", (token, token)).fetchone()
             if row:
                 clean_email = row["recipient"].strip().lower()
+        # MongoDB fallback when SQLite cache is empty (operators store outreach in MongoDB)
+        if not clean_email:
+            try:
+                from database.mongo_engine import get_mongo_engine as _mge_unsub
+                _mu = _mge_unsub()
+                if _mu and _mu.db is not None:
+                    _udoc = _mu.db.outreach.find_one(
+                        {"$or": [{"tracking_id": token}, {"id": token}, {"queue_id": token}]},
+                        {"recipient": 1, "recipient_email": 1, "primary_email": 1}
+                    )
+                    if _udoc:
+                        clean_email = (
+                            _udoc.get("recipient") or _udoc.get("recipient_email") or _udoc.get("primary_email") or ""
+                        ).strip().lower()
+            except Exception:
+                pass
 
     if clean_email:
         listener = get_reply_listener()
