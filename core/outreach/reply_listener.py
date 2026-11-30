@@ -941,6 +941,48 @@ class IMAPReplyListener:
             ).fetchall()
             enrolled_senders: set = {row[0].strip() for row in all_enrolled if row[0]}
 
+        # MongoDB mailbox fallback: operators store their mailboxes in MongoDB Atlas,
+        # not in local SQLite mailbox_rotator, so SQLite query returns empty for operators.
+        # Fetch from live MongoDB when SQLite returns no results.
+        if not mailboxes:
+            try:
+                from database.mongo_engine import get_mongo_engine
+                _mongo_eng = get_mongo_engine()
+                if _mongo_eng and _mongo_eng.db is not None:
+                    _mb_scope: list = []
+                    if owner:
+                        _mb_scope.append({"owner_username": owner})
+                        _mb_scope.append({"owner_username": owner.lower()})
+                    if op_id_filter:
+                        _mb_scope.append({"operator_id": op_id_filter})
+                    _mb_query: dict = {
+                        "is_active": {"$in": [1, True, "1"]},
+                        **({"$or": _mb_scope} if _mb_scope else {}),
+                    }
+                    _mongo_mbs = list(_mongo_eng.db.mailboxes.find(_mb_query))
+                    if _mongo_mbs:
+                        mailboxes = [{
+                            "id": str(doc.get("id") or doc.get("_id", "")),
+                            "email_address": doc.get("email_address", ""),
+                            "imap_host": (doc.get("imap_host") or "imap.gmail.com").strip(),
+                            "imap_port": int(doc.get("imap_port") or 993),
+                            "imap_username": (doc.get("imap_username") or doc.get("email_address") or "").strip(),
+                            "imap_password": (doc.get("imap_password") or doc.get("smtp_password") or "").strip(),
+                            "smtp_password": (doc.get("smtp_password") or "").strip(),
+                            "operator_id": doc.get("operator_id") or op_id_filter,
+                            "owner_username": doc.get("owner_username") or owner,
+                        } for doc in _mongo_mbs]
+                    # Also supplement enrolled_senders whitelist from MongoDB
+                    _all_mongo_mbs = _mongo_eng.db.mailboxes.find(
+                        {"is_active": {"$in": [1, True, "1"]}}, {"email_address": 1}
+                    )
+                    for _mdoc in _all_mongo_mbs:
+                        _ea = (_mdoc.get("email_address") or "").strip().lower()
+                        if _ea:
+                            enrolled_senders.add(_ea)
+            except Exception as _mb_err:
+                errors.append(f"MongoDB mailbox fetch error: {_mb_err}")
+
         if not mailboxes:
             return {
                 "success": True,

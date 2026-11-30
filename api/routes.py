@@ -1965,9 +1965,29 @@ def get_deliverability_analytics(
         if mongo and mongo.db is not None:
             m_filter: Dict[str, Any] = {}
             if is_admin and not operator_id:
-                m_filter = {"$or": [{"owner_username": owner_u}, {"operator_id": op_id}, {"owner_username": {"$in": ["", None]}}]}
+                # Admin sees ONLY their own records — strictly scoped, no null/orphan bleed
+                admin_ids = [v for v in [op_id, owner_u, "admin", "h.huddair"] if v]
+                admin_unames = [v for v in [owner_u, "admin", "h.huddair"] if v]
+                m_filter = {"$or": [
+                    {"operator_id": {"$in": admin_ids}},
+                    {"owner_username": {"$in": admin_unames}},
+                    {"tenant_id": {"$in": admin_ids}},
+                ]}
+            elif is_admin and operator_id:
+                # Admin viewing a specific operator's analytics
+                m_filter = {"$or": [
+                    {"operator_id": operator_id},
+                    {"owner_username": operator_id.lower()},
+                    {"tenant_id": operator_id},
+                ]}
             else:
-                m_filter = {"$or": [{"operator_id": effective_op_id}, {"owner_username": effective_owner}]}
+                # Operator sees strictly their own records only — no cross-tenant contamination
+                op_ids = [v for v in [op_id, owner_u] if v]
+                m_filter = {"$or": [
+                    {"operator_id": {"$in": op_ids}},
+                    {"owner_username": owner_u},
+                    {"tenant_id": {"$in": op_ids}},
+                ]}
 
             mongo_sent = mongo.db.outreach.count_documents({
                 **m_filter,
