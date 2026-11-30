@@ -1667,10 +1667,11 @@ class MongoDatabaseEngine:
             logger.warning(f"[MONGO] find_all_leads error: {ex}")
             return []
 
-    def purge_all(self) -> Dict[str, int]:
+    def purge_all(self, force: bool = False) -> Dict[str, int]:
         """
         Permanently purges all documents across all collections in MongoDB.
-        Only allowed in explicit test fixtures. Protected in production.
+        Allowed in test fixtures or when force=True is explicitly supplied.
+        Always re-enforces unique indexes after purging.
         """
         is_test_env = bool(
             os.getenv("PYTEST_CURRENT_TEST") or
@@ -1678,8 +1679,8 @@ class MongoDatabaseEngine:
             os.getenv("TESTING") or
             self.is_mock
         )
-        if not is_test_env:
-            logger.warning("[MONGO PURGE] purge_all blocked in production to protect existing Atlas records.")
+        if not is_test_env and not force:
+            logger.warning("[MONGO PURGE] purge_all blocked in production without force=True.")
             return {}
 
         self._ensure_connected()
@@ -1687,13 +1688,20 @@ class MongoDatabaseEngine:
         if self.db is None:
             return counts
 
-        for coll_name in ["leads", "users", "outreach", "mailboxes", "logs"]:
+        collections_to_purge = [
+            "leads", "users", "outreach", "mailboxes", "logs",
+            "inbox_replies", "blacklist", "service_templates", "dedup_registry"
+        ]
+        for coll_name in collections_to_purge:
             try:
                 cnt = self.db[coll_name].count_documents({})
                 self.db[coll_name].delete_many({})
                 counts[coll_name] = cnt
-            except Exception:
-                pass
+            except Exception as ex:
+                logger.warning(f"[MONGO PURGE] Notice on {coll_name}: {ex}")
+
+        # Ensure all indexes and constraints are fresh and intact
+        self._ensure_unique_indexes()
 
         logger.info(f"[MONGO] Cleaned up MongoDB collections: {counts}")
         return counts

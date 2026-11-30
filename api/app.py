@@ -81,6 +81,33 @@ async def lifespan(app: FastAPI):
         if mongo and mongo.db is not None:
             safe_target = mongo.uri.split("@")[-1] if mongo.uri and "@" in mongo.uri else "persistent"
             print(f"  MongoDB Engine  : CONNECTED ({safe_target}/{mongo.db.name})")
+
+            # One-time Handover Reset: If handover reset has not yet been executed in live MongoDB Atlas,
+            # execute a clean zero-seed wipe of all operational data, test leads, and legacy accounts,
+            # ensuring all unique indexes stay intact and the platform starts fresh for Master Admin registration.
+            try:
+                handover_flag = mongo.db["system_config"].find_one({"key": "handover_reset_v2_completed"})
+                if not handover_flag and not is_test_env:
+                    from datetime import datetime, timezone
+                    print("  Handover Reset  : Performing one-time clean wipe for client handover...")
+                    purge_counts = mongo.purge_all(force=True)
+                    # Also wipe local SQLite cache
+                    with get_db_engine().get_connection() as _sconn:
+                        for _tbl in ["users", "vault_leads", "outreach_queue", "inbox_replies", "mailbox_rotator", "suppressed_entities", "dnc_blacklist", "operator_sessions", "service_templates", "dedup_registry"]:
+                            try:
+                                _sconn.execute(f"DELETE FROM {_tbl};")
+                            except Exception:
+                                pass
+                        _sconn.commit()
+                    mongo.db["system_config"].insert_one({
+                        "key": "handover_reset_v2_completed",
+                        "completed_at": datetime.now(timezone.utc).isoformat(),
+                        "purged_records": purge_counts
+                    })
+                    print("  Handover Reset  : COMPLETED. Zero dummy data in MongoDB Atlas. Ready for fresh Admin registration.")
+            except Exception as _h_err:
+                print(f"  Handover Reset notice: {_h_err}")
+
             synced_records = mongo.sync_from_mongo_to_sqlite()
             print(f"  MongoDB Cache   : SYNCED to local SQLite ({synced_records})")
             # Cleanup extra admin accounts (keeps only h.huddair)

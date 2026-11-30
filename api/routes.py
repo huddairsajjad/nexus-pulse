@@ -1054,6 +1054,35 @@ def get_kanban_leads(
 
         items = list(items_by_id.values())
 
+        # --- Status normalization & dedup by recipient email ---
+        # Priority order for status advancement (higher index = more advanced)
+        STATUS_PRIORITY = {
+            "PENDING_APPROVAL": 0, "HELD": 0, "SCHEDULED": 1, "APPROVED": 2,
+            "SENT": 3, "DISPATCHED": 3, "REPLIED": 4,
+            "HOT_LEAD": 5, "CLOSED": 6, "SUPPRESSED": -1, "BOUNCED": -1
+        }
+        normalized_by_email = {}
+        for _item in items:
+            _email = (_item.get("recipient") or _item.get("primary_email") or "").strip().lower()
+            _status = (_item.get("status") or "").upper().strip()
+            if not _email:
+                normalized_by_email[_item.get("id") or str(id(_item))] = _item
+                continue
+            _existing = normalized_by_email.get(_email)
+            if _existing is None:
+                normalized_by_email[_email] = _item
+            else:
+                _ex_status = (_existing.get("status") or "").upper().strip()
+                _cur_pri = STATUS_PRIORITY.get(_status, 0)
+                _ex_pri = STATUS_PRIORITY.get(_ex_status, 0)
+                if _cur_pri > _ex_pri:
+                    normalized_by_email[_email] = _item
+        items = list(normalized_by_email.values())
+        # Normalize CLOSED → only mark Converted when replied_at is present
+        for _item in items:
+            if (_item.get("status") or "").upper() == "CLOSED" and not _item.get("replied_at"):
+                _item["status"] = "SENT"
+
         # Fetch tech stack and priority details from vault_leads if available
         lead_ids = [item["lead_id"] for item in items if item.get("lead_id")]
         lead_meta_map = {}
@@ -1771,8 +1800,9 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
     smtp_pwd = re.sub(r'\s+', '', raw_pwd)
 
     with db.get_connection() as conn:
-        rep_row = conn.execute("SELECT subject FROM inbox_replies WHERE id = ?", (req.reply_id,)).fetchone()
+        rep_row = conn.execute("SELECT subject, message_id FROM inbox_replies WHERE id = ?", (req.reply_id,)).fetchone()
         orig_subj = rep_row["subject"] if rep_row else "Response to your inquiry"
+        orig_msg_id = rep_row["message_id"] if rep_row else None
 
     subject = orig_subj if orig_subj.lower().startswith("re:") else f"Re: {orig_subj}"
 
@@ -1821,6 +1851,10 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
         msg["Date"] = formatdate(localtime=True)
         sender_domain = sender.split("@")[-1] if "@" in sender else "gmail.com"
         msg["Message-ID"] = make_msgid(domain=sender_domain)
+        # Thread continuity headers for proper email threading (reduces spam score)
+        if orig_msg_id:
+            msg["In-Reply-To"] = orig_msg_id
+            msg["References"] = orig_msg_id
 
         # Live SMTP Transmission
         try:
@@ -2056,10 +2090,8 @@ def get_deliverability_analytics(
 
             mongo_sent = mongo.db.outreach.count_documents({
                 **m_filter,
-                "$or": [
-                    {"dispatched_at": {"$ne": None}},
-                    {"status": {"$in": ["sent", "dispatched", "SENT", "DISPATCHED", "replied", "hot_lead", "suppressed", "blacklisted", "closed"]}}
-                ]
+                "status": {"$in": ["SENT", "DISPATCHED", "sent", "dispatched", "REPLIED", "replied", "HOT_LEAD", "hot_lead", "CLOSED", "closed"]},
+                "dispatched_at": {"$ne": None}
             })
             mongo_opened = mongo.db.outreach.count_documents({**m_filter, "opened_at": {"$ne": None}})
             mongo_bounced = mongo.db.outreach.count_documents({**m_filter, "$or": [{"status": {"$in": ["BOUNCED", "bounced"]}}, {"bounced_at": {"$ne": None}}]})
@@ -2092,8 +2124,8 @@ def get_deliverability_analytics(
         sq_sent = conn.execute(f"""
             SELECT count(*) FROM outreach_queue
             {q_filter} AND (
-                dispatched_at IS NOT NULL
-                OR lower(status) IN ('sent', 'dispatched', 'replied', 'hot_lead', 'suppressed', 'blacklisted', 'closed')
+                lower(status) IN ('sent', 'dispatched', 'replied', 'hot_lead', 'closed')
+                AND (dispatched_at IS NOT NULL OR sent_at IS NOT NULL)
             )
         """, q_params).fetchone()[0]
         sq_opened = conn.execute(f"SELECT count(*) FROM outreach_queue {q_filter} AND opened_at IS NOT NULL", q_params).fetchone()[0]

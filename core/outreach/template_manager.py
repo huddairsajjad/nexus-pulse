@@ -677,7 +677,7 @@ class TemplateManager:
             "{{country}}": country or "Europe",
             "{{city}}": city or "Local",
             "{{tech_stack}}": stack_str,
-            "{{unsubscribe_link}}": "reply 'STOP' to be removed immediately"
+            "{{unsubscribe_link}}": unsub_link
         }
 
         subj = subject_tpl

@@ -659,7 +659,9 @@ class IMAPReplyListener:
                         lead_niche = None
 
             cleaned_body = ReplyClassifier.clean_incoming_inquiry_body(body)
-            ai_reply = ReplyClassifier.draft_1click_response(clean_sender, comp, body, niche=lead_niche, sender_name=owner or "H.Huddair") if is_hot else ""
+            # Generate AI reply for hot leads, OR for follow-up replies on matched threads
+            _needs_ai_reply = is_hot or (matching_q is not None and classification not in ("BOUNCE", "UNSUBSCRIBE"))
+            ai_reply = ReplyClassifier.draft_1click_response(clean_sender, comp, body, niche=lead_niche, sender_name=owner or "H.Huddair") if _needs_ai_reply else ""
             snippet = (cleaned_body or body or "").strip()[:280]
 
             # Determine if this is a newly detected reply on a currently dispatched lead
@@ -1102,12 +1104,29 @@ class IMAPReplyListener:
                                     # 4. Message-ID deduplication (Item 4)
                                     #    Skip if this exact message was already processed
                                     if raw_message_id:
+                                        # Check SQLite first (fast local)
+                                        _already_seen = False
                                         with self.db.get_connection() as dedup_conn:
-                                            already_seen = dedup_conn.execute(
+                                            _sq_seen = dedup_conn.execute(
                                                 "SELECT id FROM inbox_replies WHERE message_id = ? LIMIT 1",
                                                 (raw_message_id,)
                                             ).fetchone()
-                                        if already_seen:
+                                            if _sq_seen:
+                                                _already_seen = True
+                                        # Also check MongoDB Atlas (production store)
+                                        if not _already_seen:
+                                            try:
+                                                from database.mongo_engine import get_mongo_engine as _mge_dd
+                                                _mdb_dd = _mge_dd()
+                                                if _mdb_dd and _mdb_dd.db is not None:
+                                                    _mg_seen = _mdb_dd.db.inbox_replies.find_one(
+                                                        {"message_id": raw_message_id}, {"_id": 1}
+                                                    )
+                                                    if _mg_seen:
+                                                        _already_seen = True
+                                            except Exception:
+                                                pass
+                                        if _already_seen:
                                             continue
 
                                     proc = self.process_incoming_reply(
@@ -1164,14 +1183,17 @@ class IMAPReplyListener:
         sql_rows = []
         with self.db.get_connection() as conn:
             if is_admin and not op_id:
-                sql_rows = conn.execute("""
+                admin_identities = [v for v in [owner, op_id, "admin", "h.huddair"] if v]
+                placeholders_adm = ",".join(["?" for _ in admin_identities])
+                sql_rows = conn.execute(f"""
                     SELECT id, lead_id, sender_email, company_name, subject,
                            message_body, classification, ai_suggested_reply, received_at, status,
                            operator_id, owner_username, message_id
                     FROM inbox_replies
-                    WHERE is_hot_lead = 1 AND (lower(owner_username) = ? OR operator_id = ? OR owner_username = '' OR owner_username IS NULL)
+                    WHERE is_hot_lead = 1
+                      AND (lower(owner_username) IN ({placeholders_adm}) OR operator_id IN ({placeholders_adm}))
                     ORDER BY received_at DESC
-                """, (owner, op_id)).fetchall()
+                """, admin_identities + admin_identities).fetchall()
             elif owner or op_id:
                 sql_rows = conn.execute("""
                     SELECT id, lead_id, sender_email, company_name, subject,
