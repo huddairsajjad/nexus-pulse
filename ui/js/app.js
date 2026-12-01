@@ -584,9 +584,10 @@ function NexusPulseApp() {
       }
     });
 
-    // 2. Hot leads from pipeline Kanban items
+    // 2. Hot leads from pipeline Kanban items (exclude Converted/CLOSED and Suppressed leads)
     (kanbanItems || []).forEach((item) => {
       const norm = normalizeLeadStatus(item.status);
+      if (norm === "CLOSED" || norm === "SUPPRESSED") return;
       if (norm === "HOT_LEAD" || Boolean(item.is_hot_lead) || promotedToHotLeadIds.has(item.id)) {
         if (!isSeenAndMark(item)) {
           result.push(item);
@@ -1301,17 +1302,21 @@ function NexusPulseApp() {
 function doPost(e) {
   try {
     var data = JSON.parse(e.postData.contents);
-    var recipient = data.recipient;
+    var recipient = data.recipient || data.to;
     var subject = data.subject;
     var body = data.body;
-    var htmlBody = data.html_body || body.replace(/\\n/g, "<br>");
-    
-    MailApp.sendEmail({
+    var mailOpts = {
       to: recipient,
       subject: subject,
-      body: body,
-      htmlBody: htmlBody
-    });
+      body: body
+    };
+    if (data.sender_name) {
+      mailOpts.name = data.sender_name;
+    }
+    if (data.html_body) {
+      mailOpts.htmlBody = data.html_body;
+    }
+    MailApp.sendEmail(mailOpts);
     
     return ContentService.createTextOutput(JSON.stringify({
       status: "SUCCESS",
@@ -1690,16 +1695,16 @@ function doPost(e) {
   // ---------------------------------------------------------------------------
   const NICHE_TEMPLATES = {
     "Commercial Construction": {
-      subject: "Commercial Subcontracting & Estimating Capacity // {{company_name}}",
-      body: "Dear Estimating & Project Management Team at {{company_name}},\n\nWe are reaching out to submit our credentials and commercial capacity for upcoming commercial construction packages.\n\nOur team delivers high-precision takeoffs, competitive subcontractor pricing, and rapid estimating turnaround.\n\nPlease confirm the right contact or portal to submit our credentials.\n\nBest regards,\nCommercial Estimating Department"
+      subject: "Commercial Subcontracting & Estimating - {{company_name}}",
+      body: "Hello Estimating & Project Management Team at {{company_name}},\n\nWe are reaching out to share our commercial capacity for upcoming construction packages.\n\nOur team supports detailed quantity takeoffs, subcontractor estimating, and timely bid preparation.\n\nCould you confirm the right contact or portal for vendor credentials?\n\nBest regards,\nCommercial Estimating Department"
     },
     "Enterprise SaaS": {
-      subject: "Strategic SaaS Partnership // {{company_name}}",
-      body: "Hi Team at {{company_name}},\n\nI came across your platform and was impressed by your product architecture. We specialize in B2B SaaS growth, API integrations, and workflow automation that scale pipeline velocity.\n\nWould you be open to a brief 10-minute chat this week to explore collaboration opportunities?\n\nBest regards,\nNexus Enterprise Team"
+      subject: "Strategic SaaS Partnership - {{company_name}}",
+      body: "Hi Team at {{company_name}},\n\nI came across your platform and noticed your product focus. We work with B2B SaaS teams on API integrations and workflow automation that improve pipeline velocity.\n\nWould you be open to a brief 10-minute chat this week to explore collaboration?\n\nBest regards,\nNexus Enterprise Team"
     },
     "Gym Equipment": {
-      subject: "Commercial Fitness Equipment Supply & Distribution // {{company_name}}",
-      body: "Dear Commercial Procurement Team at {{company_name}},\n\nWe are reaching out regarding commercial gym and strength equipment supply, distribution, and facility outfitting.\n\nWe offer high-durability commercial-grade racks, barbells, plate-loaded machinery, and cardio equipment at competitive trade rates.\n\nPlease let us know if you have upcoming facility upgrades or equipment expansion plans.\n\nBest regards,\nCommercial Fitness Outfitting Team"
+      subject: "Commercial Fitness Equipment Supply - {{company_name}}",
+      body: "Hello Commercial Procurement Team at {{company_name}},\n\nWe are reaching out regarding commercial gym and strength equipment supply, distribution, and facility outfitting.\n\nWe offer commercial-grade racks, barbells, plate-loaded machinery, and cardio equipment at trade rates.\n\nPlease let us know if you have upcoming facility upgrades or equipment expansion plans.\n\nBest regards,\nCommercial Fitness Outfitting Team"
     }
   };
 
@@ -2067,8 +2072,18 @@ function doPost(e) {
         type: "success",
         message: `Executive Response dispatched to ${data.recipient || recipient} via ${data.dispatched_via || data.inbox_used || "SMTP"}!`
       });
-      // Sync lead to Converted/CLOSED in kanban + remove from hot leads
+      // Sync lead to Converted/CLOSED in kanban + remove from hot leads and local promotion cache
       const recipLower = (recipient || "").toLowerCase().trim();
+      setPromotedToHotLeadIds(prev => {
+        const next = new Set(prev);
+        if (replyId) next.delete(replyId);
+        if (selectedHotLead?.id) next.delete(selectedHotLead.id);
+        if (selectedHotLead?.lead_id) next.delete(selectedHotLead.lead_id);
+        try {
+          localStorage.setItem("nexus_promoted_hot_leads", JSON.stringify(Array.from(next)));
+        } catch (e) {}
+        return next;
+      });
       setHotLeads(prev => prev.filter(h =>
         h.id !== replyId &&
         h.lead_id !== selectedHotLead?.lead_id &&
@@ -2076,9 +2091,10 @@ function doPost(e) {
       ));
       setKanbanItems(prev => prev.map(item =>
         (item.id === selectedHotLead?.id ||
+         item.id === replyId ||
          item.lead_id === selectedHotLead?.lead_id ||
          (item.recipient || "").toLowerCase().trim() === recipLower)
-          ? { ...item, status: "CLOSED" } : item
+          ? { ...item, status: "CLOSED", is_hot_lead: 0 } : item
       ));
       fetchData();
     } catch (e) {
@@ -2488,16 +2504,16 @@ function doPost(e) {
       setEditingTemplate(null);
       setTplTitle("");
       setTplNiche("Commercial Construction");
-      setTplSubject("Commercial Estimation & Tenders // {{company_name}}");
+      setTplSubject("Commercial Estimation & Tenders - {{company_name}}");
       setTplBody(
-        "Dear Estimating Team at {{company_name}},\n\n" +
+        "Hello Estimating Team at {{company_name}},\n\n" +
         "We are reaching out regarding commercial capacity and tender packages for {{niche}} in {{country}}.\n\n" +
-        "Our team handles detailed bill-of-quantities takeoffs, rapid estimating, and competitive pricing.\n\n" +
+        "Our team handles detailed bill-of-quantities takeoffs, estimating, and timely bid preparation.\n\n" +
         "Please confirm the right contact or portal to receive tender specifications.\n\n" +
         "Best regards,\n" +
         "Commercial Estimating Team\n\n" +
         "---\n" +
-        "To opt-out from future notices: {{unsubscribe_link}}"
+        "If you prefer not to receive future emails, please reply 'STOP' to opt out."
       );
       setTplIsDefault(false);
     }
@@ -3957,11 +3973,17 @@ function doPost(e) {
               {KANBAN_STAGES.map((stage) => {
                 const stageLeads = kanbanItems.filter((item) => {
                   const norm = normalizeLeadStatus(item.status);
+                  if (stage.key === "CLOSED") {
+                    return norm === "CLOSED";
+                  }
+                  if (stage.key === "SUPPRESSED") {
+                    return norm === "SUPPRESSED";
+                  }
                   if (stage.key === "HOT_LEAD") {
-                    return norm === "HOT_LEAD" || Boolean(item.is_hot_lead) || promotedToHotLeadIds.has(item.id);
+                    return norm !== "CLOSED" && norm !== "SUPPRESSED" && (norm === "HOT_LEAD" || Boolean(item.is_hot_lead) || promotedToHotLeadIds.has(item.id));
                   }
                   if (stage.key === "REPLIED") {
-                    return (norm === "REPLIED" || norm === "NEUTRAL") && norm !== "HOT_LEAD" && !Boolean(item.is_hot_lead) && !promotedToHotLeadIds.has(item.id);
+                    return (norm === "REPLIED" || norm === "NEUTRAL") && !Boolean(item.is_hot_lead) && !promotedToHotLeadIds.has(item.id);
                   }
                   return norm === stage.key;
                 });

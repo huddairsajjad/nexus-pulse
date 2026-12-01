@@ -250,6 +250,10 @@ class DispatchNowRequest(BaseModel):
     bypass_window: Optional[bool] = True
     queue_id: Optional[str] = None
     limit: Optional[int] = None
+    edited_recipient: Optional[str] = None
+    edited_subject: Optional[str] = None
+    edited_body: Optional[str] = None
+    edited_company_name: Optional[str] = None
 
 
 class SimulateReplyRequest(BaseModel):
@@ -1054,34 +1058,23 @@ def get_kanban_leads(
 
         items = list(items_by_id.values())
 
-        # --- Status normalization & dedup by recipient email ---
-        # Priority order for status advancement (higher index = more advanced)
-        STATUS_PRIORITY = {
-            "PENDING_APPROVAL": 0, "HELD": 0, "SCHEDULED": 1, "APPROVED": 2,
-            "SENT": 3, "DISPATCHED": 3, "REPLIED": 4,
-            "HOT_LEAD": 5, "CLOSED": 6, "SUPPRESSED": -1, "BOUNCED": -1
-        }
-        normalized_by_email = {}
+        # Normalize stage integrity:
+        # - Never collapse distinct queue_ids just because recipient email was overridden to the same test address.
+        # - Never mark un-replied leads as Converted (CLOSED requires replied_at, converted_at, or reply_snippet).
+        # - Converted (CLOSED) leads must never retain is_hot_lead=1 (no simultaneous Hot Lead + Converted).
         for _item in items:
-            _email = (_item.get("recipient") or _item.get("primary_email") or "").strip().lower()
-            _status = (_item.get("status") or "").upper().strip()
-            if not _email:
-                normalized_by_email[_item.get("id") or str(id(_item))] = _item
-                continue
-            _existing = normalized_by_email.get(_email)
-            if _existing is None:
-                normalized_by_email[_email] = _item
-            else:
-                _ex_status = (_existing.get("status") or "").upper().strip()
-                _cur_pri = STATUS_PRIORITY.get(_status, 0)
-                _ex_pri = STATUS_PRIORITY.get(_ex_status, 0)
-                if _cur_pri > _ex_pri:
-                    normalized_by_email[_email] = _item
-        items = list(normalized_by_email.values())
-        # Normalize CLOSED → only mark Converted when replied_at is present
-        for _item in items:
-            if (_item.get("status") or "").upper() == "CLOSED" and not _item.get("replied_at"):
+            _st = (_item.get("status") or "").upper().strip()
+            if _st in ("CLOSED", "CONVERTED", "WON"):
+                has_reply_or_conv = bool(_item.get("replied_at") or _item.get("converted_at") or _item.get("reply_snippet"))
+                if not has_reply_or_conv:
+                    _item["status"] = "SENT"
+                    _item["is_hot_lead"] = 0
+                else:
+                    _item["status"] = "CLOSED"
+                    _item["is_hot_lead"] = 0
+            elif _st in ("SENT", "DISPATCHED"):
                 _item["status"] = "SENT"
+                _item["is_hot_lead"] = 0
 
         # Fetch tech stack and priority details from vault_leads if available
         lead_ids = [item["lead_id"] for item in items if item.get("lead_id")]
@@ -1349,6 +1342,18 @@ def dispatch_now_trigger(
     try:
         if req and req.queue_id:
             try:
+                if any(v is not None for v in (req.edited_recipient, req.edited_subject, req.edited_body, req.edited_company_name)):
+                    gate.approve_outreach_item(
+                        queue_id=req.queue_id,
+                        approver=owner_u or "operator",
+                        edited_subject=req.edited_subject,
+                        edited_body=req.edited_body,
+                        edited_recipient=req.edited_recipient,
+                        edited_company_name=req.edited_company_name,
+                        operator_id=op_id,
+                        owner_username=owner_u,
+                        tenant_id=tenant_id,
+                    )
                 res = gate.dispatch_approved_outreach(req.queue_id, operator_id=op_id, owner_username=owner_u, bypass_window=effective_bypass, tenant_id=tenant_id)
                 dispatch_res = res
                 if not res.get("success"):
@@ -1765,7 +1770,7 @@ def get_hot_leads(current_user: Dict[str, Any] = Depends(get_current_user)):
 
 @router.post("/outreach/send-hot-reply")
 def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """Dispatches a live response to a Hot Lead inquiry via live Gmail / SMTP server."""
+    """Dispatches a live response to a Hot Lead inquiry via webhook/SMTP and transitions lead cleanly to Converted (CLOSED)."""
     import smtplib
     from email.mime.text import MIMEText
     from email.utils import formatdate, make_msgid
@@ -1774,36 +1779,87 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
     rotator = get_inbox_rotator()
     target_op = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
+    tenant_id = (current_user.get("tenant_id") or target_op or "").strip()
 
-    # Retrieve live mailbox credentials dynamically from database at execution time
-    with db.get_connection() as conn:
-        mb_row = None
-        mb_avail = rotator.get_next_available_mailbox(operator_id=target_op, owner_username=owner_u)
-        if mb_avail:
-            mb_row = conn.execute("""
-                SELECT id, email_address, display_name, domain, daily_limit, sent_today,
-                       operator_id, smtp_host, smtp_port, smtp_username, smtp_password,
-                       COALESCE(webhook_url, '') as webhook_url
-                FROM mailbox_rotator
-                WHERE id = ? AND is_active = 1 AND sent_today < daily_limit
-            """, (mb_avail["id"],)).fetchone()
-
-    if not mb_row:
+    # Retrieve live mailbox credentials dynamically from database (SQLite or MongoDB via get_next_available_mailbox)
+    mb_avail = rotator.get_next_available_mailbox(operator_id=target_op, owner_username=owner_u, tenant_id=tenant_id)
+    if not mb_avail:
         raise HTTPException(status_code=400, detail="No active sending mailbox with remaining quota available.")
 
-    mb = dict(mb_row)
-    sender = mb["email_address"].strip()
+    mb = dict(mb_avail)
+    mb_id = mb.get("id") or mb.get("mailbox_id")
+    sender = (mb.get("email_address") or "").strip()
     smtp_host = (mb.get("smtp_host") or "").strip() or "smtp.gmail.com"
     smtp_port = int(mb.get("smtp_port") or 587)
     smtp_user = (mb.get("smtp_username") or sender).strip()
     raw_pwd = mb.get("smtp_password") or ""
     smtp_pwd = re.sub(r'\s+', '', raw_pwd)
 
-    with db.get_connection() as conn:
-        rep_row = conn.execute("SELECT subject, message_id FROM inbox_replies WHERE id = ?", (req.reply_id,)).fetchone()
-        orig_subj = rep_row["subject"] if rep_row else "Response to your inquiry"
-        orig_msg_id = rep_row["message_id"] if rep_row else None
+    # Resolve original reply / outreach record from SQLite + MongoDB (req.reply_id can be reply id OR kanban queue_id)
+    orig_subj = None
+    orig_msg_id = None
+    _rep_lead_id = None
+    _rep_sender_email = (req.recipient or "").strip().lower()
+    _rep_queue_id = None
 
+    with db.get_connection() as conn:
+        rep_row = conn.execute(
+            "SELECT id, lead_id, sender_email, subject, message_id FROM inbox_replies WHERE id = ? OR lead_id = ? ORDER BY received_at DESC LIMIT 1",
+            (req.reply_id, req.reply_id)
+        ).fetchone()
+        if not rep_row and _rep_sender_email:
+            rep_row = conn.execute(
+                "SELECT id, lead_id, sender_email, subject, message_id FROM inbox_replies WHERE lower(sender_email) = ? AND (lower(owner_username) = ? OR operator_id = ?) ORDER BY received_at DESC LIMIT 1",
+                (_rep_sender_email, owner_u, target_op)
+            ).fetchone()
+        if rep_row:
+            orig_subj = rep_row["subject"]
+            orig_msg_id = rep_row["message_id"]
+            _rep_lead_id = rep_row["lead_id"] or _rep_lead_id
+            _rep_sender_email = (rep_row["sender_email"] or _rep_sender_email).strip().lower()
+        q_row = conn.execute(
+            "SELECT id, lead_id, recipient, subject, message_id FROM outreach_queue WHERE id = ? OR lead_id = ? LIMIT 1",
+            (req.reply_id, _rep_lead_id or req.reply_id)
+        ).fetchone()
+        if q_row:
+            _rep_queue_id = q_row["id"]
+            _rep_lead_id = _rep_lead_id or q_row["lead_id"]
+            _rep_sender_email = _rep_sender_email or (q_row["recipient"] or "").strip().lower()
+            orig_subj = orig_subj or q_row["subject"]
+            orig_msg_id = orig_msg_id or q_row["message_id"]
+
+    # MongoDB fallback for metadata resolution
+    try:
+        from database.mongo_engine import get_mongo_engine as _mge_meta
+        _mm = _mge_meta()
+        if _mm and _mm.db is not None:
+            _mtf = _mm._build_tenant_filter(owner_username=owner_u, operator_id=target_op, tenant_id=tenant_id)
+            if not orig_subj or not _rep_lead_id:
+                _mr_q: Dict[str, Any] = {"$or": [{"id": req.reply_id}, {"reply_id": req.reply_id}, {"lead_id": req.reply_id}]}
+                if _rep_sender_email:
+                    _mr_q["$or"].append({"sender_email": _rep_sender_email})
+                if _mtf:
+                    _mr_q = {"$and": [_mr_q, _mtf]}
+                _mr_doc = _mm.db.inbox_replies.find_one(_mr_q)
+                if _mr_doc:
+                    orig_subj = orig_subj or _mr_doc.get("subject")
+                    orig_msg_id = orig_msg_id or _mr_doc.get("message_id")
+                    _rep_lead_id = _rep_lead_id or _mr_doc.get("lead_id")
+                    _rep_sender_email = (_mr_doc.get("sender_email") or _rep_sender_email).strip().lower()
+            if not _rep_queue_id or not orig_subj:
+                _mo_q: Dict[str, Any] = {"$or": [{"id": req.reply_id}, {"queue_id": req.reply_id}, {"lead_id": _rep_lead_id or req.reply_id}]}
+                if _mtf:
+                    _mo_q = {"$and": [_mo_q, _mtf]}
+                _mo_doc = _mm.db.outreach.find_one(_mo_q)
+                if _mo_doc:
+                    _rep_queue_id = _rep_queue_id or _mo_doc.get("id") or _mo_doc.get("queue_id")
+                    _rep_lead_id = _rep_lead_id or _mo_doc.get("lead_id")
+                    orig_subj = orig_subj or _mo_doc.get("subject")
+                    orig_msg_id = orig_msg_id or _mo_doc.get("message_id")
+    except Exception:
+        pass
+
+    orig_subj = orig_subj or "Response to your inquiry"
     subject = orig_subj if orig_subj.lower().startswith("re:") else f"Re: {orig_subj}"
 
     display_name = (mb.get("display_name") or "").strip()
@@ -1821,13 +1877,14 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
         payload = {
             "secret": os.getenv("GMAIL_WEBHOOK_SECRET", "NEXUS_PULSE_2026"),
             "to": req.recipient.strip(),
+            "recipient": req.recipient.strip(),
             "subject": subject,
             "body": req.response_body,
             "sender_name": display_name or "H.Huddair"
         }
         try:
             resp_json = _send_webhook_request(active_webhook, payload)
-            if isinstance(resp_json, dict) and resp_json.get("status") == "success":
+            if isinstance(resp_json, dict) and str(resp_json.get("status", "")).strip().lower() in ("success", "ok", "sent", "delivered"):
                 dispatched = True
                 logger.info(f"[HOT REPLY WEBHOOK SUCCESS] Response sent via webhook to {req.recipient}")
             else:
@@ -1846,6 +1903,7 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
 
         msg = MIMEText(req.response_body, "plain", "utf-8")
         msg["From"] = f"{display_name} <{sender}>" if display_name else sender
+        msg["Reply-To"] = f"{display_name} <{sender}>" if display_name else sender
         msg["To"] = req.recipient.strip()
         msg["Subject"] = subject
         msg["Date"] = formatdate(localtime=True)
@@ -1879,42 +1937,88 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
             logger.error(f"[HOT REPLY SMTP FAILED] Error transmitting to {req.recipient}: {err_msg}", exc_info=True)
             raise HTTPException(status_code=500, detail=f"Dispatch failed: {err_msg}")
 
-    rotator.record_email_dispatched(mb["id"])
+    rotator.record_email_dispatched(mb_id or sender, operator_id=target_op, owner_username=owner_u, tenant_id=tenant_id)
 
-    _rep_lead_id = None
-    _rep_sender_email = None
+    now_iso = datetime.now(timezone.utc).isoformat()
     with db.get_connection() as conn:
-        conn.execute("""
-            UPDATE inbox_replies
-            SET status = 'RESOLVED'
-            WHERE id = ?
-        """, (req.reply_id,))
-        rep_row = conn.execute("SELECT lead_id, sender_email FROM inbox_replies WHERE id = ?", (req.reply_id,)).fetchone()
-        if rep_row:
-            _rep_lead_id = rep_row["lead_id"]
-            _rep_sender_email = (rep_row["sender_email"] or "").lower().strip()
-            if _rep_lead_id:
-                conn.execute("UPDATE outreach_queue SET status = 'CLOSED' WHERE lead_id = ?", (_rep_lead_id,))
-            conn.execute("UPDATE outreach_queue SET status = 'CLOSED' WHERE lower(recipient) = ?", (_rep_sender_email,))
+        if owner_u or target_op:
+            conn.execute("""
+                UPDATE inbox_replies
+                SET status = 'RESOLVED'
+                WHERE (id = ? OR lead_id = ? OR lower(sender_email) = ?)
+                  AND (lower(owner_username) = ? OR operator_id = ?)
+            """, (req.reply_id, _rep_lead_id or req.reply_id, _rep_sender_email, owner_u, target_op))
+        else:
+            conn.execute("""
+                UPDATE inbox_replies
+                SET status = 'RESOLVED'
+                WHERE id = ? OR lead_id = ? OR lower(sender_email) = ?
+            """, (req.reply_id, _rep_lead_id or req.reply_id, _rep_sender_email))
+
+        sq_scope = " AND (lower(owner_username) = ? OR operator_id = ? OR tenant_id = ?)" if (owner_u or target_op or tenant_id) else ""
+        sq_scope_params = [owner_u, target_op, tenant_id] if sq_scope else []
+        if _rep_queue_id or req.reply_id:
+            conn.execute(
+                f"UPDATE outreach_queue SET status = 'CLOSED', replied_at = COALESCE(replied_at, CURRENT_TIMESTAMP) WHERE id = ? {sq_scope}",
+                [_rep_queue_id or req.reply_id] + sq_scope_params
+            )
+        if _rep_lead_id:
+            conn.execute(
+                f"UPDATE outreach_queue SET status = 'CLOSED', replied_at = COALESCE(replied_at, CURRENT_TIMESTAMP) WHERE lead_id = ? {sq_scope}",
+                [_rep_lead_id] + sq_scope_params
+            )
+        if _rep_sender_email:
+            conn.execute(
+                f"UPDATE outreach_queue SET status = 'CLOSED', replied_at = COALESCE(replied_at, CURRENT_TIMESTAMP) WHERE lower(recipient) = ? {sq_scope}",
+                [_rep_sender_email] + sq_scope_params
+            )
         conn.commit()
 
-    # Dual-write status changes to MongoDB Atlas (durable across container restarts)
+    # Dual-write Converted/CLOSED status changes cleanly to MongoDB Atlas (strictly tenant-scoped)
     try:
         from database.mongo_engine import get_mongo_engine as _mge_conv
         _mc = _mge_conv()
         if _mc and _mc.db is not None:
-            # Mark inbox_reply as RESOLVED in MongoDB
-            _mc.db.inbox_replies.update_one(
-                {"$or": [{"id": req.reply_id}, {"reply_id": req.reply_id}]},
-                {"$set": {"status": "RESOLVED"}}
-            )
-            # Mark matched outreach records as CLOSED in MongoDB
+            _tf = _mc._build_tenant_filter(owner_username=owner_u, operator_id=target_op, tenant_id=tenant_id)
+            _rep_or = [{"id": req.reply_id}, {"reply_id": req.reply_id}]
             if _rep_lead_id:
-                _mc.db.outreach.update_many({"lead_id": _rep_lead_id}, {"$set": {"status": "CLOSED"}})
+                _rep_or.append({"lead_id": _rep_lead_id})
             if _rep_sender_email:
-                _mc.db.outreach.update_many(
-                    {"$or": [{"recipient": _rep_sender_email}, {"recipient_email": _rep_sender_email}, {"primary_email": _rep_sender_email}]},
-                    {"$set": {"status": "CLOSED"}}
+                _rep_or.append({"sender_email": _rep_sender_email})
+            _rep_q = {"$and": [{"$or": _rep_or}, _tf]} if _tf else {"$or": _rep_or}
+            _mc.db.inbox_replies.update_many(_rep_q, {"$set": {"status": "RESOLVED", "updated_at": now_iso}})
+
+            _out_or = [{"id": _rep_queue_id or req.reply_id}, {"queue_id": _rep_queue_id or req.reply_id}]
+            if _rep_lead_id:
+                _out_or.append({"lead_id": _rep_lead_id})
+            if _rep_sender_email:
+                _out_or.extend([
+                    {"recipient": _rep_sender_email},
+                    {"recipient_email": _rep_sender_email},
+                    {"primary_email": _rep_sender_email},
+                ])
+            _out_q = {"$and": [{"$or": _out_or}, _tf]} if _tf else {"$or": _out_or}
+            _mc.db.outreach.update_many(
+                _out_q,
+                {"$set": {
+                    "status": "CLOSED",
+                    "is_hot_lead": 0,
+                    "converted_at": now_iso,
+                    "replied_at": now_iso,
+                    "updated_at": now_iso,
+                }}
+            )
+
+            _lead_or = []
+            if _rep_lead_id:
+                _lead_or.extend([{"lead_id": _rep_lead_id}, {"id": _rep_lead_id}])
+            if _rep_sender_email:
+                _lead_or.append({"primary_email": _rep_sender_email})
+            if _lead_or:
+                _lead_q = {"$and": [{"$or": _lead_or}, _tf]} if _tf else {"$or": _lead_or}
+                _mc.db.leads.update_many(
+                    _lead_q,
+                    {"$set": {"status": "converted", "is_hot_lead": 0, "converted_at": now_iso, "updated_at": now_iso}}
                 )
     except Exception:
         pass
@@ -1937,10 +2041,24 @@ def update_outreach_lead_status(req: UpdateLeadStatusRequest, current_user: Dict
     db = get_db_engine()
     op_id = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
-    new_status = req.status.upper().strip()
+    tenant_id = (current_user.get("tenant_id") or op_id or "").strip()
+    raw_status = req.status.upper().strip()
+    new_status = "CLOSED" if raw_status in ("CONVERTED", "WON", "CLOSED") else raw_status
     _queue_id = req.queue_id
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    is_converted = (new_status == "CLOSED")
+    is_hot_flag = 1 if new_status == "HOT_LEAD" else 0
+    mongo_set: Dict[str, Any] = {"status": new_status, "updated_at": now_iso}
+    if is_converted:
+        mongo_set["is_hot_lead"] = 0
+        mongo_set["converted_at"] = now_iso
+        mongo_set["replied_at"] = now_iso
+    elif new_status == "HOT_LEAD":
+        mongo_set["is_hot_lead"] = 1
+
     with db.get_connection() as conn:
-        row = conn.execute("SELECT id, operator_id, owner_username FROM outreach_queue WHERE id = ?", (_queue_id,)).fetchone()
+        row = conn.execute("SELECT id, lead_id, recipient, operator_id, owner_username, tenant_id FROM outreach_queue WHERE id = ?", (_queue_id,)).fetchone()
         if not row:
             # Check MongoDB Atlas when record is not yet in SQLite cache
             try:
@@ -1951,12 +2069,20 @@ def update_outreach_lead_status(req: UpdateLeadStatusRequest, current_user: Dict
                     if _mdoc:
                         _mdoc_owner = (_mdoc.get("owner_username") or "").strip().lower()
                         _mdoc_op = (_mdoc.get("operator_id") or "").strip()
-                        if (_mdoc_owner or _mdoc_op) and _mdoc_owner != owner_u and _mdoc_op != op_id:
+                        _mdoc_tid = (_mdoc.get("tenant_id") or "").strip()
+                        if (_mdoc_owner or _mdoc_op or _mdoc_tid) and _mdoc_owner != owner_u and _mdoc_op != op_id and _mdoc_tid != tenant_id:
                             raise HTTPException(status_code=403, detail="Access denied: You cannot update outreach for another workspace.")
                         _m.db.outreach.update_one(
-                            {"$or": [{"id": _queue_id}, {"queue_id": _queue_id}]},
-                            {"$set": {"status": new_status}}
+                            {"_id": _mdoc["_id"]},
+                            {"$set": mongo_set}
                         )
+                        if is_converted:
+                            _tf = _m._build_tenant_filter(owner_username=owner_u, operator_id=op_id, tenant_id=tenant_id)
+                            _rep_or = [{"lead_id": _mdoc.get("lead_id") or _queue_id}, {"sender_email": (_mdoc.get("recipient") or "").lower()}]
+                            _m.db.inbox_replies.update_many(
+                                {"$and": [{"$or": _rep_or}, _tf]} if _tf else {"$or": _rep_or},
+                                {"$set": {"status": "RESOLVED", "updated_at": now_iso}}
+                            )
                         return {"success": True, "queue_id": _queue_id, "status": new_status}
             except HTTPException:
                 raise
@@ -1965,19 +2091,37 @@ def update_outreach_lead_status(req: UpdateLeadStatusRequest, current_user: Dict
             raise HTTPException(status_code=404, detail="Queue item not found.")
         row_owner = (row["owner_username"] or "").strip().lower()
         row_op = (row["operator_id"] or "").strip()
-        if (row_owner or row_op) and row_owner != owner_u and row_op != op_id:
+        row_tid = (row["tenant_id"] or "").strip() if "tenant_id" in row.keys() else ""
+        if (row_owner or row_op or row_tid) and row_owner != owner_u and row_op != op_id and row_tid != tenant_id:
             raise HTTPException(status_code=403, detail="Access denied: You cannot update outreach for another workspace.")
-        conn.execute("UPDATE outreach_queue SET status = ? WHERE id = ?", (new_status, _queue_id))
+        if is_converted:
+            conn.execute(
+                "UPDATE outreach_queue SET status = ?, replied_at = COALESCE(replied_at, CURRENT_TIMESTAMP) WHERE id = ?",
+                (new_status, _queue_id)
+            )
+            if row["lead_id"]:
+                conn.execute("UPDATE inbox_replies SET status = 'RESOLVED' WHERE lead_id = ? AND (lower(owner_username) = ? OR operator_id = ?)", (row["lead_id"], owner_u, op_id))
+            if row["recipient"]:
+                conn.execute("UPDATE inbox_replies SET status = 'RESOLVED' WHERE lower(sender_email) = ? AND (lower(owner_username) = ? OR operator_id = ?)", (row["recipient"].lower(), owner_u, op_id))
+        else:
+            conn.execute("UPDATE outreach_queue SET status = ? WHERE id = ?", (new_status, _queue_id))
         conn.commit()
     # Dual-write to MongoDB Atlas so status is durable across container restarts
     try:
         from database.mongo_engine import get_mongo_engine as _mge2
         _m2 = _mge2()
         if _m2 and _m2.db is not None:
-            _m2.db.outreach.update_one(
-                {"$or": [{"id": _queue_id}, {"queue_id": _queue_id}]},
-                {"$set": {"status": new_status}}
-            )
+            _tf2 = _m2._build_tenant_filter(owner_username=owner_u, operator_id=op_id, tenant_id=tenant_id)
+            _oq2 = {"$and": [{"$or": [{"id": _queue_id}, {"queue_id": _queue_id}]}, _tf2]} if _tf2 else {"$or": [{"id": _queue_id}, {"queue_id": _queue_id}]}
+            _m2.db.outreach.update_many(_oq2, {"$set": mongo_set})
+            if is_converted:
+                _rep_or2 = [{"id": _queue_id}, {"lead_id": row["lead_id"] or _queue_id}]
+                if row["recipient"]:
+                    _rep_or2.append({"sender_email": row["recipient"].lower()})
+                _m2.db.inbox_replies.update_many(
+                    {"$and": [{"$or": _rep_or2}, _tf2]} if _tf2 else {"$or": _rep_or2},
+                    {"$set": {"status": "RESOLVED", "updated_at": now_iso}}
+                )
     except Exception:
         pass
     return {"success": True, "queue_id": _queue_id, "status": new_status}
@@ -2013,7 +2157,14 @@ def sync_inbound_replies(current_user: Dict[str, Any] = Depends(get_current_user
     listener = get_reply_listener()
     target_op = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
-    res = listener.poll_enrolled_inboxes(operator_id=target_op, owner_username=owner_u)
+    is_admin = current_user.get("role") == "admin"
+    tenant_id = (current_user.get("tenant_id") or target_op or "").strip()
+    res = listener.poll_enrolled_inboxes(
+        operator_id=target_op,
+        owner_username=owner_u,
+        is_admin=is_admin,
+        tenant_id=tenant_id,
+    )
     new_count = res.get("new_replies_count", 0)
     return {
         "success": True,
@@ -2033,7 +2184,14 @@ def poll_imap_inboxes(current_user: Dict[str, Any] = Depends(get_current_user)):
     listener = get_reply_listener()
     target_op = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
-    return listener.poll_enrolled_inboxes(operator_id=target_op, owner_username=owner_u)
+    is_admin = current_user.get("role") == "admin"
+    tenant_id = (current_user.get("tenant_id") or target_op or "").strip()
+    return listener.poll_enrolled_inboxes(
+        operator_id=target_op,
+        owner_username=owner_u,
+        is_admin=is_admin,
+        tenant_id=tenant_id,
+    )
 
 
 # -------------------------------------------------------------

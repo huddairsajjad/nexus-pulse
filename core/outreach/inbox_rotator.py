@@ -121,6 +121,7 @@ class InboxRotator:
         operator_id: Optional[str] = None,
         owner_username: Optional[str] = None,
         conn=None,
+        tenant_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Increments sent_today count for the used mailbox (SQLite + MongoDB),
@@ -128,6 +129,7 @@ class InboxRotator:
         """
         owner = (owner_username or "").strip().lower()
         op_id = (operator_id or "").strip()
+        t_id = (tenant_id or op_id or owner or "").strip()
         updated_mb: Optional[Dict[str, Any]] = None
 
         def _do_update(active_conn) -> Optional[Dict[str, Any]]:
@@ -175,10 +177,10 @@ class InboxRotator:
                 updated_mb = _do_update(owned_conn)
                 owned_conn.commit()
 
-        if updated_mb:
-            try:
-                from database.mongo_engine import get_mongo_engine
-                mongo = get_mongo_engine()
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if updated_mb:
                 mongo.increment_mailbox_sent_today(
                     mailbox_id=updated_mb["id"],
                     email_address=updated_mb["email_address"],
@@ -186,9 +188,19 @@ class InboxRotator:
                     operator_id=op_id or (updated_mb.get("operator_id") or "").strip(),
                     sent_today=updated_mb["sent_today"],
                     daily_limit=updated_mb["daily_limit"],
+                    tenant_id=t_id,
                 )
-            except Exception:
-                pass
+            elif mongo and mongo.db is not None:
+                is_email = "@" in str(mailbox_id_or_email)
+                mongo.increment_mailbox_sent_today(
+                    mailbox_id=None if is_email else mailbox_id_or_email,
+                    email_address=mailbox_id_or_email if is_email else "",
+                    owner_username=owner,
+                    operator_id=op_id,
+                    tenant_id=t_id,
+                )
+        except Exception:
+            pass
 
         return updated_mb
 
@@ -347,8 +359,15 @@ class InboxRotator:
         dom = (domain or email.split("@")[-1]).strip().lower()
         mb_id = str(uuid.uuid4())
         today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        owner = (owner_username or "").strip()
+        owner = (owner_username or "").strip().lower()
         t_id = (tenant_id or operator_id or owner or "").strip()
+
+        eff_smtp_host = smtp_host.strip() or ("smtp.gmail.com" if dom in ("gmail.com", "googlemail.com") else "")
+        eff_smtp_user = smtp_username.strip() or email
+        eff_imap_host = imap_host.strip() or ("imap.gmail.com" if dom in ("gmail.com", "googlemail.com") else ("imap." + dom if dom else ""))
+        eff_imap_port = int(imap_port or 993)
+        eff_imap_user = imap_username.strip() or eff_smtp_user or email
+        eff_imap_pwd = imap_password or smtp_password
 
         with self.db.get_connection() as conn:
             existing = conn.execute("SELECT id FROM mailbox_rotator WHERE lower(email_address) = ?", (email,)).fetchone()
@@ -366,13 +385,13 @@ class InboxRotator:
             """, (
                 mb_id, email, display_name.strip(), dom, daily_limit, today_str,
                 operator_id, owner, t_id,
-                smtp_host.strip(), smtp_port, smtp_username.strip(), smtp_password,
-                imap_host.strip(), imap_port, imap_username.strip(), imap_password,
+                eff_smtp_host, smtp_port, eff_smtp_user, smtp_password,
+                eff_imap_host, eff_imap_port, eff_imap_user, eff_imap_pwd,
                 webhook_url.strip()
             ))
             conn.commit()
 
-        # Persist to MongoDB mailboxes collection
+        # Persist full mailbox config + SMTP/IMAP credentials to MongoDB mailboxes collection
         try:
             from database.mongo_engine import get_mongo_engine
             mongo = get_mongo_engine()
@@ -388,9 +407,18 @@ class InboxRotator:
                         "domain": dom,
                         "daily_limit": daily_limit,
                         "sent_today": 0,
+                        "last_reset_date": today_str,
                         "is_active": 1,
                         "operator_id": operator_id,
                         "owner_username": owner,
+                        "smtp_host": eff_smtp_host,
+                        "smtp_port": smtp_port,
+                        "smtp_username": eff_smtp_user,
+                        "smtp_password": smtp_password,
+                        "imap_host": eff_imap_host,
+                        "imap_port": eff_imap_port,
+                        "imap_username": eff_imap_user,
+                        "imap_password": eff_imap_pwd,
                         "webhook_url": webhook_url.strip(),
                         "created_at": datetime.now(timezone.utc).isoformat()
                     }},

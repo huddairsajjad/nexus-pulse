@@ -32,19 +32,32 @@ def strip_links_and_html(content: str) -> str:
     """
     Anti-Spam Deliverability Optimization:
     Strips raw HTML tags, tracking pixels, and web links (http, https, www)
-    to generate 100% clean plain-text initial outreach copy.
+    and removes dangling URL labels to generate 100% clean plain-text initial outreach copy.
     """
     if not content:
         return ""
-    # Strip HTML tags
-    clean = re.sub(r'<[^>]+>', ' ', content)
+    import html as _html_mod
+    clean = _html_mod.unescape(content)
+    # Preserve line breaks for HTML block/break tags before stripping tags
+    clean = re.sub(r'<br\s*/?>', '\n', clean, flags=re.IGNORECASE)
+    clean = re.sub(r'</(?:p|div|li|tr)>', '\n', clean, flags=re.IGNORECASE)
+    # Strip remaining HTML tags
+    clean = re.sub(r'<[^>]+>', ' ', clean)
+    # Replace markdown links [text](url) with just text
+    clean = re.sub(r'\[([^\]]+)\]\((?:https?://|www\.)[^)]+\)', r'\1', clean, flags=re.IGNORECASE)
     # Strip tracking pixels or image tags
     clean = re.sub(r'https?://[^\s"\'<>]+/track/\S*', '', clean, flags=re.IGNORECASE)
     # Strip standard http/https URLs and www links from initial outreach
     clean = re.sub(r'https?://[^\s"\'<>]+', '', clean, flags=re.IGNORECASE)
     clean = re.sub(r'\bwww\.[^\s"\'<>]+\.[^\s"\'<>]+', '', clean, flags=re.IGNORECASE)
-    # Clean up excess whitespace and consecutive linebreaks
-    clean = re.sub(r'[ \t]+', ' ', clean)
+    # Remove dangling empty URL labels left after stripping links (e.g., "To opt-out from future notices:")
+    cleaned_lines: List[str] = []
+    for ln in clean.splitlines():
+        st = ln.strip()
+        if re.match(r'^(?:to\s+)?(?:opt[- ]?out|unsubscribe)(?:\s+from\s+future\s+(?:notices|emails|communications|messages))?\s*[:\-–—]?\s*$', st, re.IGNORECASE):
+            continue
+        cleaned_lines.append(re.sub(r'[ \t]+', ' ', ln).rstrip())
+    clean = "\n".join(cleaned_lines)
     clean = re.sub(r'\n{3,}', '\n\n', clean)
     return clean.strip()
 
@@ -356,6 +369,60 @@ class HumanApprovalGate:
             if not (tenant_match or owner_match or op_match or cross_match):
                 raise PermissionError(f"Access denied: You cannot {action_label} for another workspace or tenant.")
 
+    @staticmethod
+    def _hydrate_row_from_mongo(conn: Any, queue_id: str):
+        """Synchronizes a single outreach item from MongoDB Atlas into local SQLite when missing locally."""
+        try:
+            from database.mongo_engine import get_mongo_engine as _mge_hyd
+            _md = _mge_hyd()
+            if _md and _md.db is not None:
+                _mdoc = _md.db.outreach.find_one({"$or": [{"id": queue_id}, {"queue_id": queue_id}]})
+                if _mdoc:
+                    _now = datetime.now(timezone.utc).isoformat()
+                    conn.execute("""
+                        INSERT OR REPLACE INTO outreach_queue (
+                            id, lead_id, channel, recipient, company_name, subject,
+                            message_body, status, target_country, target_timezone,
+                            scheduled_for, approved_by, approved_at, sent_at,
+                            mailbox_used, operator_id, owner_username, tenant_id,
+                            opened_at, bounced_at, bounce_reason, replied_at,
+                            reply_snippet, industry_niche, tracking_id, message_id, created_at
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """, (
+                        _mdoc.get("id") or _mdoc.get("queue_id") or queue_id,
+                        _mdoc.get("lead_id", ""),
+                        _mdoc.get("channel", "EMAIL"),
+                        (_mdoc.get("recipient") or _mdoc.get("recipient_email") or _mdoc.get("primary_email") or "").strip(),
+                        _mdoc.get("company_name", ""),
+                        _mdoc.get("subject", ""),
+                        _mdoc.get("message_body") or _mdoc.get("body", ""),
+                        (_mdoc.get("status") or "PENDING_APPROVAL").upper(),
+                        _mdoc.get("target_country", "Germany"),
+                        _mdoc.get("target_timezone", "CET"),
+                        _mdoc.get("scheduled_for"),
+                        _mdoc.get("approved_by"),
+                        _mdoc.get("approved_at"),
+                        _mdoc.get("sent_at") or _mdoc.get("dispatched_at"),
+                        _mdoc.get("mailbox_used"),
+                        _mdoc.get("operator_id", ""),
+                        (_mdoc.get("owner_username") or "").strip().lower(),
+                        _mdoc.get("tenant_id") or _mdoc.get("operator_id", ""),
+                        _mdoc.get("opened_at"),
+                        _mdoc.get("bounced_at"),
+                        _mdoc.get("bounce_reason"),
+                        _mdoc.get("replied_at"),
+                        _mdoc.get("reply_snippet"),
+                        _mdoc.get("industry_niche") or _mdoc.get("niche") or "Commercial Construction",
+                        _mdoc.get("tracking_id"),
+                        _mdoc.get("message_id"),
+                        _mdoc.get("created_at", _now),
+                    ))
+                    conn.commit()
+                    return conn.execute("SELECT * FROM outreach_queue WHERE id = ?", (queue_id,)).fetchone()
+        except Exception as _hyd_ex:
+            logger.debug(f"[APPROVAL GATE] Mongo hydration notice for {queue_id}: {_hyd_ex}")
+        return None
+
     def approve_outreach_item(
         self,
         queue_id: str,
@@ -381,6 +448,8 @@ class HumanApprovalGate:
         with self.db.get_connection() as conn:
             raw_row = conn.execute("SELECT * FROM outreach_queue WHERE id = ?", (queue_id,)).fetchone()
             if not raw_row:
+                raw_row = self._hydrate_row_from_mongo(conn, queue_id)
+            if not raw_row:
                 raise ValueError(f"Outreach queue item '{queue_id}' not found.")
 
             row = dict(raw_row)
@@ -391,7 +460,7 @@ class HumanApprovalGate:
 
             subj = edited_subject if edited_subject is not None else row["subject"]
             body = edited_body if edited_body is not None else row["message_body"]
-            recipient = edited_recipient.strip() if edited_recipient and edited_recipient.strip() else row["recipient"]
+            recipient = edited_recipient.strip().lower() if edited_recipient and edited_recipient.strip() else (row["recipient"] or "").strip().lower()
             if "@" not in recipient:
                 raise ValueError("Valid recipient email address is required.")
             company = edited_company_name.strip() if edited_company_name and edited_company_name.strip() else row["company_name"]
@@ -409,6 +478,7 @@ class HumanApprovalGate:
 
             target_owner = owner or (row.get("owner_username") or "").strip().lower()
             target_op = op_id or (row.get("operator_id") or "").strip()
+            effective_tid = t_id or (row.get("tenant_id") or "").strip() or target_op or target_owner
 
             # Persist modified fields in MongoDB for this user-owned lead before finalizing authorization
             try:
@@ -426,6 +496,7 @@ class HumanApprovalGate:
                     operator_id=target_op,
                     approved_by=approver,
                     status="approved",
+                    tenant_id=effective_tid,
                 )
             except Exception as ex:
                 logger.warning(f"[APPROVAL GATE] MongoDB field sync notice: {ex}")
@@ -500,6 +571,8 @@ class HumanApprovalGate:
         with self.db.get_connection() as conn:
             row = conn.execute("SELECT id, operator_id, owner_username, recipient, company_name, tenant_id FROM outreach_queue WHERE id = ?", (queue_id,)).fetchone()
             if not row:
+                row = self._hydrate_row_from_mongo(conn, queue_id)
+            if not row:
                 raise ValueError(f"Queue item '{queue_id}' not found.")
             row_dict = dict(row)
             self._assert_tenant_access(row_dict, op_id, owner, action_label="delete outreach", tenant_id=t_id)
@@ -509,7 +582,7 @@ class HumanApprovalGate:
         try:
             from database.mongo_engine import get_mongo_engine
             mongo = get_mongo_engine()
-            mongo.db["outreach"].delete_one({"id": queue_id})
+            mongo.db["outreach"].delete_many({"$or": [{"id": queue_id}, {"queue_id": queue_id}]})
         except Exception:
             pass
 
@@ -637,6 +710,8 @@ class HumanApprovalGate:
         with self.db.get_connection() as conn:
             row = conn.execute("SELECT id, operator_id, owner_username, tenant_id FROM outreach_queue WHERE id = ?", (queue_id,)).fetchone()
             if not row:
+                row = self._hydrate_row_from_mongo(conn, queue_id)
+            if not row:
                 raise ValueError(f"Item '{queue_id}' not found.")
             row_dict = dict(row)
             self._assert_tenant_access(row_dict, op_id, owner, action_label="reject outreach", tenant_id=t_id)
@@ -681,54 +756,7 @@ class HumanApprovalGate:
         with self.db.get_connection() as conn:
             row = conn.execute("SELECT * FROM outreach_queue WHERE id = ?", (queue_id,)).fetchone()
             if not row:
-                # MongoDB fallback: operators' outreach lives in MongoDB Atlas
-                try:
-                    from database.mongo_engine import get_mongo_engine as _mge_disp
-                    _md = _mge_disp()
-                    if _md and _md.db is not None:
-                        _mdoc = _md.db.outreach.find_one(
-                            {"$or": [{"id": queue_id}, {"queue_id": queue_id}]}
-                        )
-                        if _mdoc:
-                            # Sync into SQLite so the rest of the function works unchanged
-                            import datetime as _dt_mod
-                            _now = _dt_mod.datetime.now(_dt_mod.timezone.utc).isoformat()
-                            conn.execute("""
-                                INSERT OR REPLACE INTO outreach_queue (
-                                    id, lead_id, channel, recipient, company_name, subject,
-                                    message_body, status, target_country, target_timezone,
-                                    scheduled_for, approved_by, approved_at, sent_at,
-                                    mailbox_used, operator_id, owner_username, tenant_id,
-                                    opened_at, bounced_at, bounce_reason, created_at
-                                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                            """, (
-                                _mdoc.get("id") or queue_id,
-                                _mdoc.get("lead_id", ""),
-                                _mdoc.get("channel", "EMAIL"),
-                                _mdoc.get("recipient") or _mdoc.get("recipient_email", ""),
-                                _mdoc.get("company_name", ""),
-                                _mdoc.get("subject", ""),
-                                _mdoc.get("message_body") or _mdoc.get("body", ""),
-                                (_mdoc.get("status") or "PENDING_APPROVAL").upper(),
-                                _mdoc.get("target_country", "Germany"),
-                                _mdoc.get("target_timezone", "CET"),
-                                _mdoc.get("scheduled_for"),
-                                _mdoc.get("approved_by"),
-                                _mdoc.get("approved_at"),
-                                _mdoc.get("sent_at") or _mdoc.get("dispatched_at"),
-                                _mdoc.get("mailbox_used"),
-                                _mdoc.get("operator_id", ""),
-                                (_mdoc.get("owner_username") or "").strip().lower(),
-                                _mdoc.get("tenant_id") or _mdoc.get("operator_id", ""),
-                                _mdoc.get("opened_at"),
-                                _mdoc.get("bounced_at"),
-                                _mdoc.get("bounce_reason"),
-                                _mdoc.get("created_at", _now),
-                            ))
-                            conn.commit()
-                            row = conn.execute("SELECT * FROM outreach_queue WHERE id = ?", (queue_id,)).fetchone()
-                except Exception:
-                    pass
+                row = self._hydrate_row_from_mongo(conn, queue_id)
             if not row:
                 raise ValueError(f"Queue item '{queue_id}' not found.")
 
@@ -739,7 +767,8 @@ class HumanApprovalGate:
 
             target_op = op_id or row_op
             target_owner = owner or row_owner
-            self._assert_tenant_access(row, op_id, owner, action_label="dispatch outreach", tenant_id=t_id)
+            effective_tid = t_id or (row.get("tenant_id") or "").strip() or target_op or target_owner
+            self._assert_tenant_access(row, op_id, owner, action_label="dispatch outreach", tenant_id=effective_tid)
 
             if row["status"] == "PENDING_APPROVAL":
                 # Auto-authorize on direct manual dispatch request
@@ -925,13 +954,15 @@ class HumanApprovalGate:
             # Strips tracking URLs, tracking pixels, and HTML to guarantee high inbox deliverability
             raw_body = row["message_body"] or ""
             msg_body = strip_links_and_html(raw_body)
-            opt_out_footer = '\n\n---\nTo opt-out from future communications, reply "STOP" to be removed immediately.'
+            opt_out_footer = '\n\n---\nIf you prefer not to receive future emails, please reply "STOP" to opt out.'
             if 'reply "stop"' not in msg_body.lower() and "reply 'stop'" not in msg_body.lower():
                 msg_body = msg_body.rstrip() + opt_out_footer
 
+            clean_subject = self.template_manager.sanitize_content(row["subject"] or "", msg_body)["subject"]
             recip_actual = recip_clean
 
             # Build MIME Message with clean standard deliverability headers
+            # (MIMEText already sets Content-Type: text/plain; charset="utf-8" — never duplicate it)
             msg = MIMEText(msg_body, "plain", "utf-8")
             if display_name:
                 msg["From"] = f"{display_name} <{sender_email}>"
@@ -940,9 +971,8 @@ class HumanApprovalGate:
                 msg["From"] = sender_email
                 msg["Reply-To"] = sender_email
             msg["To"] = recip_actual
-            msg["Subject"] = row["subject"]
+            msg["Subject"] = clean_subject
             msg["Date"] = formatdate(localtime=True)
-            msg["Content-Type"] = 'text/plain; charset="utf-8"'
             sender_domain = sender_email.split("@")[-1] if "@" in sender_email else "gmail.com"
             tracking_id = row["tracking_id"] or str(uuid.uuid4())
             msg_id_val = f"<{tracking_id}@{sender_domain}>"
@@ -961,15 +991,14 @@ class HumanApprovalGate:
                 webhook_secret = os.getenv("GMAIL_WEBHOOK_SECRET", "NEXUS_PULSE_2026")
                 payload = {
                     "secret": webhook_secret,
-                    "to": row["recipient"].strip(),
-                    "recipient": row["recipient"].strip(),
-                    "subject": row["subject"],
+                    "to": recip_actual,
+                    "recipient": recip_actual,
+                    "subject": clean_subject,
                     "body": msg_body,
-                    "html_body": msg_body.replace("\n", "<br>"),
                     "sender_name": display_name or "H.Huddair"
                 }
                 try:
-                    logger.info(f"[WEBHOOK DISPATCH] Posting to Apps Script relay for {sender_email} -> {row['recipient']}...")
+                    logger.info(f"[WEBHOOK DISPATCH] Posting to Apps Script relay for {sender_email} -> {recip_actual}...")
                     resp_json = _send_webhook_request(active_webhook, payload)
                     is_success = False
                     if isinstance(resp_json, dict):
@@ -1044,7 +1073,7 @@ class HumanApprovalGate:
                         server.ehlo()
 
                     server.login(smtp_user, smtp_pwd)
-                    send_errs = server.sendmail(sender_email, [row["recipient"].strip()], msg.as_string())
+                    send_errs = server.sendmail(sender_email, [recip_actual], msg.as_string())
                     server.quit()
 
                     if send_errs:
@@ -1103,6 +1132,7 @@ class HumanApprovalGate:
                 operator_id=target_op,
                 owner_username=target_owner,
                 conn=conn,
+                tenant_id=effective_tid,
             )
             new_sent_today = updated_mb["sent_today"] if updated_mb else (mb["sent_today"] + 1)
             remaining_quota = max(0, mb["daily_limit"] - new_sent_today)
@@ -1110,9 +1140,18 @@ class HumanApprovalGate:
             now_iso = datetime.now(timezone.utc).isoformat()
             conn.execute("""
                 UPDATE outreach_queue
-                SET status = 'SENT', sent_at = CURRENT_TIMESTAMP, dispatched_at = CURRENT_TIMESTAMP, mailbox_used = ?, message_body = ?, bounce_reason = NULL, message_id = ?
+                SET status = 'SENT',
+                    recipient = ?,
+                    subject = ?,
+                    sent_at = CURRENT_TIMESTAMP,
+                    dispatched_at = CURRENT_TIMESTAMP,
+                    scheduled_for = NULL,
+                    mailbox_used = ?,
+                    message_body = ?,
+                    bounce_reason = NULL,
+                    message_id = ?
                 WHERE id = ?
-            """, (sender_email, msg_body, msg_id_val, queue_id))
+            """, (recip_actual, clean_subject, sender_email, msg_body, msg_id_val, queue_id))
 
             # Record in operator_sessions audit log
             try:
@@ -1134,7 +1173,7 @@ class HumanApprovalGate:
                     id, lead_id, initial_outreach_id, recipient_email,
                     initial_sent_at, followup_due_at, status
                 ) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, datetime(CURRENT_TIMESTAMP, '+7 days'), 'PENDING')
-            """, (followup_id, row["lead_id"] or queue_id, queue_id, row["recipient"]))
+            """, (followup_id, row["lead_id"] or queue_id, queue_id, recip_actual))
 
             conn.commit()
 
@@ -1145,13 +1184,17 @@ class HumanApprovalGate:
                 mongo.mark_lead_dispatched(
                     queue_id=queue_id,
                     lead_id=row.get("lead_id"),
-                    recipient_email=recip_clean,
+                    recipient_email=recip_actual,
                     mailbox_used=sender_email,
                     owner_username=target_owner,
                     operator_id=target_op,
                     delivery_method=dispatch_method,
                     dispatched_at=now_iso,
                     message_id=msg_id_val,
+                    tenant_id=effective_tid,
+                    subject=clean_subject,
+                    company_name=row.get("company_name"),
+                    message_body=msg_body,
                 )
             except Exception as ex:
                 logger.warning(f"[DISPATCH] MongoDB dispatched sync notice: {ex}")
@@ -1160,7 +1203,8 @@ class HumanApprovalGate:
                 "success": True,
                 "queue_id": queue_id,
                 "status": "SENT",
-                "recipient": row["recipient"],
+                "recipient": recip_actual,
+                "subject": clean_subject,
                 "channel": row["channel"],
                 "dispatched_via": sender_email,
                 "sent_at": now_iso,

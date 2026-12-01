@@ -15,7 +15,7 @@ from ..outreach.reply_listener import get_reply_listener
 
 def generate_followup_copy(recipient_email: str, company_name: str) -> Dict[str, str]:
     """Generates polite, context-aware 7-day follow-up messaging."""
-    subject = f"Following up: Estimating & Tender Capacity // {company_name}"
+    subject = f"Following up: Estimating & Tender Capacity - {company_name}"
     body = (
         f"Dear Estimating Team at {company_name},\n\n"
         f"Following up briefly on our note from last week regarding subcontracting capacity and tender pricing.\n\n"

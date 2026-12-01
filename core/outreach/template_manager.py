@@ -46,10 +46,13 @@ class TemplateManager:
         if found_triggers:
             warnings.append(f"High-risk spam words detected: {', '.join(found_triggers[:3])}")
 
+        if re.search(r'https?://|www\.', subject or "", re.IGNORECASE):
+            warnings.append("Subject contains URL/link. Never include links in subject lines.")
+
         if (subject or "").count("!") > 1:
             warnings.append("Subject contains multiple exclamation marks (!). Reduces inbox placement.")
         elif (subject or "").endswith("!"):
-            warnings.append("Subject ends with '!'. Recommended: Professional period or question mark.")
+            warnings.append("Subject ends with '!'. Recommended: Professional period or no punctuation.")
 
         if (body or "").count("!") > 3:
             warnings.append("Body contains excessive exclamation marks (>3). Use conversational tone.")
@@ -72,15 +75,20 @@ class TemplateManager:
     def sanitize_content(self, subject: str, body: str) -> Dict[str, str]:
         """
         Auto-sanitizes high-risk formatting:
-        - Normalizes excessive exclamation marks
+        - Strips URLs/links from subject lines
+        - Normalizes excessive exclamation/question marks
         - Converts ALL-CAPS subjects (>60% uppercase) to Title Case
         """
         clean_subj = (subject or "").strip()
         clean_body = (body or "").strip()
 
-        # Normalize multiple !
-        clean_subj = re.sub(r'!{2,}', '!', clean_subj)
-        clean_body = re.sub(r'!{2,}', '!', clean_body)
+        # Strip links from subject
+        clean_subj = re.sub(r'https?://\S+|www\.\S+', '', clean_subj, flags=re.IGNORECASE).strip()
+
+        # Normalize multiple ! and ?
+        clean_subj = re.sub(r'!{2,}', '.', clean_subj).rstrip('!')
+        clean_body = re.sub(r'!{2,}', '.', clean_body)
+        clean_subj = re.sub(r'\?{2,}', '?', clean_subj)
 
         # Normalize ALL-CAPS subjects
         letters = [c for c in clean_subj if c.isalpha()]
@@ -657,16 +665,16 @@ class TemplateManager:
             body_tpl = row["body_template"]
         else:
             # Fallback dynamic copy without hardcoded names (Link-Free Plain-Text by default)
-            subject_tpl = "Commercial Collaboration // {{company_name}} [{{country}}]"
+            subject_tpl = "Commercial Inquiry - {{company_name}}"
             body_tpl = (
-                "Dear Estimating & Project Management Team at {{company_name}},\n\n"
-                "We are reaching out to submit our credentials and commercial capacity for upcoming {{niche}} packages in {{country}}.\n\n"
-                "Our team delivers high-precision takeoffs, competitive subcontractor pricing, and rapid estimating turnaround.\n\n"
-                "Please confirm the right contact or portal to submit our credentials.\n\n"
+                "Hello Estimating & Project Management Team at {{company_name}},\n\n"
+                "We are reaching out to share our commercial capacity for upcoming {{niche}} projects in {{country}}.\n\n"
+                "Our team supports quantity takeoffs, subcontractor estimating, and timely bid preparation.\n\n"
+                "Could you let me know who best handles vendor onboarding or bid invitations?\n\n"
                 "Best regards,\n"
                 "Commercial Estimating Department\n\n"
                 "---\n"
-                "To opt-out from future communications, reply 'STOP' to be removed immediately."
+                "If you prefer not to receive future emails, please reply 'STOP' to opt out."
             )
 
         # Interpolate variables
