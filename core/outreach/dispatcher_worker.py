@@ -148,45 +148,59 @@ class DispatcherWorker:
         is_admin: bool = False,
     ) -> Dict[str, Any]:
         """Provides real-time telemetry on the dispatch engine state strictly scoped to the tenant."""
-        db = get_db_engine()
         op_id = (operator_id or "").strip()
         owner = (owner_username or "").strip().lower()
         counts = {"pending": 0, "approved": 0, "scheduled": 0, "sent": 0}
+        used_mongo = False
         try:
-            with db.get_connection() as conn:
-                if owner or op_id:
-                    if is_admin:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.is_live_mongo():
+                user_ctx = {"role": "admin" if is_admin else "operator", "id": op_id, "tenant_id": op_id or owner, "username": owner}
+                m_items = mongo.find_outreach_items(current_user=user_ctx, operator_id=None)
+                for item in m_items:
+                    st = str(item.get("status") or "").lower()
+                    if "pending" in st:
+                        counts["pending"] += 1
+                    elif "approved" in st:
+                        counts["approved"] += 1
+                    elif "scheduled" in st:
+                        counts["scheduled"] += 1
+                    elif st in ("sent", "dispatched"):
+                        counts["sent"] += 1
+                used_mongo = True
+        except Exception:
+            used_mongo = False
+
+        if not used_mongo:
+            db = get_db_engine()
+            try:
+                with db.get_connection() as conn:
+                    if owner or op_id:
                         rows = conn.execute("""
                             SELECT status, count(*) as cnt
                             FROM outreach_queue
-                            WHERE (lower(owner_username) = ? OR operator_id = ? OR owner_username = '' OR owner_username IS NULL)
+                            WHERE (lower(owner_username) = ? OR operator_id = ? OR tenant_id = ?)
                             GROUP BY status
-                        """, (owner, op_id)).fetchall()
+                        """, (owner, op_id, op_id or owner)).fetchall()
                     else:
                         rows = conn.execute("""
                             SELECT status, count(*) as cnt
                             FROM outreach_queue
-                            WHERE (lower(owner_username) = ? OR operator_id = ?)
                             GROUP BY status
-                        """, (owner, op_id)).fetchall()
-                else:
-                    rows = conn.execute("""
-                        SELECT status, count(*) as cnt
-                        FROM outreach_queue
-                        GROUP BY status
-                    """).fetchall()
-                for r in rows:
-                    st = (r["status"] or "").lower()
-                    if "pending" in st:
-                        counts["pending"] += r["cnt"]
-                    elif "approved" in st:
-                        counts["approved"] += r["cnt"]
-                    elif "scheduled" in st:
-                        counts["scheduled"] += r["cnt"]
-                    elif st in ("sent", "dispatched"):
-                        counts["sent"] += r["cnt"]
-        except Exception as e:
-            logger.warning(f"[DISPATCHER] Telemetry count error: {e}")
+                        """).fetchall()
+                    for r in rows:
+                        st = (r["status"] or "").lower()
+                        if "pending" in st:
+                            counts["pending"] += r["cnt"]
+                        elif "approved" in st:
+                            counts["approved"] += r["cnt"]
+                        elif "scheduled" in st:
+                            counts["scheduled"] += r["cnt"]
+                        elif st in ("sent", "dispatched"):
+                            counts["sent"] += r["cnt"]
+            except Exception as e:
+                logger.warning(f"[DISPATCHER] Telemetry count error: {e}")
 
         with self._lock:
             state = dict(self._get_or_create_tenant_state(operator_id=op_id or None, owner_username=owner or None))
@@ -264,35 +278,33 @@ class DispatcherWorker:
                 t_rows = conn.execute("""
                     SELECT DISTINCT COALESCE(lower(owner_username), '') as owner_u, COALESCE(operator_id, '') as op_id
                     FROM outreach_queue
-                    WHERE status IN ('APPROVED', 'SCHEDULED', 'FAILED')
+                    WHERE status IN ('APPROVED', 'SCHEDULED')
                 """).fetchall()
                 tenants = [(r["op_id"] or None, r["owner_u"] or None) for r in t_rows]
 
-            # MongoDB supplement: only when SQLite returned NO tenants
-            # (operators' outreach records persist in MongoDB Atlas; SQLite is populated via sync at startup)
-            if not tenants:
-                try:
-                    from database.mongo_engine import get_mongo_engine as _mge_dw
-                    _mdw = _mge_dw()
-                    if _mdw and _mdw.db is not None:
-                        _mt_pipeline = [
-                            {"$match": {"status": {"$in": ["APPROVED", "SCHEDULED", "FAILED"]}}},
-                            {"$group": {
-                                "_id": {
-                                    "op_id": "$operator_id",
-                                    "owner_u": {"$toLower": {"$ifNull": ["$owner_username", ""]}}
-                                }
-                            }}
-                        ]
-                        _existing_tenants: set = set()
-                        for _tg in _mdw.db.outreach.aggregate(_mt_pipeline):
-                            _t_op = (_tg["_id"].get("op_id") or "").strip() or None
-                            _t_ow = (_tg["_id"].get("owner_u") or "").strip() or None
-                            if (_t_op, _t_ow) not in _existing_tenants:
-                                tenants.append((_t_op, _t_ow))
-                                _existing_tenants.add((_t_op, _t_ow))
-                except Exception as _dw_ex:
-                    logger.debug(f"[DISPATCHER] MongoDB tenant supplement notice: {_dw_ex}")
+            # MongoDB supplement: always include MongoDB tenants
+            try:
+                from database.mongo_engine import get_mongo_engine as _mge_dw
+                _mdw = _mge_dw()
+                if _mdw and _mdw.db is not None:
+                    _mt_pipeline = [
+                        {"$match": {"status": {"$in": ["APPROVED", "SCHEDULED"]}}},
+                        {"$group": {
+                            "_id": {
+                                "op_id": "$operator_id",
+                                "owner_u": {"$toLower": {"$ifNull": ["$owner_username", ""]}}
+                            }
+                        }}
+                    ]
+                    _existing_tenants: set = set(tenants)
+                    for _tg in _mdw.db.outreach.aggregate(_mt_pipeline):
+                        _t_op = (_tg["_id"].get("op_id") or "").strip() or None
+                        _t_ow = (_tg["_id"].get("owner_u") or "").strip() or None
+                        if (_t_op, _t_ow) not in _existing_tenants:
+                            tenants.append((_t_op, _t_ow))
+                            _existing_tenants.add((_t_op, _t_ow))
+            except Exception as _dw_ex:
+                logger.debug(f"[DISPATCHER] MongoDB tenant supplement notice: {_dw_ex}")
 
             gate = get_approval_gate()
             for t_op, t_owner in tenants:

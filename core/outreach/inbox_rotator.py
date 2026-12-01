@@ -49,6 +49,33 @@ class InboxRotator:
         owner = (owner_username or "").strip().lower()
         op_id = (operator_id or "").strip()
 
+        # In live MongoDB Atlas mode, read directly from MongoDB with internal credentials
+        # so container restarts or stale SQLite rows never desync quota/webhook state.
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.is_live_mongo():
+                user_ctx = {
+                    "role": "admin" if owner in ("admin", "h.huddair") else "operator",
+                    "id": op_id,
+                    "tenant_id": t_id or op_id,
+                    "username": owner,
+                }
+                m_mailboxes = mongo.find_mailboxes(
+                    current_user=user_ctx,
+                    operator_id=op_id or None,
+                    include_secrets=True,
+                )
+                eligible = [
+                    mb for mb in m_mailboxes
+                    if int(mb.get("is_active", 1)) == 1 and int(mb.get("sent_today", 0)) < int(mb.get("daily_limit", 45))
+                ]
+                eligible.sort(key=lambda m: (int(m.get("sent_today", 0)), str(m.get("email_address", ""))))
+                if eligible:
+                    return eligible[0]
+        except Exception:
+            pass
+
         with self.db.get_connection() as conn:
             self._reset_quotas_if_new_day(conn)
 
@@ -180,23 +207,16 @@ class InboxRotator:
         try:
             from database.mongo_engine import get_mongo_engine
             mongo = get_mongo_engine()
-            if updated_mb:
-                mongo.increment_mailbox_sent_today(
-                    mailbox_id=updated_mb["id"],
-                    email_address=updated_mb["email_address"],
-                    owner_username=owner or (updated_mb.get("owner_username") or "").strip().lower(),
-                    operator_id=op_id or (updated_mb.get("operator_id") or "").strip(),
-                    sent_today=updated_mb["sent_today"],
-                    daily_limit=updated_mb["daily_limit"],
-                    tenant_id=t_id,
-                )
-            elif mongo and mongo.db is not None:
+            if mongo and mongo.db is not None:
                 is_email = "@" in str(mailbox_id_or_email)
+                use_mongo_inc = mongo.is_live_mongo() or not updated_mb
                 mongo.increment_mailbox_sent_today(
-                    mailbox_id=None if is_email else mailbox_id_or_email,
-                    email_address=mailbox_id_or_email if is_email else "",
-                    owner_username=owner,
-                    operator_id=op_id,
+                    mailbox_id=None if is_email else (updated_mb["id"] if updated_mb else mailbox_id_or_email),
+                    email_address=updated_mb["email_address"] if updated_mb else (mailbox_id_or_email if is_email else ""),
+                    owner_username=owner or ((updated_mb or {}).get("owner_username") or "").strip().lower(),
+                    operator_id=op_id or ((updated_mb or {}).get("operator_id") or "").strip(),
+                    sent_today=None if use_mongo_inc else updated_mb["sent_today"],
+                    daily_limit=(updated_mb or {}).get("daily_limit"),
                     tenant_id=t_id,
                 )
         except Exception:
@@ -235,8 +255,11 @@ class InboxRotator:
                 }
                 mongo_mailboxes = mongo.find_mailboxes(
                     current_user=user_ctx,
-                    operator_id=op_id if is_admin else None
+                    operator_id=None,
+                    include_secrets=False,
                 )
+                if mongo.is_live_mongo():
+                    return sorted(mongo_mailboxes, key=lambda x: (x.get("domain", ""), x.get("email_address", "")))
         except Exception:
             pass
 
@@ -328,7 +351,12 @@ class InboxRotator:
             k = mb.get("id") or mb.get("email_address")
             if k not in seen:
                 seen.add(k)
-                final_mb.append(mb)
+                safe_mb = dict(mb)
+                safe_mb["has_smtp_password"] = bool(safe_mb.get("smtp_password"))
+                safe_mb["has_imap_password"] = bool(safe_mb.get("imap_password"))
+                safe_mb["smtp_password"] = ""
+                safe_mb["imap_password"] = ""
+                final_mb.append(safe_mb)
 
         return sorted(final_mb, key=lambda x: (x.get("domain", ""), x.get("email_address", "")))
 

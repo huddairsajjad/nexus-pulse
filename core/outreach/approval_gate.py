@@ -1088,11 +1088,15 @@ class HumanApprovalGate:
                     if webhook_err_msg:
                         err_details += f" (Webhook also failed: {webhook_err_msg})"
                     logger.error(f"[SMTP DISPATCH FAILED] Error transmitting to {row['recipient']}: {err_details}", exc_info=True)
+                    is_recipient_bounce = bool(
+                        isinstance(smtp_ex, smtplib.SMTPRecipientsRefused)
+                        or any(code in str(smtp_ex) for code in ("550", "551", "552", "553", "554", "user unknown", "no such user"))
+                    )
                     conn.execute("""
                         UPDATE outreach_queue
-                        SET status = 'APPROVED', bounce_reason = ?
+                        SET status = ?, bounce_reason = ?
                         WHERE id = ?
-                    """, (f"Dispatch Error: {err_details}", queue_id))
+                    """, ("BOUNCED" if is_recipient_bounce else "APPROVED", f"Dispatch Error: {err_details}", queue_id))
                     try:
                         conn.execute("""
                             INSERT INTO operator_sessions (user_id, username, action, detail, device_id)
@@ -1107,14 +1111,26 @@ class HumanApprovalGate:
                     try:
                         from database.mongo_engine import get_mongo_engine
                         mongo = get_mongo_engine()
-                        mongo.record_bounce(
-                            queue_id=queue_id,
-                            recipient_email=recip_clean,
-                            bounce_reason=err_details,
-                            owner_username=target_owner,
-                            operator_id=target_op,
-                            tenant_id=t_id
-                        )
+                        if is_recipient_bounce:
+                            mongo.record_bounce(
+                                queue_id=queue_id,
+                                recipient_email=recip_clean,
+                                bounce_reason=err_details,
+                                owner_username=target_owner,
+                                operator_id=target_op,
+                                tenant_id=effective_tid,
+                                lead_id=row.get("lead_id"),
+                            )
+                        else:
+                            mongo.record_dispatch_failure(
+                                queue_id=queue_id,
+                                recipient_email=recip_clean,
+                                failure_reason=err_details,
+                                owner_username=target_owner,
+                                operator_id=target_op,
+                                tenant_id=effective_tid,
+                                lead_id=row.get("lead_id"),
+                            )
                     except Exception:
                         pass
                     conn.commit()
@@ -1229,39 +1245,94 @@ class HumanApprovalGate:
         """
         op_id = (operator_id or "").strip()
         owner = (owner_username or "").strip().lower()
-        with self.db.get_connection() as conn:
-            query = """
-                SELECT id, lead_id, target_country, recipient, status, operator_id, owner_username, scheduled_for
-                FROM outreach_queue
-                WHERE status IN ('APPROVED', 'SCHEDULED', 'FAILED')
-            """
-            params: List[Any] = []
-            if owner or op_id:
-                query += " AND (lower(owner_username) = ? OR operator_id = ?)"
-                params.extend([owner, op_id])
-            query += " ORDER BY created_at ASC"
-            if limit:
-                query += f" LIMIT {int(limit)}"
+        rows: List[Dict[str, Any]] = []
+        lead_city_map: Dict[str, str] = {}
 
-            raw_rows = conn.execute(query, params).fetchall()
-            rows = [dict(rr) for rr in raw_rows]
+        use_live_mongo = False
+        try:
+            from database.mongo_engine import get_mongo_engine as _mge_drq
+            _mdrq = _mge_drq()
+            if _mdrq and _mdrq.is_live_mongo():
+                use_live_mongo = True
+                _mq: Dict[str, Any] = {"status": {"$in": ["APPROVED", "SCHEDULED"]}}
+                if not bypass_window:
+                    _mq["bounce_reason"] = None
+                if owner or op_id:
+                    _mc_clauses = []
+                    if owner:
+                        _mc_clauses.append({"owner_username": owner})
+                    if op_id:
+                        _mc_clauses.append({"operator_id": op_id})
+                    _mq["$or"] = _mc_clauses
+                _cursor = _mdrq.db.outreach.find(
+                    _mq,
+                    {"id": 1, "lead_id": 1, "target_country": 1, "recipient": 1,
+                     "recipient_email": 1, "status": 1, "operator_id": 1,
+                     "owner_username": 1, "scheduled_for": 1}
+                ).sort("created_at", 1)
+                if limit:
+                    _cursor = _cursor.limit(int(limit))
+                for _mr in _cursor:
+                    _mr_id = _mr.get("id") or str(_mr.get("_id", ""))
+                    if _mr_id:
+                        rows.append({
+                            "id": _mr_id,
+                            "lead_id": _mr.get("lead_id", ""),
+                            "target_country": _mr.get("target_country", "Germany"),
+                            "recipient": _mr.get("recipient") or _mr.get("recipient_email", ""),
+                            "status": _mr.get("status", "APPROVED"),
+                            "operator_id": _mr.get("operator_id", ""),
+                            "owner_username": (_mr.get("owner_username") or "").strip().lower(),
+                            "scheduled_for": _mr.get("scheduled_for"),
+                        })
+                _new_lead_ids = [r["lead_id"] for r in rows if r.get("lead_id")]
+                if _new_lead_ids:
+                    for _ld in _mdrq.db.leads.find(
+                        {"$or": [{"id": {"$in": _new_lead_ids}}, {"lead_id": {"$in": _new_lead_ids}}]},
+                        {"id": 1, "lead_id": 1, "city": 1}
+                    ):
+                        if _ld.get("city"):
+                            if _ld.get("lead_id"):
+                                lead_city_map[_ld["lead_id"]] = _ld["city"]
+                            if _ld.get("id"):
+                                lead_city_map[_ld["id"]] = _ld["city"]
+        except Exception:
+            pass
 
-            lead_city_map: Dict[str, str] = {}
-            lead_ids = [rr["lead_id"] for rr in rows if rr.get("lead_id")]
-            if lead_ids:
-                placeholders = ",".join(["?"] * len(lead_ids))
-                for vr in conn.execute(f"SELECT id, city FROM vault_leads WHERE id IN ({placeholders})", lead_ids).fetchall():
-                    if vr["city"]:
-                        lead_city_map[vr["id"]] = vr["city"]
+        if not use_live_mongo:
+            with self.db.get_connection() as conn:
+                query = """
+                    SELECT id, lead_id, target_country, recipient, status, operator_id, owner_username, scheduled_for
+                    FROM outreach_queue
+                    WHERE status IN ('APPROVED', 'SCHEDULED')
+                """
+                if not bypass_window:
+                    query += " AND (bounce_reason IS NULL OR bounce_reason = '')"
+                params: List[Any] = []
+                if owner or op_id:
+                    query += " AND (lower(owner_username) = ? OR operator_id = ?)"
+                    params.extend([owner, op_id])
+                query += " ORDER BY created_at ASC"
+                if limit:
+                    query += f" LIMIT {int(limit)}"
 
-        # MongoDB supplement: only when SQLite returned NO rows (operator outreach in MongoDB Atlas not yet synced)
-        # When SQLite has items, sync already populated them from MongoDB — no supplement needed.
-        if not rows:
+                raw_rows = conn.execute(query, params).fetchall()
+                rows = [dict(rr) for rr in raw_rows]
+
+                lead_ids = [rr["lead_id"] for rr in rows if rr.get("lead_id")]
+                if lead_ids:
+                    placeholders = ",".join(["?"] * len(lead_ids))
+                    for vr in conn.execute(f"SELECT id, city FROM vault_leads WHERE id IN ({placeholders})", lead_ids).fetchall():
+                        if vr["city"]:
+                            lead_city_map[vr["id"]] = vr["city"]
+
+        # MongoDB supplement: for offline/test mode when SQLite has no rows
+        if not use_live_mongo and not rows:
             try:
                 from database.mongo_engine import get_mongo_engine as _mge_drq
                 _mdrq = _mge_drq()
                 if _mdrq and _mdrq.db is not None:
-                    _mq: Dict[str, Any] = {"status": {"$in": ["APPROVED", "SCHEDULED", "FAILED"]}}
+                    _mq = {"status": {"$in": ["APPROVED", "SCHEDULED"]}}
                     if owner or op_id:
                         _mc_clauses = []
                         if owner:
@@ -1436,9 +1507,11 @@ class HumanApprovalGate:
                 }
                 mongo_items = mongo.find_outreach_items(
                     current_user=user_ctx,
-                    operator_id=op_id if is_admin else None,
+                    operator_id=None,
                     status="PENDING_APPROVAL"
                 )
+                if mongo.is_live_mongo():
+                    return mongo_items
         except Exception:
             pass
 
@@ -1572,8 +1645,10 @@ class HumanApprovalGate:
                 }
                 mongo_items = mongo.find_outreach_items(
                     current_user=user_ctx,
-                    operator_id=op_id if is_admin else None
+                    operator_id=None
                 )
+                if mongo.is_live_mongo():
+                    return mongo_items
         except Exception:
             pass
 
@@ -1756,18 +1831,27 @@ class HumanApprovalGate:
                 conn.execute("UPDATE vault_leads SET unsubscribed = 0 WHERE lower(primary_email) = ?", (recipient,))
             conn.commit()
 
-        # 5. Clear unsubscription in MongoDB if connected
+        # 5. Restore outreach & lead in MongoDB if connected
         try:
             from database.mongo_engine import get_mongo_engine
             mongo = get_mongo_engine()
             if mongo and mongo.db is not None:
-                lead_filter: Dict[str, Any] = {"primary_email": recipient}
-                tenant_filter = mongo._build_tenant_filter(target_owner, target_op)
+                now_iso = datetime.now(timezone.utc).isoformat()
+                tenant_filter = mongo._build_tenant_filter(target_owner, target_op, t_id or target_op)
+                out_q: Dict[str, Any] = {"$or": [{"id": queue_id}, {"queue_id": queue_id}]}
+                if tenant_filter:
+                    out_q = {"$and": [out_q, tenant_filter]}
+                mongo.db.outreach.update_one(
+                    out_q,
+                    {"$set": {"status": "PENDING_APPROVAL", "unsubscribed": False, "bounce_reason": None, "bounced_at": None, "scheduled_for": None, "updated_at": now_iso}}
+                )
+                lead_id_val = row.get("lead_id")
+                lead_filter: Dict[str, Any] = {"$or": [{"lead_id": lead_id_val}, {"id": lead_id_val}]} if lead_id_val else {"primary_email": recipient}
                 if tenant_filter:
                     lead_filter = {"$and": [lead_filter, tenant_filter]}
                 mongo.db.leads.update_many(
                     lead_filter,
-                    {"$set": {"unsubscribed": False, "unsubscribed_at": None}}
+                    {"$set": {"unsubscribed": False, "unsubscribed_at": None, "status": "queued", "updated_at": now_iso}}
                 )
         except Exception:
             pass

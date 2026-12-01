@@ -137,8 +137,10 @@ class TemplateManager:
                 }
                 mongo_templates = mongo.find_templates(
                     current_user=user_ctx,
-                    operator_id=op_id if is_admin else None
+                    operator_id=None
                 )
+                if mongo.is_live_mongo():
+                    return sorted(mongo_templates, key=lambda x: (not x.get("is_default", 0), x.get("title", "")))
         except Exception:
             pass
 
@@ -636,29 +638,61 @@ class TemplateManager:
         _recip_enc = urllib.parse.quote(recipient_email, safe="@")
         unsub_link = unsubscribe_url or f"{_app_base}/api/unsubscribe?email={_recip_enc}"
 
-        with self.db.get_connection() as conn:
-            # 1. Look for exact or fuzzy niche match for this operator
-            query = """
-                SELECT subject_template, body_template
-                FROM service_templates
-                WHERE (operator_id = ? OR operator_id = 'global' OR ? IS NULL)
-            """
-            params: List[Any] = [operator_id, operator_id]
+        row = None
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                op_scope: Dict[str, Any] = (
+                    {"$or": [{"operator_id": operator_id}, {"tenant_id": operator_id}]}
+                    if operator_id else {}
+                )
+                m_tpls = list(mongo.db.service_templates.find(op_scope))
+                if m_tpls:
+                    # 1. Exact niche match
+                    if clean_niche:
+                        row = next((t for t in m_tpls if str(t.get("niche") or "").strip().lower() == clean_niche.lower()), None)
+                        if not row:
+                            row = next(
+                                (t for t in m_tpls
+                                 if str(t.get("niche") or "").strip() and (
+                                     str(t.get("niche") or "").strip().lower() in clean_niche.lower()
+                                     or clean_niche.lower() in str(t.get("niche") or "").strip().lower()
+                                 )),
+                                None,
+                            )
+                    if not row:
+                        row = next((t for t in m_tpls if t.get("is_default")), None)
+                    if not row:
+                        m_tpls.sort(key=lambda t: str(t.get("created_at") or ""), reverse=True)
+                        row = m_tpls[0]
+        except Exception:
+            row = None
 
-            # Try exact niche match first
-            row = conn.execute(query + " AND lower(niche) = lower(?) LIMIT 1", params + [clean_niche]).fetchone()
+        if not row:
+            with self.db.get_connection() as conn:
+                # 1. Look for exact or fuzzy niche match strictly for this operator
+                query = """
+                    SELECT subject_template, body_template
+                    FROM service_templates
+                    WHERE (operator_id = ? OR tenant_id = ? OR ? IS NULL)
+                """
+                params: List[Any] = [operator_id, operator_id, operator_id]
 
-            # Try substring match
-            if not row and clean_niche:
-                row = conn.execute(query + " AND (instr(lower(?), lower(niche)) > 0 OR instr(lower(niche), lower(?)) > 0) LIMIT 1", params + [clean_niche, clean_niche]).fetchone()
+                # Try exact niche match first
+                row = conn.execute(query + " AND lower(niche) = lower(?) LIMIT 1", params + [clean_niche]).fetchone()
 
-            # Try default template
-            if not row:
-                row = conn.execute(query + " AND is_default = 1 LIMIT 1", params).fetchone()
+                # Try substring match
+                if not row and clean_niche:
+                    row = conn.execute(query + " AND (instr(lower(?), lower(niche)) > 0 OR instr(lower(niche), lower(?)) > 0) LIMIT 1", params + [clean_niche, clean_niche]).fetchone()
 
-            # Try any template for this operator
-            if not row:
-                row = conn.execute(query + " ORDER BY created_at DESC LIMIT 1", params).fetchone()
+                # Try default template
+                if not row:
+                    row = conn.execute(query + " AND is_default = 1 LIMIT 1", params).fetchone()
+
+                # Try any template for this operator
+                if not row:
+                    row = conn.execute(query + " ORDER BY created_at DESC LIMIT 1", params).fetchone()
 
         if row:
             subject_tpl = row["subject_template"]
@@ -677,12 +711,16 @@ class TemplateManager:
                 "If you prefer not to receive future emails, please reply 'STOP' to opt out."
             )
 
+        country_display = (country or "Europe").strip()
+        if country_display.upper() in ("UK", "US", "USA", "UAE"):
+            country_display = f"the {country_display.upper()}"
+
         # Interpolate variables
         replacements = {
             "{{company_name}}": company_name,
             "{{recipient_email}}": recipient_email,
             "{{niche}}": clean_niche or "Commercial Projects",
-            "{{country}}": country or "Europe",
+            "{{country}}": country_display,
             "{{city}}": city or "Local",
             "{{tech_stack}}": stack_str,
             "{{unsubscribe_link}}": unsub_link

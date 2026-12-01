@@ -121,6 +121,10 @@ class MongoDatabaseEngine:
             logger.critical(err_msg)
             raise RuntimeError(err_msg) from ex
 
+    def is_live_mongo(self) -> bool:
+        """Returns True only when connected to a real persistent MongoDB instance (not mongomock)."""
+        return bool(self.db is not None and not self.is_mock)
+
     def _ensure_connected(self):
         """Validates connection to MongoDB and auto-reconnects if disconnected."""
         if self.client and not self.is_mock and pymongo:
@@ -184,9 +188,15 @@ class MongoDatabaseEngine:
             self.db.mailboxes.create_index([("operator_id", pymongo.ASCENDING)], name="idx_mailboxes_operator_id")
             self.db.mailboxes.create_index([("owner_username", pymongo.ASCENDING)], name="idx_mailboxes_owner_username")
 
-            # 5. Service Templates & Logs indexes
+            # 5. Service Templates, Replies, Blacklist & Logs indexes
             self.db.service_templates.create_index([("tenant_id", pymongo.ASCENDING)], name="idx_templates_tenant_id")
             self.db.service_templates.create_index([("id", pymongo.ASCENDING)], name="idx_templates_id")
+            self.db.inbox_replies.create_index([("id", pymongo.ASCENDING)], name="idx_replies_id")
+            self.db.inbox_replies.create_index([("lead_id", pymongo.ASCENDING)], name="idx_replies_lead_id")
+            self.db.inbox_replies.create_index([("tenant_id", pymongo.ASCENDING)], name="idx_replies_tenant_id")
+            self.db.inbox_replies.create_index([("message_id", pymongo.ASCENDING)], name="idx_replies_message_id")
+            self.db.blacklist.create_index([("tenant_id", pymongo.ASCENDING)], name="idx_blacklist_tenant_id")
+            self.db.suppressed.create_index([("tenant_id", pymongo.ASCENDING)], name="idx_suppressed_tenant_id")
             self.db.logs.create_index([("tenant_id", pymongo.ASCENDING)], name="idx_logs_tenant_id")
             self.db.dedup_registry.create_index([("tenant_id", pymongo.ASCENDING)], name="idx_dedup_tenant_id")
 
@@ -424,10 +434,10 @@ class MongoDatabaseEngine:
 
         identity_clauses: List[Dict[str, Any]] = []
         if lead_id:
-            identity_clauses.append({"lead_id": lead_id})
-        if clean_old:
+            identity_clauses.extend([{"lead_id": lead_id}, {"id": lead_id}])
+        elif clean_old:
             identity_clauses.append({"primary_email": clean_old})
-        if clean_new and clean_new != clean_old:
+        elif clean_new:
             identity_clauses.append({"primary_email": clean_new})
 
         base_fields: Dict[str, Any] = {
@@ -451,19 +461,29 @@ class MongoDatabaseEngine:
 
         leads_modified = 0
         if identity_clauses:
-            lead_filter: Dict[str, Any] = {"$or": identity_clauses}
+            lead_filter: Dict[str, Any] = {"$or": identity_clauses} if len(identity_clauses) > 1 else identity_clauses[0]
             if tenant_filter:
                 lead_filter = {"$and": [lead_filter, tenant_filter]}
             lead_update = dict(base_fields)
             if clean_new:
-                lead_update["primary_email"] = clean_new
+                # Only update primary_email if no OTHER lead in this tenant already uses clean_new
+                conflict_q: Dict[str, Any] = {"primary_email": clean_new}
+                if lead_id:
+                    conflict_q["lead_id"] = {"$ne": lead_id}
+                if tenant_filter:
+                    conflict_q = {"$and": [conflict_q, tenant_filter]}
+                if self.db.leads.find_one(conflict_q, {"_id": 1}) is None:
+                    lead_update["primary_email"] = clean_new
             try:
-                res = self.db.leads.update_many(lead_filter, {"$set": lead_update})
+                if lead_id:
+                    res = self.db.leads.update_one(lead_filter, {"$set": lead_update})
+                else:
+                    res = self.db.leads.update_many(lead_filter, {"$set": lead_update})
                 leads_modified = res.modified_count
             except Exception as ex:
                 if pymongo and isinstance(ex, pymongo.errors.DuplicateKeyError):
                     lead_update.pop("primary_email", None)
-                    res = self.db.leads.update_many(lead_filter, {"$set": lead_update})
+                    res = self.db.leads.update_one(lead_filter, {"$set": lead_update}) if lead_id else self.db.leads.update_many(lead_filter, {"$set": lead_update})
                     leads_modified = res.modified_count
                 else:
                     logger.warning(f"[MONGO] update_outreach_lead_content leads notice: {ex}")
@@ -529,6 +549,9 @@ class MongoDatabaseEngine:
             "sent_at": now_iso,
             "scheduled_for": None,
             "bounce_reason": None,
+            "bounced_at": None,
+            "failed_at": None,
+            "delivery_failure_reason": None,
             "is_hot_lead": 0,
             "mailbox_used": mailbox_used,
             "delivery_method": delivery_method,
@@ -548,23 +571,39 @@ class MongoDatabaseEngine:
 
         identity_clauses: List[Dict[str, Any]] = []
         if lead_id:
-            identity_clauses.append({"lead_id": lead_id})
-        if clean_email:
+            identity_clauses.extend([{"lead_id": lead_id}, {"id": lead_id}])
+        elif clean_email:
             identity_clauses.append({"primary_email": clean_email})
 
         if identity_clauses:
-            lead_filter: Dict[str, Any] = {"$or": identity_clauses}
+            lead_filter: Dict[str, Any] = {"$or": identity_clauses} if len(identity_clauses) > 1 else identity_clauses[0]
             if tenant_filter:
                 lead_filter = {"$and": [lead_filter, tenant_filter]}
             lead_fields = dict(dispatch_fields)
             lead_fields["status"] = "dispatched"
             if clean_email:
-                lead_fields["primary_email"] = clean_email
                 lead_fields["recipient_email"] = clean_email
+                conflict_q: Dict[str, Any] = {"primary_email": clean_email}
+                if lead_id:
+                    conflict_q["lead_id"] = {"$ne": lead_id}
+                if tenant_filter:
+                    conflict_q = {"$and": [conflict_q, tenant_filter]}
+                if self.db.leads.find_one(conflict_q, {"_id": 1}) is None:
+                    lead_fields["primary_email"] = clean_email
             try:
-                self.db.leads.update_many(lead_filter, {"$set": lead_fields})
+                if lead_id:
+                    self.db.leads.update_one(lead_filter, {"$set": lead_fields})
+                else:
+                    self.db.leads.update_many(lead_filter, {"$set": lead_fields})
             except Exception as ex:
-                logger.warning(f"[MONGO] mark_lead_dispatched leads notice: {ex}")
+                if pymongo and isinstance(ex, pymongo.errors.DuplicateKeyError):
+                    lead_fields.pop("primary_email", None)
+                    if lead_id:
+                        self.db.leads.update_one(lead_filter, {"$set": lead_fields})
+                    else:
+                        self.db.leads.update_many(lead_filter, {"$set": lead_fields})
+                else:
+                    logger.warning(f"[MONGO] mark_lead_dispatched leads notice: {ex}")
 
         outreach_update = dict(dispatch_fields)
         outreach_update["id"] = queue_id
@@ -600,9 +639,10 @@ class MongoDatabaseEngine:
         bounce_reason: str,
         owner_username: Optional[str] = None,
         operator_id: Optional[str] = None,
-        tenant_id: Optional[str] = None
+        tenant_id: Optional[str] = None,
+        lead_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Records bounce / delivery failure outcome in MongoDB outreach and leads."""
+        """Records recipient bounce outcome in MongoDB outreach and leads."""
         self._ensure_connected()
         if self.db is None:
             return {"success": False, "reason": "NO_MONGO_CONNECTION"}
@@ -623,13 +663,18 @@ class MongoDatabaseEngine:
         if t_id:
             bounce_fields["tenant_id"] = t_id
 
-        outreach_filter: Dict[str, Any] = {"queue_id": queue_id}
+        outreach_filter: Dict[str, Any] = {"$or": [{"id": queue_id}, {"queue_id": queue_id}]}
         if tenant_filter:
             outreach_filter = {"$and": [outreach_filter, tenant_filter]}
         try:
             self.db.outreach.update_many(outreach_filter, {"$set": bounce_fields})
-            if clean_email:
-                l_filter: Dict[str, Any] = {"primary_email": clean_email}
+            if lead_id:
+                l_filter: Dict[str, Any] = {"$or": [{"lead_id": lead_id}, {"id": lead_id}]}
+                if tenant_filter:
+                    l_filter = {"$and": [l_filter, tenant_filter]}
+                self.db.leads.update_one(l_filter, {"$set": bounce_fields})
+            elif clean_email:
+                l_filter = {"primary_email": clean_email}
                 if tenant_filter:
                     l_filter = {"$and": [l_filter, tenant_filter]}
                 self.db.leads.update_many(l_filter, {"$set": bounce_fields})
@@ -637,6 +682,59 @@ class MongoDatabaseEngine:
             logger.warning(f"[MONGO] record_bounce notice: {ex}")
 
         return {"success": True, "status": "BOUNCED"}
+
+    def record_dispatch_failure(
+        self,
+        queue_id: str,
+        recipient_email: str,
+        failure_reason: str,
+        owner_username: Optional[str] = None,
+        operator_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        lead_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Records transient/infrastructure dispatch failure (e.g. SMTP timeout) without misclassifying as a recipient bounce."""
+        self._ensure_connected()
+        if self.db is None:
+            return {"success": False, "reason": "NO_MONGO_CONNECTION"}
+        now_iso = datetime.now(timezone.utc).isoformat()
+        clean_email = (recipient_email or "").strip().lower()
+        owner = (owner_username or "").strip().lower()
+        op_id = (operator_id or "").strip()
+        t_id = (tenant_id or "").strip() or op_id or owner
+        tenant_filter = self._build_tenant_filter(owner_username=owner, operator_id=op_id, tenant_id=t_id)
+
+        fail_fields: Dict[str, Any] = {
+            "status": "APPROVED",
+            "delivery_outcome": "failed",
+            "failed_at": now_iso,
+            "bounced_at": None,
+            "bounce_reason": failure_reason,
+            "delivery_failure_reason": failure_reason,
+            "updated_at": now_iso,
+        }
+        if t_id:
+            fail_fields["tenant_id"] = t_id
+
+        outreach_filter: Dict[str, Any] = {"$or": [{"id": queue_id}, {"queue_id": queue_id}]}
+        if tenant_filter:
+            outreach_filter = {"$and": [outreach_filter, tenant_filter]}
+        try:
+            self.db.outreach.update_many(outreach_filter, {"$set": fail_fields})
+            if lead_id:
+                l_filter: Dict[str, Any] = {"$or": [{"lead_id": lead_id}, {"id": lead_id}]}
+                if tenant_filter:
+                    l_filter = {"$and": [l_filter, tenant_filter]}
+                self.db.leads.update_one(l_filter, {"$set": {**fail_fields, "status": "approved"}})
+            elif clean_email:
+                l_filter = {"primary_email": clean_email}
+                if tenant_filter:
+                    l_filter = {"$and": [l_filter, tenant_filter]}
+                self.db.leads.update_many(l_filter, {"$set": {**fail_fields, "status": "approved"}})
+        except Exception as ex:
+            logger.warning(f"[MONGO] record_dispatch_failure notice: {ex}")
+
+        return {"success": True, "status": "APPROVED"}
 
     def record_incoming_reply(
         self,
@@ -674,7 +772,7 @@ class MongoDatabaseEngine:
         t_id = (tenant_id or "").strip() or op_id or owner
         tenant_filter = self._build_tenant_filter(owner_username=owner, operator_id=op_id, tenant_id=t_id)
 
-        # Check existing reply thread in MongoDB first so follow-ups update in-place & keep hot flag
+        # Check existing reply thread in MongoDB first so follow-ups update the exact thread cleanly
         existing_rep = None
         try:
             rep_lookup_clauses: List[Dict[str, Any]] = [{"id": reply_id}]
@@ -682,6 +780,8 @@ class MongoDatabaseEngine:
                 rep_lookup_clauses.append({"message_id": message_id})
             if lead_id:
                 rep_lookup_clauses.append({"lead_id": lead_id})
+            elif clean_email:
+                rep_lookup_clauses.append({"sender_email": clean_email})
             rep_q: Dict[str, Any] = {"$or": rep_lookup_clauses}
             if tenant_filter:
                 rep_q = {"$and": [rep_q, tenant_filter]}
@@ -689,17 +789,41 @@ class MongoDatabaseEngine:
         except Exception:
             existing_rep = None
 
+        existing_rep_status = str((existing_rep or {}).get("status") or "").upper().strip()
+        existing_outreach_status = ""
+        if queue_id:
+            try:
+                _oq_st = {"$or": [{"id": queue_id}, {"queue_id": queue_id}]}
+                if tenant_filter:
+                    _oq_st = {"$and": [_oq_st, tenant_filter]}
+                _od = self.db.outreach.find_one(_oq_st, {"status": 1})
+                if _od:
+                    existing_outreach_status = str(_od.get("status") or "").upper().strip()
+            except Exception:
+                pass
+        was_closed = (
+            existing_rep_status in ("RESOLVED", "CLOSED", "CONVERTED")
+            or existing_outreach_status in ("CLOSED", "CONVERTED", "WON")
+        )
+
         effective_hot = bool(is_hot_lead)
-        if not effective_hot and existing_rep and classification not in ("BOUNCE", "BOUNCED", "UNSUBSCRIBE"):
-            if existing_rep.get("is_hot_lead") or str(existing_rep.get("status") or "").upper() in ("HOT_LEAD",):
-                effective_hot = True
+        if was_closed and classification == "NEUTRAL":
+            # Pure acknowledgement on an already-Converted/CLOSED thread: log in thread_history without reopening stage
+            effective_hot = False
+            status_str = "RESOLVED"
+            outreach_status_str = "CLOSED"
+            lead_status_str = "converted"
+        else:
+            if not effective_hot and existing_rep and classification not in ("BOUNCE", "BOUNCED", "UNSUBSCRIBE"):
+                if existing_rep.get("is_hot_lead") or existing_rep_status == "HOT_LEAD":
+                    effective_hot = True
+            status_str = "HOT_LEAD" if effective_hot else ("BOUNCED" if classification in ("BOUNCE", "BOUNCED") else ("SUPPRESSED" if classification == "UNSUBSCRIBE" else "REPLIED"))
+            outreach_status_str = status_str
+            lead_status_str = "hot_lead" if effective_hot else ("bounced" if classification in ("BOUNCE", "BOUNCED") else ("suppressed" if classification == "UNSUBSCRIBE" else "replied"))
 
-        status_str = "HOT_LEAD" if effective_hot else ("BOUNCED" if classification in ("BOUNCE", "BOUNCED") else ("SUPPRESSED" if classification == "UNSUBSCRIBE" else "REPLIED"))
-        lead_status_str = "hot_lead" if effective_hot else ("bounced" if classification in ("BOUNCE", "BOUNCED") else ("suppressed" if classification == "UNSUBSCRIBE" else "replied"))
-
-        # 1. Update outreach document in MongoDB (scoped to tenant)
+        # 1. Update outreach document in MongoDB (strictly scoped by queue_id or lead_id first)
         outreach_update: Dict[str, Any] = {
-            "status": status_str,
+            "status": outreach_status_str,
             "replied_at": now_iso,
             "reply_snippet": snippet,
             "is_hot_lead": 1 if effective_hot else 0,
@@ -711,7 +835,15 @@ class MongoDatabaseEngine:
                 out_q: Dict[str, Any] = {"$or": [{"id": queue_id}, {"queue_id": queue_id}]}
                 if tenant_filter:
                     out_q = {"$and": [out_q, tenant_filter]}
-                self.db.outreach.update_many(out_q, {"$set": outreach_update})
+                self.db.outreach.update_one(out_q, {"$set": outreach_update})
+            except Exception as ex:
+                logger.warning(f"[MONGO] record_incoming_reply outreach notice: {ex}")
+        elif lead_id:
+            try:
+                out_ql: Dict[str, Any] = {"lead_id": lead_id}
+                if tenant_filter:
+                    out_ql = {"$and": [out_ql, tenant_filter]}
+                self.db.outreach.update_one(out_ql, {"$set": outreach_update})
             except Exception as ex:
                 logger.warning(f"[MONGO] record_incoming_reply outreach notice: {ex}")
         elif clean_email:
@@ -726,11 +858,11 @@ class MongoDatabaseEngine:
                 }
                 if tenant_filter:
                     out_q2 = {"$and": [out_q2, tenant_filter]}
-                self.db.outreach.update_many(out_q2, {"$set": outreach_update})
+                self.db.outreach.update_one(out_q2, {"$set": outreach_update})
             except Exception as ex:
                 logger.warning(f"[MONGO] record_incoming_reply outreach notice: {ex}")
 
-        # 2. Update leads document in MongoDB (scoped to tenant)
+        # 2. Update leads document in MongoDB (strictly scoped by lead_id when known)
         lead_update: Dict[str, Any] = {
             "status": lead_status_str,
             "replied_at": now_iso,
@@ -741,22 +873,51 @@ class MongoDatabaseEngine:
         lead_clauses: List[Dict[str, Any]] = []
         if lead_id:
             lead_clauses.extend([{"lead_id": lead_id}, {"id": lead_id}])
-        if clean_email:
+        elif clean_email:
             lead_clauses.append({"primary_email": clean_email})
         if lead_clauses:
             try:
-                lead_q: Dict[str, Any] = {"$or": lead_clauses}
+                lead_q: Dict[str, Any] = {"$or": lead_clauses} if len(lead_clauses) > 1 else lead_clauses[0]
                 if tenant_filter:
                     lead_q = {"$and": [lead_q, tenant_filter]}
-                self.db.leads.update_many(lead_q, {"$set": lead_update})
+                if lead_id:
+                    self.db.leads.update_one(lead_q, {"$set": lead_update})
+                else:
+                    self.db.leads.update_many(lead_q, {"$set": lead_update})
             except Exception as ex:
                 logger.warning(f"[MONGO] record_incoming_reply leads notice: {ex}")
 
-        # 3. Upsert into inbox_replies collection in MongoDB (store latest incoming cleaned reply text)
+        # 3. Upsert into inbox_replies collection in MongoDB with preserved multi-turn thread_history
         latest_body = cleaned_body or body
+        existing_history = list((existing_rep or {}).get("thread_history") or [])
+        if existing_rep and not existing_history and (existing_rep.get("cleaned_body") or existing_rep.get("message_body")):
+            existing_history.append({
+                "direction": "inbound",
+                "message_id": existing_rep.get("message_id") or "",
+                "subject": existing_rep.get("subject") or subject,
+                "body": existing_rep.get("cleaned_body") or existing_rep.get("message_body") or "",
+                "classification": existing_rep.get("classification") or "INTERESTED",
+                "timestamp": existing_rep.get("received_at") or now_iso,
+            })
+        seen_turn_ids = {t.get("message_id") for t in existing_history if t.get("message_id")}
+        is_duplicate_turn = bool(
+            (message_id and message_id in seen_turn_ids)
+            or (not message_id and existing_history and existing_history[-1].get("body") == latest_body and existing_history[-1].get("direction") == "inbound")
+        )
+        if not is_duplicate_turn:
+            existing_history.append({
+                "direction": "inbound",
+                "message_id": message_id or "",
+                "subject": subject,
+                "body": latest_body,
+                "classification": classification,
+                "timestamp": now_iso,
+            })
+
         reply_doc: Dict[str, Any] = {
-            "id": reply_id,
-            "lead_id": lead_id or "",
+            "id": (existing_rep or {}).get("id") or reply_id,
+            "lead_id": lead_id or (existing_rep or {}).get("lead_id") or "",
+            "queue_id": queue_id or (existing_rep or {}).get("queue_id") or "",
             "sender_email": clean_email,
             "company_name": company_name,
             "subject": subject,
@@ -771,6 +932,7 @@ class MongoDatabaseEngine:
             "owner_username": owner,
             "tenant_id": t_id,
             "updated_at": now_iso,
+            "thread_history": existing_history,
         }
         if ai_suggested_reply:
             reply_doc["ai_suggested_reply"] = ai_suggested_reply
@@ -785,12 +947,115 @@ class MongoDatabaseEngine:
             if existing_rep is not None:
                 self.db.inbox_replies.update_one({"_id": existing_rep["_id"]}, {"$set": reply_doc})
             else:
-                rep_filter: Dict[str, Any] = {"id": reply_id}
+                rep_filter: Dict[str, Any] = {"id": reply_doc["id"]}
                 self.db.inbox_replies.update_one(rep_filter, {"$set": reply_doc}, upsert=True)
         except Exception as ex:
             logger.warning(f"[MONGO] record_incoming_reply inbox_replies notice: {ex}")
 
-        return {"success": True, "reply_id": reply_id, "status": status_str}
+        return {"success": True, "reply_id": reply_doc["id"], "status": status_str, "thread_history": existing_history}
+
+    def record_outbound_thread_reply(
+        self,
+        reply_id: Optional[str],
+        queue_id: Optional[str],
+        lead_id: Optional[str],
+        recipient_email: str,
+        subject: str,
+        response_body: str,
+        owner_username: Optional[str] = None,
+        operator_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        dispatched_via: str = "WEBHOOK",
+        sender_email: str = "",
+    ) -> Dict[str, Any]:
+        """Appends outbound hot-reply turn to thread_history and marks ONLY the specific lead/queue/reply Converted."""
+        self._ensure_connected()
+        if self.db is None:
+            return {"success": False, "reason": "NO_MONGO_CONNECTION"}
+        now_iso = datetime.now(timezone.utc).isoformat()
+        clean_email = (recipient_email or "").strip().lower()
+        owner = (owner_username or "").strip().lower()
+        op_id = (operator_id or "").strip()
+        t_id = (tenant_id or "").strip() or op_id or owner
+        tf = self._build_tenant_filter(owner_username=owner, operator_id=op_id, tenant_id=t_id)
+
+        rep_or: List[Dict[str, Any]] = []
+        if reply_id:
+            rep_or.extend([{"id": reply_id}, {"reply_id": reply_id}])
+        if lead_id:
+            rep_or.append({"lead_id": lead_id})
+        if queue_id:
+            rep_or.append({"queue_id": queue_id})
+        if not rep_or and clean_email:
+            rep_or.append({"sender_email": clean_email})
+
+        if rep_or:
+            rep_q: Dict[str, Any] = {"$or": rep_or} if len(rep_or) > 1 else rep_or[0]
+            if tf:
+                rep_q = {"$and": [rep_q, tf]}
+            existing_rep = self.db.inbox_replies.find_one(rep_q)
+            if existing_rep:
+                hist = list(existing_rep.get("thread_history") or [])
+                hist.append({
+                    "direction": "outbound",
+                    "subject": subject,
+                    "body": response_body,
+                    "sender_email": sender_email,
+                    "delivery_method": dispatched_via,
+                    "timestamp": now_iso,
+                })
+                self.db.inbox_replies.update_one(
+                    {"_id": existing_rep["_id"]},
+                    {"$set": {
+                        "status": "RESOLVED",
+                        "is_hot_lead": 0,
+                        "resolved_at": now_iso,
+                        "updated_at": now_iso,
+                        "thread_history": hist,
+                    }}
+                )
+
+        out_or: List[Dict[str, Any]] = []
+        if queue_id:
+            out_or.extend([{"id": queue_id}, {"queue_id": queue_id}])
+        if lead_id:
+            out_or.append({"lead_id": lead_id})
+        if not out_or and reply_id:
+            out_or.extend([{"id": reply_id}, {"queue_id": reply_id}])
+        if not out_or and clean_email:
+            out_or.extend([{"recipient": clean_email}, {"recipient_email": clean_email}, {"primary_email": clean_email}])
+        if out_or:
+            out_q: Dict[str, Any] = {"$or": out_or} if len(out_or) > 1 else out_or[0]
+            if tf:
+                out_q = {"$and": [out_q, tf]}
+            self.db.outreach.update_one(
+                out_q,
+                {"$set": {
+                    "status": "CLOSED",
+                    "is_hot_lead": 0,
+                    "converted_at": now_iso,
+                    "replied_at": now_iso,
+                    "updated_at": now_iso,
+                    "last_outbound_reply": response_body,
+                    "last_outbound_via": dispatched_via,
+                }}
+            )
+
+        lead_or: List[Dict[str, Any]] = []
+        if lead_id:
+            lead_or.extend([{"lead_id": lead_id}, {"id": lead_id}])
+        elif clean_email:
+            lead_or.append({"primary_email": clean_email})
+        if lead_or:
+            lead_q: Dict[str, Any] = {"$or": lead_or} if len(lead_or) > 1 else lead_or[0]
+            if tf:
+                lead_q = {"$and": [lead_q, tf]}
+            self.db.leads.update_one(
+                lead_q,
+                {"$set": {"status": "converted", "is_hot_lead": 0, "converted_at": now_iso, "updated_at": now_iso}}
+            )
+
+        return {"success": True, "status": "RESOLVED", "stage": "Converted"}
 
     def find_hot_leads(
         self,
@@ -820,8 +1085,8 @@ class MongoDatabaseEngine:
                 {"status": {"$nin": ["RESOLVED", "resolved", "CLOSED", "closed", "CONVERTED", "converted"]}},
             ]
         }
-        if is_admin and not op_id:
-            admin_identities = [k for k in ["admin", "h.huddair", owner, op_id] if k]
+        if is_admin:
+            admin_identities = [k for k in ["admin", "h.huddair", owner, op_id, t_id] if k]
             admin_filter = {
                 "$or": [
                     {"owner_username": {"$in": admin_identities}},
@@ -863,8 +1128,8 @@ class MongoDatabaseEngine:
         t_id = (tenant_id or "").strip() or op_id or owner
 
         q: Dict[str, Any] = {}
-        if is_admin and not op_id:
-            admin_identities = [k for k in ["admin", "h.huddair", owner, op_id] if k]
+        if is_admin:
+            admin_identities = [k for k in ["admin", "h.huddair", owner, op_id, t_id] if k]
             q = {
                 "$or": [
                     {"owner_username": {"$in": admin_identities}},
@@ -1576,13 +1841,12 @@ class MongoDatabaseEngine:
     def find_mailboxes(
         self,
         current_user: Dict[str, Any],
-        operator_id: Optional[str] = None
+        operator_id: Optional[str] = None,
+        include_secrets: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Queries mailboxes from MongoDB Atlas.
-        Enforces strict per-user/admin isolation:
-        - Admin sees all mailboxes or scoped by operator_id.
-        - Operators see their own mailboxes + global ones.
+        Enforces strict per-user/admin isolation and masks SMTP/IMAP passwords unless include_secrets=True.
         """
         self._ensure_connected()
         if self.db is None:
@@ -1610,6 +1874,11 @@ class MongoDatabaseEngine:
                 d.setdefault("operator_id", d.get("operator_id", ""))
                 d.setdefault("owner_username", d.get("owner_username", ""))
                 d.setdefault("tenant_id", d.get("tenant_id") or d["operator_id"] or d["owner_username"])
+                d["has_smtp_password"] = bool(d.get("smtp_password"))
+                d["has_imap_password"] = bool(d.get("imap_password"))
+                if not include_secrets:
+                    d["smtp_password"] = ""
+                    d["imap_password"] = ""
                 items.append(d)
             return items
         except Exception as ex:

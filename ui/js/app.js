@@ -734,6 +734,8 @@ function NexusPulseApp() {
   const [editMbPassword, setEditMbPassword] = useState("");
   const [editMbDailyLimit, setEditMbDailyLimit] = useState("45");
   const [editMbWebhookUrl, setEditMbWebhookUrl] = useState("");
+  const [testingMailboxId, setTestingMailboxId] = useState(null);
+  const [isBypassDispatching, setIsBypassDispatching] = useState(false);
 
   // ---------------------------------------------------------------------------
   // SAAS EXPANSION STATE: TEMPLATES, BILLING, BLACKLIST & ANALYTICS
@@ -2068,17 +2070,19 @@ function doPost(e) {
         return;
       }
       setSelectedHotLead(null);
+      const viaLabel = data.dispatched_via === "WEBHOOK" ? "HTTPS Webhook" : (data.dispatched_via || data.inbox_used || "Webhook/SMTP");
       setAlertBanner({
         type: "success",
-        message: `Executive Response dispatched to ${data.recipient || recipient} via ${data.dispatched_via || data.inbox_used || "SMTP"}!`
+        message: `Executive Response dispatched to ${data.recipient || recipient} via ${viaLabel}!`
       });
-      // Sync lead to Converted/CLOSED in kanban + remove from hot leads and local promotion cache
-      const recipLower = (recipient || "").toLowerCase().trim();
+      // Sync ONLY this exact lead to Converted/CLOSED in kanban + remove ONLY this lead from hot leads
+      const targetLeadId = selectedHotLead?.lead_id;
+      const targetQueueId = selectedHotLead?.queue_id;
       setPromotedToHotLeadIds(prev => {
         const next = new Set(prev);
         if (replyId) next.delete(replyId);
         if (selectedHotLead?.id) next.delete(selectedHotLead.id);
-        if (selectedHotLead?.lead_id) next.delete(selectedHotLead.lead_id);
+        if (targetLeadId) next.delete(targetLeadId);
         try {
           localStorage.setItem("nexus_promoted_hot_leads", JSON.stringify(Array.from(next)));
         } catch (e) {}
@@ -2086,14 +2090,13 @@ function doPost(e) {
       });
       setHotLeads(prev => prev.filter(h =>
         h.id !== replyId &&
-        h.lead_id !== selectedHotLead?.lead_id &&
-        (h.sender_email || "").toLowerCase().trim() !== recipLower
+        !(targetLeadId && h.lead_id === targetLeadId)
       ));
       setKanbanItems(prev => prev.map(item =>
         (item.id === selectedHotLead?.id ||
          item.id === replyId ||
-         item.lead_id === selectedHotLead?.lead_id ||
-         (item.recipient || "").toLowerCase().trim() === recipLower)
+         (targetQueueId && item.id === targetQueueId) ||
+         (targetLeadId && item.lead_id === targetLeadId))
           ? { ...item, status: "CLOSED", is_hot_lead: 0 } : item
       ));
       fetchData();
@@ -2153,7 +2156,7 @@ function doPost(e) {
     setEditMbHost(mb.smtp_host || "");
     setEditMbPort(String(mb.smtp_port || 587));
     setEditMbUsername(mb.smtp_username || "");
-    setEditMbPassword(mb.smtp_password || "");
+    setEditMbPassword("");
     setEditMbDailyLimit(String(mb.daily_limit || 45));
     setEditMbWebhookUrl(mb.webhook_url || "");
   };
@@ -2162,6 +2165,7 @@ function doPost(e) {
     if (e) e.preventDefault();
     if (!selectedMailboxForEdit) return;
     try {
+      const cleanPwd = (editMbPassword || "").trim();
       const resp = await fetch(`${API_BASE}/api/mailboxes/${selectedMailboxForEdit.id}`, {
         method: "PUT",
         headers: {
@@ -2174,7 +2178,7 @@ function doPost(e) {
           smtp_host: editMbHost,
           smtp_port: parseInt(editMbPort, 10) || 587,
           smtp_username: editMbUsername,
-          smtp_password: editMbPassword || undefined,
+          smtp_password: (cleanPwd && cleanPwd !== "[REDACTED]") ? cleanPwd : undefined,
           daily_limit: parseInt(editMbDailyLimit, 10) || 45,
           webhook_url: editMbWebhookUrl !== undefined ? editMbWebhookUrl : undefined
         })
@@ -2182,13 +2186,39 @@ function doPost(e) {
       const data = await resp.json();
       if (resp.ok) {
         setSelectedMailboxForEdit(null);
-        setAlertBanner({ type: "success", message: `Mailbox '${data.email_address}' updated successfully!` });
+        setAlertBanner({ type: "success", message: `Mailbox '${data.email_address || editMbEmail}' updated successfully!` });
         fetchData();
       } else {
         alert(data.detail || "Failed to update mailbox.");
       }
     } catch (err) {
       alert("Error updating mailbox.");
+    }
+  };
+
+  const handleTestMailbox = async (mb) => {
+    setTestingMailboxId(mb.id);
+    try {
+      const resp = await fetch(`${API_BASE}/api/mailboxes/${mb.id}/test`, {
+        method: "POST",
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        const wh = data.webhook?.configured ? (data.webhook.ok ? "Webhook OK" : `Webhook ERR (${data.webhook.detail})`) : "Webhook unset";
+        const im = data.imap?.ok ? "IMAP OK" : `IMAP ERR (${data.imap?.detail || "failed"})`;
+        const sm = data.smtp?.ok ? "SMTP OK" : `SMTP blocked/err`;
+        setAlertBanner({
+          type: data.success ? "success" : "danger",
+          message: `Connection test (${mb.email_address}): ${wh} | ${im} | ${sm}`
+        });
+      } else {
+        setAlertBanner({ type: "danger", message: data.detail || "Connection test failed." });
+      }
+    } catch (err) {
+      setAlertBanner({ type: "danger", message: "Network error testing mailbox connection." });
+    } finally {
+      setTestingMailboxId(null);
     }
   };
 
@@ -4557,6 +4587,14 @@ function doPost(e) {
 
                       <div className="pt-2 border-t-theme flex items-center justify-end gap-2">
                         <button
+                          onClick={() => handleTestMailbox(mb)}
+                          disabled={testingMailboxId === mb.id}
+                          className="btn btn-ghost btn-sm"
+                          title="Verify Webhook, IMAP 993, and SMTP connectivity"
+                        >
+                          {testingMailboxId === mb.id ? "Testing..." : "🔌 Test"}
+                        </button>
+                        <button
                           onClick={() => handleOpenEditMailbox(mb)}
                           className="btn btn-secondary btn-sm"
                         >
@@ -4752,7 +4790,7 @@ function doPost(e) {
                   {deliverabilityStats.bounce_rate_percent}%
                 </div>
                 <div className="text-[11px] text-theme-muted font-mono">
-                  {deliverabilityStats.total_bounced} bounces auto-suppressed
+                  {deliverabilityStats.total_bounced} bounced deliveries ({deliverabilityStats.total_suppressed} suppressed)
                 </div>
               </div>
 
@@ -4786,8 +4824,14 @@ function doPost(e) {
                 <div className="space-y-2 text-xs font-mono">
                   <div className="flex justify-between py-1 border-b-theme text-theme-secondary">
                     <span>Sender Reputation Rating:</span>
-                    <span className="font-bold text-theme-success">
-                      {deliverabilityStats.bounce_rate_percent < 5 ? "OPTIMAL (98/100)" : "ATTENTION REQUIRED"}
+                    <span className={`font-bold ${
+                      deliverabilityStats.total_sent === 0
+                        ? "text-theme-secondary"
+                        : (deliverabilityStats.bounce_rate_percent < 5 ? "text-theme-success" : "text-theme-danger")
+                    }`}>
+                      {deliverabilityStats.total_sent === 0
+                        ? "NO DATA YET (READY)"
+                        : (deliverabilityStats.bounce_rate_percent < 5 ? "OPTIMAL (98/100)" : "ATTENTION REQUIRED")}
                     </span>
                   </div>
                   <div className="flex justify-between py-1 border-b-theme text-theme-secondary">
@@ -5070,7 +5114,7 @@ function doPost(e) {
                           </td>
 
                           <td className="np-table-nowrap text-xs text-theme-muted font-mono">
-                            {op.last_login ? op.last_login.split(" ")[0] : "Never"}
+                            {op.last_login ? op.last_login.split("T")[0].split(" ")[0] : "Never"}
                           </td>
 
                           <td className="np-table-actions">
@@ -5635,7 +5679,7 @@ function doPost(e) {
                     type="text"
                     value={newRulePattern}
                     onChange={(e) => setNewRulePattern(e.target.value)}
-                    placeholder="e.g. *.gov, competitor.de, @badagency.com"
+                    placeholder="e.g. *.gov, competitor.de"
                     className="np-input font-mono text-xs"
                     required
                   />
@@ -5851,7 +5895,7 @@ function doPost(e) {
                   </div>
                   <div className="flex justify-between py-1">
                     <span className="text-theme-secondary">Database Layer:</span>
-                    <span className="text-theme-primary">SQLite WAL Mode</span>
+                    <span className="text-theme-primary">{licenseTelemetry?.database_layer || "MongoDB Atlas (Persistent)"}</span>
                   </div>
                 </div>
               </div>
@@ -6324,7 +6368,7 @@ function doPost(e) {
                   <>
                     <button
                       type="button"
-                      disabled={isApprovingOutreach || isDispatchingNow}
+                      disabled={isApprovingOutreach || isDispatchingNow || isBypassDispatching}
                       onClick={async () => {
                         const ok = await handleApproveOutreach(
                           selectedApproval.id,
@@ -6341,30 +6385,45 @@ function doPost(e) {
                       }}
                       className="btn btn-warning btn-sm"
                     >
-                      {isApprovingOutreach && !isDispatchingNow ? "Saving..." : "Authorize & Schedule (9-5 Window)"}
+                      {isApprovingOutreach && !isDispatchingNow && !isBypassDispatching ? "Saving..." : "Authorize & Schedule (9-5 Window)"}
                     </button>
                     <button
                       type="button"
-                      disabled={isApprovingOutreach || isDispatchingNow}
+                      disabled={isApprovingOutreach || isDispatchingNow || isBypassDispatching}
                       onClick={async () => {
                         const targetQueueId = selectedApproval.id;
-                        const ok = await handleApproveOutreach(
-                          targetQueueId,
-                          approvalSubject,
-                          approvalBody,
-                          approvalRecipient,
-                          approvalCompanyName,
-                          { closeModal: false, suppressSuccessBanner: true }
-                        );
-                        if (!ok) return;
-                        await handleDispatchQueueNow(true, targetQueueId);
-                        setSelectedApproval(null);
-                        await fetchData();
+                        setIsBypassDispatching(true);
+                        setApprovalModalError("");
+                        try {
+                          const ok = await handleApproveOutreach(
+                            targetQueueId,
+                            approvalSubject,
+                            approvalBody,
+                            approvalRecipient,
+                            approvalCompanyName,
+                            { closeModal: false, suppressSuccessBanner: true }
+                          );
+                          if (!ok) return;
+                          const dispRes = await handleDispatchQueueNow(true, targetQueueId);
+                          if (!dispRes?.success) {
+                            const errTxt = dispRes?.data?.detail
+                              || (dispRes?.data?.errors && dispRes.data.errors[0] && (dispRes.data.errors[0].message || dispRes.data.errors[0].reason))
+                              || dispRes?.data?.message
+                              || dispRes?.data?.error
+                              || "Dispatch failed — verify mailbox Webhook/SMTP configuration in Inbox Rotator.";
+                            setApprovalModalError(errTxt);
+                            return;
+                          }
+                          setSelectedApproval(null);
+                          await fetchData();
+                        } finally {
+                          setIsBypassDispatching(false);
+                        }
                       }}
                       className="btn btn-primary btn-sm flex items-center gap-1"
                       title="Authorize and immediately dispatch outside business hours or on weekends"
                     >
-                      <span>{isDispatchingNow ? "⚡ Dispatching..." : "⚡ Authorize & Dispatch Now"}</span>
+                      <span>{(isDispatchingNow || isBypassDispatching) ? "⚡ Dispatching..." : "⚡ Authorize & Dispatch Now"}</span>
                     </button>
                   </>
                 ) : null}
@@ -6400,10 +6459,53 @@ function doPost(e) {
             </div>
 
             <div className="np-modal-body space-y-3">
-              <div className="bg-elevated p-3 rounded border-theme text-xs font-mono">
+              <div className="bg-elevated p-3 rounded border-theme text-xs font-mono space-y-2">
                 <div className="text-theme-secondary font-semibold">Incoming Inquiry:</div>
                 <div className="text-theme-primary mt-1">{incomingInquiryText || selectedHotLead.reply_snippet || selectedHotLead.message_body || "(No reply text available)"}</div>
+                {Array.isArray(selectedHotLead.thread_history) && selectedHotLead.thread_history.length > 1 && (
+                  <div className="pt-2 border-t border-theme space-y-1 max-h-28 overflow-y-auto">
+                    <div className="text-[10px] text-theme-muted uppercase">Thread History ({selectedHotLead.thread_history.length} turns):</div>
+                    {selectedHotLead.thread_history.map((turn, idx) => (
+                      <div key={idx} className="text-[11px] text-theme-secondary">
+                        <span className={turn.direction === "outbound" ? "text-theme-accent font-semibold" : "text-theme-success font-semibold"}>
+                          {turn.direction === "outbound" ? "You:" : "Lead:"}
+                        </span>{" "}
+                        {String(turn.body || "").slice(0, 180)}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
+
+              {templatesList && templatesList.length > 0 && (
+                <div>
+                  <label className="np-label">Insert Proposal Template (Optional)</label>
+                  <select
+                    className="np-select text-xs"
+                    defaultValue=""
+                    onChange={(e) => {
+                      const tpl = templatesList.find(t => t.id === e.target.value);
+                      if (!tpl) return;
+                      const comp = selectedHotLead.company_name || "your team";
+                      const rendered = (tpl.body_template || "")
+                        .replace(/\{\{company_name\}\}/g, comp)
+                        .replace(/\{\{niche\}\}/g, selectedHotLead.niche || "Commercial Construction")
+                        .replace(/\{\{country\}\}/g, selectedHotLead.target_country || "your region")
+                        .replace(/\{\{city\}\}/g, selectedHotLead.city || "")
+                        .replace(/\{\{tech_stack\}\}/g, "")
+                        .replace(/\{\{unsubscribe_link\}\}/g, "");
+                      setHotLeadReplyBody(rendered.trim());
+                    }}
+                  >
+                    <option value="">-- Keep AI Suggested Executive Response --</option>
+                    {templatesList.map(tpl => (
+                      <option key={tpl.id} value={tpl.id}>
+                        {tpl.title} ({tpl.niche})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               <div>
                 <label className="np-label">AI Suggested Executive Response</label>
@@ -6523,7 +6625,7 @@ function doPost(e) {
                       type="text"
                       value={newMbUsername}
                       onChange={(e) => setNewMbUsername(e.target.value)}
-                      placeholder="Leave blank to use email"
+                      placeholder="Optional (defaults to email)"
                       className="np-input font-mono"
                     />
                   </div>
@@ -6553,7 +6655,7 @@ function doPost(e) {
                 </div>
 
                 <div>
-                  <label className="np-label">Google Apps Script Webhook URL <span className="text-theme-muted font-normal">(Optional — Bypasses SMTP Port Block)</span></label>
+                  <label className="np-label">Google Apps Script Webhook URL <span className="text-theme-muted font-normal">(Recommended on Cloud Hosts — Bypasses SMTP Port Block)</span></label>
                   <input
                     type="url"
                     value={newMbWebhookUrl}
@@ -6679,7 +6781,7 @@ function doPost(e) {
                       type="password"
                       value={editMbPassword}
                       onChange={(e) => setEditMbPassword(e.target.value)}
-                      placeholder="••••••••••••"
+                      placeholder={selectedMailboxForEdit?.has_smtp_password ? "Saved — leave blank to keep" : "••••••••••••"}
                       className="np-input font-mono"
                     />
                   </div>
@@ -6699,7 +6801,7 @@ function doPost(e) {
                 </div>
 
                 <div>
-                  <label className="np-label">Google Apps Script Webhook URL <span className="text-theme-muted font-normal">(Optional — Bypasses SMTP Port Block)</span></label>
+                  <label className="np-label">Google Apps Script Webhook URL <span className="text-theme-muted font-normal">(Recommended on Cloud Hosts — Bypasses SMTP Port Block)</span></label>
                   <input
                     type="url"
                     value={editMbWebhookUrl}

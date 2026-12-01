@@ -40,6 +40,8 @@ def get_windows_machine_guid() -> str:
         except Exception:
             pass
 
+    if sys.platform != "win32":
+        return "N/A (Cloud Linux Container)"
     return "WIN-GUID-FALLBACK-0000"
 
 

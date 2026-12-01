@@ -149,6 +149,13 @@ class ReplyClassifier:
 
         cleaned = "\n".join(lines).strip()
         cleaned = re.sub(r'\n{3,}', '\n\n', cleaned)
+        # Clean stray mismatched trailing/leading quote artifacts from MIME/HTML quote wrappers
+        if cleaned.endswith('"') and cleaned.count('"') % 2 == 1 and not cleaned.startswith('"'):
+            cleaned = cleaned[:-1].rstrip()
+        elif cleaned.startswith('"') and cleaned.count('"') % 2 == 1 and not cleaned.endswith('"'):
+            cleaned = cleaned[1:].lstrip()
+        elif len(cleaned) >= 2 and cleaned.startswith('"') and cleaned.endswith('"') and cleaned.count('"') == 2:
+            cleaned = cleaned[1:-1].strip()
         return cleaned or text.strip()
 
     @classmethod
@@ -207,8 +214,9 @@ class ReplyClassifier:
         clean_inquiry = cls.clean_incoming_inquiry_body(incoming_body)
         inq_low = (clean_inquiry or "").lower().strip()
         n = (niche or "").strip().lower()
-        # Signing name: use provided sender_name, default to H.Huddair
-        sign_name = (sender_name or "H.Huddair").strip()
+        # Signing name: normalize all-lowercase usernames (e.g. "huddair sajjad" -> "Huddair Sajjad")
+        raw_sign = (sender_name or "H.Huddair").strip()
+        sign_name = raw_sign.title() if raw_sign == raw_sign.lower() and " " in raw_sign else raw_sign
 
         # Context-aware opener when prospect replies with scheduling/availability (e.g. "anytime", "tomorrow")
         if re.search(r'\b(anytime|any time|tomorrow|today|this week|next week|morning|afternoon|flexible|whenever|call|zoom|teams|meet)\b', inq_low):
@@ -766,13 +774,18 @@ class IMAPReplyListener:
                         ORDER BY received_at DESC LIMIT 1
                     """, (clean_sender, f"%{clean_subject}%", clean_subject, owner, op_id)).fetchone()
 
-            # Preserve HOT_LEAD status when a follow-up neutral message arrives on an active hot thread
+            # Preserve HOT_LEAD status when a follow-up message arrives on an active hot thread,
+            # but keep already-CONVERTED/CLOSED threads closed when receiving a neutral acknowledgement.
+            prev_q_stat = str(matching_q_dict.get("status") or "").upper()
+            prev_rep_stat = str((existing_rep["status"] if existing_rep else "") or "").upper()
+            was_closed = prev_q_stat in ("CLOSED", "CONVERTED", "WON") or prev_rep_stat in ("RESOLVED", "CLOSED", "CONVERTED")
             effective_hot = bool(is_hot)
-            if not effective_hot and classification not in ("BOUNCE", "UNSUBSCRIBE"):
-                prev_q_stat = str(matching_q_dict.get("status") or "").upper()
+            if was_closed and classification == "NEUTRAL":
+                effective_hot = False
+            elif not effective_hot and classification not in ("BOUNCE", "UNSUBSCRIBE"):
                 if prev_q_stat in ("HOT_LEAD",):
                     effective_hot = True
-                elif existing_rep and existing_rep["is_hot_lead"]:
+                elif existing_rep and existing_rep["is_hot_lead"] and not was_closed:
                     effective_hot = True
 
             # Generate AI reply for hot leads OR follow-up replies on matched threads
@@ -808,7 +821,8 @@ class IMAPReplyListener:
                             bounced_at = CURRENT_TIMESTAMP,
                             bounce_reason = ?
                         WHERE lower(recipient) = ?
-                    """, (subject[:100], br))
+                          AND (lower(owner_username) = ? OR operator_id = ? OR ? = '')
+                    """, (subject[:100], br, owner, op_id, owner or op_id))
 
                 self.suppress_entity(clean_sender, reason="BOUNCE", operator_id=op_id, owner_username=owner, conn=conn)
                 if domain_part and not is_public_email_domain(domain_part):
@@ -869,25 +883,26 @@ class IMAPReplyListener:
                         WHERE lower(recipient) = ? AND (lower(owner_username) = ? OR operator_id = ?)
                     """, (snippet, clean_sender, owner, op_id))
 
-            # Case 4: NEUTRAL / STANDARD REPLY
+            # Case 4: NEUTRAL / STANDARD REPLY (or acknowledgement on already-CLOSED thread)
             else:
+                next_q_status = "CLOSED" if was_closed else "REPLIED"
                 if matching_qid:
                     conn.execute("""
                         UPDATE outreach_queue
-                        SET status = 'REPLIED',
+                        SET status = ?,
                             replied_at = CURRENT_TIMESTAMP,
                             reply_snippet = ?
                         WHERE id = ?
-                    """, (snippet, matching_qid))
+                    """, (next_q_status, snippet, matching_qid))
                 elif owner or op_id:
                     conn.execute("""
                         UPDATE outreach_queue
-                        SET status = 'REPLIED',
+                        SET status = ?,
                             replied_at = CURRENT_TIMESTAMP,
                             reply_snippet = ?
                         WHERE lower(recipient) = ? AND (lower(owner_username) = ? OR operator_id = ?)
                           AND status IN ('SENT', 'DISPATCHED', 'APPROVED', 'SCHEDULED')
-                    """, (snippet, clean_sender, owner, op_id))
+                    """, (next_q_status, snippet, clean_sender, owner, op_id))
 
             # Update lead lifecycle stage in vault_leads if lead_id resolved
             if lead_id and classification in ("BOUNCE", "UNSUBSCRIBE"):
@@ -898,29 +913,50 @@ class IMAPReplyListener:
 
             if existing_rep:
                 reply_id = existing_rep["id"]
-                conn.execute("""
-                    UPDATE inbox_replies
-                    SET lead_id = COALESCE(?, lead_id),
-                        company_name = COALESCE(?, company_name),
-                        subject = ?,
-                        message_body = ?,
-                        classification = ?,
-                        is_hot_lead = MAX(is_hot_lead, ?),
-                        status = CASE WHEN MAX(is_hot_lead, ?) = 1 THEN 'HOT_LEAD' ELSE status END,
-                        ai_suggested_reply = CASE WHEN ? != '' THEN ? ELSE ai_suggested_reply END,
-                        received_at = CURRENT_TIMESTAMP,
-                        operator_id = COALESCE(?, operator_id),
-                        owner_username = CASE WHEN ? != '' THEN ? ELSE owner_username END,
-                        message_id = COALESCE(?, message_id)
-                    WHERE id = ?
-                """, (
-                    lead_id, comp, subject, display_body, classification,
-                    1 if effective_hot else 0,
-                    1 if effective_hot else 0,
-                    ai_reply, ai_reply,
-                    op_id or None, owner, owner, message_id or None,
-                    reply_id
-                ))
+                if was_closed and classification == "NEUTRAL":
+                    conn.execute("""
+                        UPDATE inbox_replies
+                        SET lead_id = COALESCE(?, lead_id),
+                            company_name = COALESCE(?, company_name),
+                            subject = ?,
+                            message_body = ?,
+                            classification = ?,
+                            is_hot_lead = 0,
+                            status = 'RESOLVED',
+                            received_at = CURRENT_TIMESTAMP,
+                            operator_id = COALESCE(?, operator_id),
+                            owner_username = CASE WHEN ? != '' THEN ? ELSE owner_username END,
+                            message_id = COALESCE(?, message_id)
+                        WHERE id = ?
+                    """, (
+                        lead_id, comp, subject, display_body, classification,
+                        op_id or None, owner, owner, message_id or None,
+                        reply_id
+                    ))
+                else:
+                    conn.execute("""
+                        UPDATE inbox_replies
+                        SET lead_id = COALESCE(?, lead_id),
+                            company_name = COALESCE(?, company_name),
+                            subject = ?,
+                            message_body = ?,
+                            classification = ?,
+                            is_hot_lead = MAX(is_hot_lead, ?),
+                            status = CASE WHEN MAX(is_hot_lead, ?) = 1 THEN 'HOT_LEAD' ELSE status END,
+                            ai_suggested_reply = CASE WHEN ? != '' THEN ? ELSE ai_suggested_reply END,
+                            received_at = CURRENT_TIMESTAMP,
+                            operator_id = COALESCE(?, operator_id),
+                            owner_username = CASE WHEN ? != '' THEN ? ELSE owner_username END,
+                            message_id = COALESCE(?, message_id)
+                        WHERE id = ?
+                    """, (
+                        lead_id, comp, subject, display_body, classification,
+                        1 if effective_hot else 0,
+                        1 if effective_hot else 0,
+                        ai_reply, ai_reply,
+                        op_id or None, owner, owner, message_id or None,
+                        reply_id
+                    ))
             else:
                 conn.execute("""
                     INSERT INTO inbox_replies (
@@ -932,15 +968,14 @@ class IMAPReplyListener:
                     reply_id, lead_id, clean_sender, comp, subject,
                     display_body, classification, 1 if effective_hot else 0, ai_reply,
                     op_id or None, owner, message_id or None,
-                    "HOT_LEAD" if effective_hot else ("BOUNCED" if classification == "BOUNCE" else ("SUPPRESSED" if classification == "UNSUBSCRIBE" else "REPLIED"))
+                    "RESOLVED" if (was_closed and classification == "NEUTRAL") else ("HOT_LEAD" if effective_hot else ("BOUNCED" if classification == "BOUNCE" else ("SUPPRESSED" if classification == "UNSUBSCRIBE" else "REPLIED")))
                 ))
 
-            # Terminate active follow-up sequences for this recipient
-            conn.execute("""
-                UPDATE followup_sequences
-                SET status = 'TERMINATED'
-                WHERE lower(recipient_email) = ?
-            """, (clean_sender,))
+            # Terminate active follow-up sequences strictly for this lead when known
+            if lead_id:
+                conn.execute("UPDATE followup_sequences SET status = 'TERMINATED' WHERE lead_id = ?", (lead_id,))
+            else:
+                conn.execute("UPDATE followup_sequences SET status = 'TERMINATED' WHERE lower(recipient_email) = ?", (clean_sender,))
 
             conn.commit()
 
@@ -1255,7 +1290,12 @@ class IMAPReplyListener:
                                                 from database.mongo_engine import get_mongo_engine as _mge_dd
                                                 _mdb_dd = _mge_dd()
                                                 if _mdb_dd and _mdb_dd.db is not None:
-                                                    _dd_q: Dict[str, Any] = {"message_id": raw_message_id}
+                                                    _dd_q: Dict[str, Any] = {
+                                                        "$or": [
+                                                            {"message_id": raw_message_id},
+                                                            {"thread_history.message_id": raw_message_id},
+                                                        ]
+                                                    }
                                                     _dd_tf = _mdb_dd._build_tenant_filter(owner_username=mb_owner, operator_id=op_id, tenant_id=mb_tid)
                                                     if _dd_tf:
                                                         _dd_q = {"$and": [_dd_q, _dd_tf]}
@@ -1317,6 +1357,8 @@ class IMAPReplyListener:
             mongo = get_mongo_engine()
             if mongo and mongo.db is not None:
                 mongo_hot = mongo.find_hot_leads(operator_id=op_id, owner_username=owner, is_admin=is_admin)
+                if mongo.is_live_mongo():
+                    return mongo_hot
         except Exception:
             pass
 
@@ -1414,6 +1456,8 @@ class IMAPReplyListener:
             mongo = get_mongo_engine()
             if mongo and mongo.db is not None:
                 mongo_replies = mongo.find_all_replies(operator_id=op_id, owner_username=owner, is_admin=is_admin)
+                if mongo.is_live_mongo():
+                    return mongo_replies
         except Exception:
             pass
 
@@ -1485,20 +1529,45 @@ class IMAPReplyListener:
     def get_suppressed_entities(
         self,
         operator_id: Optional[str] = None,
-        owner_username: Optional[str] = None
+        owner_username: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        is_admin: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Returns list of suppressed entities for CAN-SPAM / GDPR compliance, filtered per user."""
+        """Returns list of suppressed entities for CAN-SPAM / GDPR compliance, strictly scoped per user/tenant."""
         owner = (owner_username or "").strip().lower()
         op_id = (operator_id or "").strip()
+        t_id = (tenant_id or "").strip()
+
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.is_live_mongo():
+                user_ctx = {"role": "admin" if is_admin else "operator", "id": op_id, "tenant_id": t_id or op_id, "username": owner}
+                sf = mongo.build_scope_filter(current_user=user_ctx)
+                q = {"$and": [{"unsubscribed": True}, sf]} if sf else {"unsubscribed": True}
+                docs = []
+                for d in mongo.db.leads.find(q).sort("unsubscribed_at", -1):
+                    docs.append({
+                        "id": d.get("lead_id") or str(d.get("_id", "")),
+                        "entity": d.get("primary_email") or d.get("recipient_email") or "",
+                        "entity_type": "email",
+                        "reason": d.get("unsubscribe_reason") or "UNSUBSCRIBE",
+                        "operator_id": d.get("operator_id", ""),
+                        "owner_username": d.get("owner_username", ""),
+                        "suppressed_at": d.get("unsubscribed_at") or d.get("updated_at") or "",
+                    })
+                return docs
+        except Exception:
+            pass
 
         with self.db.get_connection() as conn:
-            if owner or op_id:
+            if t_id or owner or op_id:
                 rows = conn.execute("""
                     SELECT id, entity, entity_type, reason, operator_id, owner_username, suppressed_at
                     FROM suppressed_entities
-                    WHERE (lower(owner_username) = ? OR operator_id = ?)
+                    WHERE (lower(owner_username) = ? OR operator_id = ? OR operator_id = ?)
                     ORDER BY suppressed_at DESC
-                """, (owner, op_id)).fetchall()
+                """, (owner, op_id, t_id or op_id)).fetchall()
             else:
                 rows = conn.execute("""
                     SELECT id, entity, entity_type, reason, operator_id, owner_username, suppressed_at
