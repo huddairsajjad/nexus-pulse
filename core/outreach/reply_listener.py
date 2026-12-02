@@ -66,6 +66,8 @@ UNSUBSCRIBE_PATTERNS = [
 # Positive engagement signals — if matched, ALWAYS bypass UNSUBSCRIBE classification
 POSITIVE_ENGAGEMENT_PATTERNS = [
     r"(?:send|forward|provide|share) (?:more|through|over|us|me) (?:info|details|pricing|specs|documents?|quote|proposal)",
+    r"(?:share|send|provide)\s+(?:a\s+|an\s+)?(?:brief\s+)?(?:overview|summary|deck)",
+    r"(?:quick|brief)\s+(?:chat|call)\s+(?:this|next)\s+week\s+works",
     r"(?:call me|give me a call|let's (?:talk|speak|chat|connect)|set up a (?:call|meeting))",
     r"(?:schedule|book) (?:a call|a meeting|time|an appointment)",
     r"(?:interested|please send|happy to|sounds good|look forward)",
@@ -214,9 +216,9 @@ class ReplyClassifier:
         clean_inquiry = cls.clean_incoming_inquiry_body(incoming_body)
         inq_low = (clean_inquiry or "").lower().strip()
         n = (niche or "").strip().lower()
-        # Signing name: normalize all-lowercase usernames (e.g. "huddair sajjad" -> "Huddair Sajjad")
+        # Signing name: normalize all-lowercase usernames (e.g. "huddair sajjad" -> "Huddair Sajjad", "rabiyah" -> "Rabiyah")
         raw_sign = (sender_name or "H.Huddair").strip()
-        sign_name = raw_sign.title() if raw_sign == raw_sign.lower() and " " in raw_sign else raw_sign
+        sign_name = raw_sign.title() if raw_sign == raw_sign.lower() else raw_sign
 
         # Context-aware opener when prospect replies with scheduling/availability (e.g. "anytime", "tomorrow")
         if re.search(r'\b(anytime|any time|tomorrow|today|this week|next week|morning|afternoon|flexible|whenever|call|zoom|teams|meet)\b', inq_low):
@@ -582,8 +584,14 @@ class IMAPReplyListener:
                 """
                 matching_q = conn.execute(sql_b, [clean_sender, clean_subject, f"%{clean_subject}%", clean_subject] + owner_params).fetchone()
 
-            # Vector C: Recipient email match against the most recently dispatched/active lead
-            if not matching_q and clean_sender:
+            # Only allow email-only fallback (Vectors C, E, F) when incoming subject is empty/generic.
+            # If the incoming email has a specific subject (e.g. "Re: SKS Group"), never cross-pollinate
+            # it onto an unrelated lead/campaign (e.g. "Enterprise Rent") that happens to share an email address.
+            _generic_subjects = {"", "re", "fwd", "fw", "inquiry", "hello", "hi", "follow up", "followup", "question", "test"}
+            _has_specific_subject = bool(clean_subject and len(clean_subject) >= 4 and clean_subject.lower() not in _generic_subjects)
+
+            # Vector C: Recipient email match against the most recently dispatched/active lead (only if no specific subject)
+            if not matching_q and clean_sender and not _has_specific_subject:
                 sql_c = f"""
                     SELECT * FROM outreach_queue
                     WHERE lower(recipient) = ?
@@ -608,8 +616,8 @@ class IMAPReplyListener:
                 """
                 matching_q = conn.execute(sql_d, [clean_subject, f"%{clean_subject}%", clean_subject] + owner_params).fetchone()
 
-            # Vector E: Fallback recipient match across any status (e.g. APPROVED or SCHEDULED)
-            if not matching_q and clean_sender:
+            # Vector E: Fallback recipient match across any status (only if no specific subject)
+            if not matching_q and clean_sender and not _has_specific_subject:
                 sql_e = f"""
                     SELECT * FROM outreach_queue
                     WHERE lower(recipient) = ?
@@ -618,8 +626,8 @@ class IMAPReplyListener:
                 """
                 matching_q = conn.execute(sql_e, [clean_sender] + owner_params).fetchone()
 
-            # Vector F: Corporate domain fuzzy match on dispatched leads (non-public domains only)
-            if not matching_q and domain_part and not is_public_email_domain(domain_part):
+            # Vector F: Corporate domain fuzzy match on dispatched leads (non-public domains only, and no specific subject mismatch)
+            if not matching_q and domain_part and not is_public_email_domain(domain_part) and not _has_specific_subject:
                 sql_f = f"""
                     SELECT * FROM outreach_queue
                     WHERE lower(recipient) LIKE ?
@@ -673,8 +681,8 @@ class IMAPReplyListener:
                                 "subject": {"$regex": re.escape(clean_subject), "$options": "i"},
                                 "status": {"$in": active_statuses},
                             })
-                        # Mongo Vector C: Sender email across dispatched/replied
-                        if not matching_q and clean_sender:
+                        # Mongo Vector C: Sender email across dispatched/replied (only if no specific subject)
+                        if not matching_q and clean_sender and not _has_specific_subject:
                             matching_q = _m_find_latest({
                                 "$or": email_clauses,
                                 "status": {"$in": active_statuses},
@@ -685,8 +693,8 @@ class IMAPReplyListener:
                                 "subject": {"$regex": re.escape(clean_subject), "$options": "i"},
                                 "status": {"$in": active_statuses},
                             })
-                        # Mongo Vector E: Sender email across any status
-                        if not matching_q and clean_sender:
+                        # Mongo Vector E: Sender email across any status (only if no specific subject)
+                        if not matching_q and clean_sender and not _has_specific_subject:
                             matching_q = _m_find_latest({"$or": email_clauses})
                 except Exception:
                     pass

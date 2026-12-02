@@ -398,7 +398,15 @@ class InboxRotator:
         eff_imap_pwd = imap_password or smtp_password
 
         with self.db.get_connection() as conn:
-            existing = conn.execute("SELECT id FROM mailbox_rotator WHERE lower(email_address) = ?", (email,)).fetchone()
+            if t_id or operator_id or owner:
+                existing = conn.execute(
+                    """SELECT id FROM mailbox_rotator
+                       WHERE lower(email_address) = ?
+                         AND (tenant_id = ? OR operator_id = ? OR lower(owner_username) = ?)""",
+                    (email, t_id, operator_id or "", owner),
+                ).fetchone()
+            else:
+                existing = conn.execute("SELECT id FROM mailbox_rotator WHERE lower(email_address) = ?", (email,)).fetchone()
             if existing:
                 raise ValueError(f"Mailbox '{email}' is already registered in the rotator.")
 

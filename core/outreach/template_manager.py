@@ -733,7 +733,7 @@ class TemplateManager:
             body = body.replace(var, val)
 
         # Ensure clean plain-text opt-out footer
-        if 'reply "stop"' not in body.lower() and "reply 'stop'" not in body.lower():
+        if not re.search(r"reply\s+['\"]?stop['\"]?", body, re.IGNORECASE):
             body += "\n\n---\nTo opt-out from future communications, reply 'STOP' to be removed immediately."
 
         # Sanitize spam triggers (normalize excessive '!' and ALL-CAPS subject)

@@ -350,7 +350,7 @@ class DatabaseEngine:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS mailbox_rotator (
                     id TEXT PRIMARY KEY,
-                    email_address TEXT NOT NULL UNIQUE,
+                    email_address TEXT NOT NULL,
                     display_name TEXT NOT NULL,
                     domain TEXT NOT NULL,
                     daily_limit INTEGER NOT NULL DEFAULT 45,
@@ -389,6 +389,37 @@ class DatabaseEngine:
             for col_name, col_def in mb_migrations:
                 if col_name not in existing_mb_cols:
                     conn.execute(f"ALTER TABLE mailbox_rotator ADD COLUMN {col_name} {col_def};")
+
+            # Drop legacy global UNIQUE(email_address) constraint so multiple operators can enroll the same relay mailbox
+            try:
+                mb_indexes = conn.execute("PRAGMA index_list(mailbox_rotator)").fetchall()
+                has_legacy_email_unique = False
+                for idx in mb_indexes:
+                    if idx["unique"] and idx["origin"] == "u":
+                        idx_cols = [c["name"] for c in conn.execute(f"PRAGMA index_info('{idx['name']}')").fetchall()]
+                        if idx_cols == ["email_address"]:
+                            has_legacy_email_unique = True
+                            break
+                if has_legacy_email_unique:
+                    cols_meta = conn.execute("PRAGMA table_info(mailbox_rotator)").fetchall()
+                    col_names = [c["name"] for c in cols_meta]
+                    col_defs = []
+                    for c in cols_meta:
+                        cdef = f"{c['name']} {c['type'] or 'TEXT'}"
+                        if c["pk"]:
+                            cdef += " PRIMARY KEY"
+                        elif c["notnull"]:
+                            cdef += " NOT NULL"
+                        if c["dflt_value"] is not None:
+                            cdef += f" DEFAULT {c['dflt_value']}"
+                        col_defs.append(cdef)
+                    cols_csv = ", ".join(col_names)
+                    conn.execute(f"CREATE TABLE mailbox_rotator_new ({', '.join(col_defs)});")
+                    conn.execute(f"INSERT INTO mailbox_rotator_new ({cols_csv}) SELECT {cols_csv} FROM mailbox_rotator;")
+                    conn.execute("DROP TABLE mailbox_rotator;")
+                    conn.execute("ALTER TABLE mailbox_rotator_new RENAME TO mailbox_rotator;")
+            except Exception:
+                pass
 
             try:
                 conn.execute("UPDATE mailbox_rotator SET owner_username = (SELECT username FROM users WHERE users.id = mailbox_rotator.operator_id) WHERE (owner_username IS NULL OR owner_username = '') AND operator_id IS NOT NULL;")

@@ -348,6 +348,88 @@ class TestAuditFixesAndIsolation(unittest.TestCase):
             self.assertEqual(self.client.get("/api/outreach/hot-leads", headers=self.headers_a).json(), [])
             self.assertEqual(self.client.get("/api/analytics/deliverability", headers=self.headers_a).json()["total_sent"], 0)
 
+    def test_07_multi_operator_reply_sync_and_mailbox_isolation(self):
+        from core.outreach.reply_listener import ReplyClassifier, IMAPReplyListener
+
+        # 1. Multiple operators (A, B, C) can enroll the same relay mailbox without colliding
+        shared_mb = f"shared-relay-{self.tag}@gmail.com"
+        mb_a = self.rotator.enroll_mailbox(
+            email_address=shared_mb, display_name="Op A", operator_id=self.op_a_id,
+            owner_username=self.op_a_user, tenant_id=self.op_a_id, smtp_password="p1",
+        )
+        mb_b = self.rotator.enroll_mailbox(
+            email_address=shared_mb, display_name="Op B", operator_id=self.op_b_id,
+            owner_username=self.op_b_user, tenant_id=self.op_b_id, smtp_password="p2",
+        )
+        self.assertNotEqual(mb_a["id"], mb_b["id"])
+
+        # 2. Seed Op A's Enterprise Rent lead and Op B's SKS Group lead to the SAME test recipient email
+        shared_recipient = f"prospect-{self.tag}@gmail.com"
+        q_a, _, l_a, _ = self._seed_two_leads_same_override(self.op_a_id, self.op_a_user, shared_recipient)
+        with self.db.get_connection() as conn:
+            conn.execute(
+                "UPDATE outreach_queue SET recipient = ?, subject = ?, status = 'SENT' WHERE id = ?",
+                (shared_recipient, "Enterprise Rent - quick note", q_a),
+            )
+            conn.execute(
+                "UPDATE outreach_queue SET subject = ?, status = 'PENDING_APPROVAL' WHERE id != ? AND operator_id = ?",
+                ("Other Lead", q_a, self.op_a_id),
+            )
+            conn.commit()
+
+        listener = IMAPReplyListener()
+        listener.db = self.db
+        # Unrelated Admin/Op B subject must NOT pollute Op A's Enterprise Rent thread
+        foreign_res = listener.process_incoming_reply(
+            sender_email=shared_recipient,
+            subject="Re: Commercial Estimation & Tenders - SKS Group",
+            body="Thank you, will do.",
+            operator_id=self.op_a_id,
+            owner_username=self.op_a_user,
+            tenant_id=self.op_a_id,
+            message_id=f"<foreign-{self.tag}@mail.gmail.com>",
+            require_lead_match=True,
+        )
+        self.assertTrue(foreign_res.get("skipped"))
+        self.assertIsNone(foreign_res.get("matched_queue_id"))
+
+        # Matching subject for Op A MUST sync & classify as INTERESTED (Hot Lead)
+        own_res = listener.process_incoming_reply(
+            sender_email=shared_recipient,
+            subject="Re: Enterprise Rent - quick note",
+            body="Please share a brief overview of your platform and how a quick chat next week works.",
+            operator_id=self.op_a_id,
+            owner_username=self.op_a_user,
+            tenant_id=self.op_a_id,
+            message_id=f"<own-{self.tag}@mail.gmail.com>",
+            require_lead_match=True,
+        )
+        self.assertFalse(own_res.get("skipped"))
+        self.assertEqual(own_res.get("matched_queue_id"), q_a)
+        self.assertEqual(own_res.get("classification"), "INTERESTED")
+        self.assertTrue(own_res.get("is_hot_lead"))
+
+        # 3. Single-word operator signature capitalization
+        draft = ReplyClassifier.draft_1click_response(
+            sender_email=shared_recipient,
+            company_name="Enterprise Rent",
+            incoming_body="Please share an overview",
+            sender_name="rabiyah",
+        )
+        self.assertIn("Rabiyah — ", draft)
+
+        # 4. Operator template with 'Reply STOP to opt out.' must not get duplicate opt-out footer
+        self.client.post("/api/templates", headers=self.headers_b, json={
+            "title": f"OpB OptOut {self.tag}", "niche": "SaaS",
+            "subject_template": "{{company_name}} - quick note",
+            "body_template": "Hi {{company_name}},\nReply STOP to opt out.",
+            "is_default": True,
+        })
+        rendered = self.tpl_mgr.match_and_render_template(
+            operator_id=self.op_b_id, niche="SaaS", company_name="Acme", recipient_email="a@acme.com", country="Qatar",
+        )
+        self.assertEqual(rendered["body"].lower().count("reply"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
