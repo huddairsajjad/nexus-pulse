@@ -62,6 +62,53 @@ class DeduplicationShield:
         owner_filter = "AND lower(owner_username) = ?" if owner else ""
         owner_params = [owner] if owner else []
 
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                m_own = {"owner_username": owner} if owner else {}
+                if check_domain and clean_domain:
+                    doc = mongo.db.dedup_registry.find_one({"entity_type": "domain", "normalized_key": clean_domain, **m_own})
+                    if doc:
+                        return True, f"Domain '{clean_domain}' already processed (Status: {doc.get('status')}, Date: {doc.get('last_processed_at')})"
+                if clean_email:
+                    doc = mongo.db.dedup_registry.find_one({"entity_type": "email", "normalized_key": clean_email, **m_own})
+                    if doc:
+                        return True, f"Email '{clean_email}' already processed (Status: {doc.get('status')}, Date: {doc.get('last_processed_at')})"
+                if check_company and company_name and len(company_name.strip()) >= 3:
+                    clean_comp = _normalize_company(company_name)
+                    if len(clean_comp) >= 3:
+                        doc = mongo.db.dedup_registry.find_one({"entity_type": "company", "normalized_key": clean_comp, **m_own})
+                        if doc:
+                            return True, f"Company '{company_name}' already registered (Status: {doc.get('status')})"
+                if mongo.is_live_mongo():
+                    return False, "NEW_ENTITY"
+        except Exception:
+            pass
+
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                from datetime import datetime, timezone
+                now_iso = datetime.now(timezone.utc).isoformat()
+                for entity_type, key, sha in entities:
+                    mongo.db.dedup_registry.update_one(
+                        {"normalized_key": key, "owner_username": owner},
+                        {"$set": {
+                            "entity_type": entity_type,
+                            "normalized_key": key,
+                            "hash_fingerprint": sha,
+                            "status": status,
+                            "lead_id": lead_id,
+                            "owner_username": owner,
+                            "last_processed_at": now_iso,
+                        }},
+                        upsert=True,
+                    )
+        except Exception:
+            pass
+
         with self.db.get_connection() as conn:
             # 1. Check Domain (skipped when saving additional contacts for the same newly discovered domain)
             if check_domain and clean_domain:
@@ -125,6 +172,29 @@ class DeduplicationShield:
         if len(clean_comp) >= 3:
             entities.append(("company", clean_comp, compute_sha256(clean_comp)))
 
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                from datetime import datetime, timezone
+                now_iso = datetime.now(timezone.utc).isoformat()
+                for entity_type, key, sha in entities:
+                    mongo.db.dedup_registry.update_one(
+                        {"normalized_key": key, "owner_username": owner},
+                        {"$set": {
+                            "entity_type": entity_type,
+                            "normalized_key": key,
+                            "hash_fingerprint": sha,
+                            "status": status,
+                            "lead_id": lead_id,
+                            "owner_username": owner,
+                            "last_processed_at": now_iso,
+                        }},
+                        upsert=True,
+                    )
+        except Exception:
+            pass
+
         with self.db.get_connection() as conn:
             for entity_type, key, sha in entities:
                 conn.execute("""
@@ -155,17 +225,52 @@ class DeduplicationShield:
     def mark_as_contacted(self, email_or_domain: str) -> bool:
         """Flags an entity as CONTACTED in the global registry."""
         clean = email_or_domain.strip().lower()
+        norm_dom = _normalize_domain(clean)
+        updated = False
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                from datetime import datetime, timezone
+                res = mongo.db.dedup_registry.update_many(
+                    {"normalized_key": {"$in": [clean, norm_dom]}},
+                    {"$set": {"status": "CONTACTED", "last_processed_at": datetime.now(timezone.utc).isoformat()}},
+                )
+                updated = res.modified_count > 0
+                if mongo.is_live_mongo():
+                    return updated
+        except Exception:
+            pass
+
         with self.db.get_connection() as conn:
             cur = conn.execute("""
                 UPDATE dedup_registry
                 SET status = 'CONTACTED', last_processed_at = CURRENT_TIMESTAMP
                 WHERE normalized_key = ? OR normalized_key = ?
-            """, (clean, _normalize_domain(clean)))
+            """, (clean, norm_dom))
             conn.commit()
-            return cur.rowcount > 0
+            return updated or (cur.rowcount > 0)
 
     def get_shield_stats(self) -> Dict[str, Any]:
         """Returns statistics on deduplication registry size and tracked entities."""
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.is_live_mongo():
+                total_domains = mongo.db.dedup_registry.count_documents({"entity_type": "domain"})
+                total_emails = mongo.db.dedup_registry.count_documents({"entity_type": "email"})
+                total_companies = mongo.db.dedup_registry.count_documents({"entity_type": "company"})
+                contacted = mongo.db.dedup_registry.count_documents({"status": "CONTACTED"})
+                return {
+                    "total_tracked_domains": total_domains,
+                    "total_tracked_emails": total_emails,
+                    "total_tracked_companies": total_companies,
+                    "entities_contacted": contacted,
+                    "total_dedup_records": total_domains + total_emails + total_companies,
+                }
+        except Exception:
+            pass
+
         with self.db.get_connection() as conn:
             total_domains = conn.execute("SELECT COUNT(*) FROM dedup_registry WHERE entity_type = 'domain'").fetchone()[0]
             total_emails = conn.execute("SELECT COUNT(*) FROM dedup_registry WHERE entity_type = 'email'").fetchone()[0]

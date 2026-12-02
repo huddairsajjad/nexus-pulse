@@ -69,6 +69,62 @@ def is_historically_seen(
     op_id = (operator_id or "").strip()
 
     try:
+        # 0. Live MongoDB Atlas check (primary source of truth in production)
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                m_scope = mongo._build_tenant_filter(owner_username=owner, operator_id=op_id)
+                # 0a. dedup_registry
+                if fingerprint or canon:
+                    or_c = []
+                    if fingerprint:
+                        or_c.append({"hash_fingerprint": fingerprint})
+                    if canon:
+                        or_c.append({"normalized_key": canon})
+                    dq = {"$or": or_c}
+                    if owner:
+                        dq = {"$and": [dq, {"owner_username": owner}]}
+                    doc = mongo.db.dedup_registry.find_one(dq)
+                    if doc:
+                        return True, f"Domain '{canon or doc.get('normalized_key')}' previously seen in dedup registry (status={doc.get('status')})"
+                # 0b. leads
+                if canon:
+                    lq = {"domain": canon}
+                    if m_scope:
+                        lq = {"$and": [lq, m_scope]}
+                    if mongo.db.leads.find_one(lq, {"_id": 1}):
+                        return True, f"Domain '{canon}' already exists in your vault leads"
+                if email_lower:
+                    eq = {"primary_email": email_lower}
+                    if m_scope:
+                        eq = {"$and": [eq, m_scope]}
+                    if mongo.db.leads.find_one(eq, {"_id": 1}):
+                        return True, f"Email '{email_lower}' already exists in your vault leads"
+                # 0c. outreach
+                if email_lower:
+                    oq = {"$or": [{"recipient": email_lower}, {"recipient_email": email_lower}]}
+                    if m_scope:
+                        oq = {"$and": [oq, m_scope]}
+                    if mongo.db.outreach.find_one(oq, {"_id": 1}):
+                        return True, f"Email '{email_lower}' already in your outreach queue"
+                # 0d. suppressed & blacklist
+                for check_val in [v for v in [canon, email_lower] if v]:
+                    sq = {"entity": check_val}
+                    if m_scope:
+                        sq = {"$and": [sq, {"$or": [m_scope, {"owner_username": ""}, {"owner_username": None}]}]}
+                    if mongo.db.suppressed.find_one(sq, {"_id": 1}):
+                        return True, f"'{check_val}' is in suppressed entities"
+                if canon and mongo.db.blacklist.find_one({"pattern": canon}, {"_id": 1}):
+                    return True, f"Domain '{canon}' is in blacklist rules"
+                if mongo.is_live_mongo():
+                    return False, ""
+        except Exception:
+            pass
+
+        if conn is None:
+            return False, ""
+
         # 1. dedup_registry — hash fingerprint OR normalized key scoped by owner_username
         if fingerprint or canon:
             conditions = []
@@ -198,6 +254,27 @@ def register_domain_seen(
     fingerprint = hashlib.sha256(canon.encode()).hexdigest()
     owner = (owner_username or "").strip()
     try:
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                mongo.db.dedup_registry.update_one(
+                    {"normalized_key": canon, "owner_username": owner.lower()},
+                    {"$set": {
+                        "entity_type": "domain" if domain else "email",
+                        "normalized_key": canon,
+                        "hash_fingerprint": fingerprint,
+                        "status": "SCRAPED",
+                        "lead_id": lead_id,
+                        "domain": canon,
+                        "owner_username": owner.lower(),
+                    }},
+                    upsert=True,
+                )
+        except Exception:
+            pass
+        if conn is None:
+            return
         try:
             conn.execute("""
                 INSERT OR REPLACE INTO dedup_registry

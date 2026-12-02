@@ -146,28 +146,57 @@ class CategoryVaultManager:
         owner = (owner_username or "").strip()
         t_id = (tenant_id or operator_id or owner or "").strip()
 
-        # 1. Encrypt and store in database
+        # 1. Encrypt and store in MongoDB Atlas + local SQLite (non-live mode)
         encrypted_blob = self.crypto.encrypt_json(lead_dict)
-        with self.db.get_connection() as conn:
-            conn.execute("""
-                INSERT INTO vault_leads (
-                    id, domain, primary_email, company_name, country,
-                    city, niche, quality_tag, priority_score, encrypted_payload, operator_id, owner_username, tenant_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    primary_email = excluded.primary_email,
-                    quality_tag = excluded.quality_tag,
-                    priority_score = excluded.priority_score,
-                    encrypted_payload = excluded.encrypted_payload,
-                    operator_id = COALESCE(excluded.operator_id, vault_leads.operator_id),
-                    owner_username = CASE WHEN excluded.owner_username != '' THEN excluded.owner_username ELSE vault_leads.owner_username END,
-                    tenant_id = CASE WHEN excluded.tenant_id != '' THEN excluded.tenant_id ELSE vault_leads.tenant_id END;
-            """, (
-                lead.id, lead.domain, lead.primary_email, lead.company_name,
-                lead.target_country, lead.target_city, lead.industry_niche,
-                lead.quality_tag, lead.priority_score, encrypted_blob, operator_id, owner, t_id
-            ))
-            conn.commit()
+        _live_mongo = False
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                _live_mongo = mongo.is_live_mongo()
+                mongo.db.vault_leads.update_one(
+                    {"id": lead.id},
+                    {"$set": {
+                        "id": lead.id,
+                        "domain": lead.domain,
+                        "primary_email": lead.primary_email,
+                        "company_name": lead.company_name,
+                        "country": lead.target_country,
+                        "city": lead.target_city,
+                        "niche": lead.industry_niche,
+                        "quality_tag": lead.quality_tag,
+                        "priority_score": lead.priority_score,
+                        "encrypted_payload": encrypted_blob,
+                        "operator_id": operator_id,
+                        "owner_username": owner.lower(),
+                        "tenant_id": t_id,
+                    }},
+                    upsert=True,
+                )
+        except Exception:
+            pass
+
+        if not _live_mongo:
+            with self.db.get_connection() as conn:
+                conn.execute("""
+                    INSERT INTO vault_leads (
+                        id, domain, primary_email, company_name, country,
+                        city, niche, quality_tag, priority_score, encrypted_payload, operator_id, owner_username, tenant_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        primary_email = excluded.primary_email,
+                        quality_tag = excluded.quality_tag,
+                        priority_score = excluded.priority_score,
+                        encrypted_payload = excluded.encrypted_payload,
+                        operator_id = COALESCE(excluded.operator_id, vault_leads.operator_id),
+                        owner_username = CASE WHEN excluded.owner_username != '' THEN excluded.owner_username ELSE vault_leads.owner_username END,
+                        tenant_id = CASE WHEN excluded.tenant_id != '' THEN excluded.tenant_id ELSE vault_leads.tenant_id END;
+                """, (
+                    lead.id, lead.domain, lead.primary_email, lead.company_name,
+                    lead.target_country, lead.target_city, lead.industry_niche,
+                    lead.quality_tag, lead.priority_score, encrypted_blob, operator_id, owner, t_id
+                ))
+                conn.commit()
 
         # 2. Append to Partition Folder
         part_dir = self.get_partition_path(
@@ -278,6 +307,33 @@ class CategoryVaultManager:
 
     def get_vault_statistics(self) -> Dict[str, Any]:
         """Computes partitioned lead counts, quality tag distribution, and backup status."""
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.is_live_mongo():
+                docs = list(mongo.db.vault_leads.find({}, {"country": 1, "quality_tag": 1, "niche": 1}))
+                country_counts: Dict[str, int] = {}
+                tag_counts: Dict[str, int] = {}
+                niche_counts: Dict[str, int] = {}
+                for d in docs:
+                    c = d.get("country") or "UNKNOWN"
+                    t = d.get("quality_tag") or "UNKNOWN"
+                    n = d.get("niche") or "UNKNOWN"
+                    country_counts[c] = country_counts.get(c, 0) + 1
+                    tag_counts[t] = tag_counts.get(t, 0) + 1
+                    niche_counts[n] = niche_counts.get(n, 0) + 1
+                backups = list(BACKUPS_DIR.glob("nexus_leads_backup_*.*"))
+                return {
+                    "total_verified_leads": len(docs),
+                    "country_distribution": country_counts,
+                    "quality_tag_distribution": tag_counts,
+                    "niche_distribution": niche_counts,
+                    "backup_files_count": len(backups),
+                    "vault_root": str(VAULT_DIR),
+                }
+        except Exception:
+            pass
+
         with self.db.get_connection() as conn:
             total_vault_leads = conn.execute("SELECT COUNT(*) FROM vault_leads").fetchone()[0]
             

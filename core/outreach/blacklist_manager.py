@@ -113,6 +113,70 @@ class BlacklistManager:
         rules_out: List[Dict[str, Any]] = []
         seen_patterns = set()
 
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.is_live_mongo():
+                for r in mongo.db.blacklist.find({}).sort("created_at", -1):
+                    p_lower = (r.get("pattern") or "").lower()
+                    if p_lower:
+                        seen_patterns.add(p_lower)
+                    rules_out.append({
+                        "id": r.get("id") or str(r.get("_id")),
+                        "pattern": r.get("pattern"),
+                        "entity_type": r.get("entity_type") or ("email" if "@" in p_lower else "domain"),
+                        "reason": r.get("reason"),
+                        "created_by": r.get("created_by"),
+                        "created_at": r.get("created_at"),
+                        "source": "blacklist_rule",
+                    })
+                for s in mongo.db.suppressed.find({}).sort("suppressed_at", -1):
+                    ent = (s.get("entity") or "").lower()
+                    if ent and ent not in seen_patterns:
+                        seen_patterns.add(ent)
+                        rules_out.append({
+                            "id": f"sup_{s.get('id') or str(s.get('_id'))}",
+                            "pattern": s.get("entity"),
+                            "entity_type": s.get("entity_type") or ("email" if "@" in ent else "domain"),
+                            "reason": s.get("reason") or "Suppressed Entity",
+                            "created_by": s.get("operator_id") or "SUPPRESSION_LIST",
+                            "created_at": s.get("suppressed_at"),
+                            "source": "suppressed_entities",
+                        })
+                return rules_out
+        except Exception:
+            pass
+
+        try:
+            from database.mongo_engine import get_mongo_engine
+            import uuid
+            from datetime import datetime, timezone
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                if mongo.db.blacklist.find_one({"pattern": clean_pat}, {"_id": 1}):
+                    raise ValueError(f"Blacklist pattern '{clean_pat}' already exists.")
+                m_id = str(uuid.uuid4())
+                mongo.db.blacklist.insert_one({
+                    "id": m_id,
+                    "pattern": clean_pat,
+                    "entity_type": entity_type,
+                    "reason": reason.strip() or "Excluded Pattern",
+                    "created_by": created_by,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                })
+                if mongo.is_live_mongo():
+                    return {
+                        "id": m_id,
+                        "pattern": clean_pat,
+                        "entity_type": entity_type,
+                        "reason": reason,
+                        "created_by": created_by,
+                    }
+        except ValueError:
+            raise
+        except Exception:
+            pass
+
         with self.db.get_connection() as conn:
             # 1. Fetch manual & hook blacklist rules
             rows = conn.execute("""
@@ -172,6 +236,36 @@ class BlacklistManager:
                 f"To suppress specific recipients, add the full exact email address."
             )
 
+        try:
+            from database.mongo_engine import get_mongo_engine
+            import uuid
+            from datetime import datetime, timezone
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                if mongo.db.blacklist.find_one({"pattern": clean_pat}, {"_id": 1}):
+                    raise ValueError(f"Blacklist pattern '{clean_pat}' already exists.")
+                m_id = str(uuid.uuid4())
+                mongo.db.blacklist.insert_one({
+                    "id": m_id,
+                    "pattern": clean_pat,
+                    "entity_type": entity_type,
+                    "reason": reason.strip() or "Excluded Pattern",
+                    "created_by": created_by,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                })
+                if mongo.is_live_mongo():
+                    return {
+                        "id": m_id,
+                        "pattern": clean_pat,
+                        "entity_type": entity_type,
+                        "reason": reason,
+                        "created_by": created_by,
+                    }
+        except ValueError:
+            raise
+        except Exception:
+            pass
+
         with self.db.get_connection() as conn:
             existing = conn.execute("SELECT id FROM blacklist_rules WHERE lower(pattern) = ?", (clean_pat,)).fetchone()
             if existing:
@@ -195,6 +289,36 @@ class BlacklistManager:
     def remove_rule(self, rule_id: Union[int, str]) -> bool:
         """Removes a blacklist rule or suppression record."""
         rule_str = str(rule_id).strip()
+        try:
+            from database.mongo_engine import get_mongo_engine
+            import uuid
+            from datetime import datetime, timezone
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                if mongo.db.blacklist.find_one({"pattern": clean_pat}, {"_id": 1}):
+                    raise ValueError(f"Blacklist pattern '{clean_pat}' already exists.")
+                m_id = str(uuid.uuid4())
+                mongo.db.blacklist.insert_one({
+                    "id": m_id,
+                    "pattern": clean_pat,
+                    "entity_type": entity_type,
+                    "reason": reason.strip() or "Excluded Pattern",
+                    "created_by": created_by,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                })
+                if mongo.is_live_mongo():
+                    return {
+                        "id": m_id,
+                        "pattern": clean_pat,
+                        "entity_type": entity_type,
+                        "reason": reason,
+                        "created_by": created_by,
+                    }
+        except ValueError:
+            raise
+        except Exception:
+            pass
+
         with self.db.get_connection() as conn:
             if rule_str.startswith("sup_"):
                 # Suppression table ID
@@ -244,6 +368,7 @@ class BlacklistManager:
         if not entity_or_email:
             return False
         clean = entity_or_email.strip().lower()
+
         with self.db.get_connection() as conn:
             conn.execute("DELETE FROM blacklist_rules WHERE lower(pattern) = ?", (clean,))
             conn.execute("DELETE FROM suppressed_entities WHERE lower(entity) = ?", (clean,))
@@ -259,6 +384,12 @@ class BlacklistManager:
             from database.mongo_engine import get_mongo_engine
             mongo = get_mongo_engine()
             if mongo and mongo.db is not None:
+                mongo.db.blacklist.delete_many({"pattern": clean})
+                mongo.db.suppressed.delete_many({"entity": clean})
+                mongo.db.outreach.update_many(
+                    {"$or": [{"recipient": clean}, {"recipient_email": clean}]},
+                    {"$set": {"status": "PENDING_APPROVAL", "unsubscribed": False, "bounce_reason": None}},
+                )
                 mongo.db.leads.update_many(
                     {"primary_email": clean},
                     {"$set": {"unsubscribed": False, "unsubscribed_at": None}}
@@ -294,51 +425,61 @@ class BlacklistManager:
 
         is_pub = is_public_email_domain(domain)
 
-        with self.db.get_connection() as conn:
-            rules = conn.execute("SELECT pattern, reason FROM blacklist_rules").fetchall()
+        rules = None
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.is_live_mongo():
+                rules = [{"pattern": r.get("pattern", ""), "reason": r.get("reason", "")} for r in mongo.db.blacklist.find({})]
+        except Exception:
+            rules = None
 
-            for rule in rules:
-                pat = rule["pattern"].lower()
-                reason = rule["reason"]
+        if rules is None:
+            with self.db.get_connection() as conn:
+                rules = conn.execute("SELECT pattern, reason FROM blacklist_rules").fetchall()
 
-                # 1. Exact full-string match (e.g. stored email 'optout@gmail.com')
-                if pat == clean:
-                    return True, f"Matched blacklist rule (exact): {pat} ({reason})"
+        for rule in rules:
+            pat = rule["pattern"].lower()
+            reason = rule["reason"]
 
-                # 2. If pattern itself is a public root domain and clean is an email on that domain,
-                # NEVER block all users of that public provider!
-                if pat in PUBLIC_EMAIL_DOMAINS and clean != pat:
-                    continue
+            # 1. Exact full-string match (e.g. stored email 'optout@gmail.com')
+            if pat == clean:
+                return True, f"Matched blacklist rule (exact): {pat} ({reason})"
 
-                # 3. For public webmail providers, skip all domain-level checks
-                if is_pub:
-                    # Allow explicit wildcard matching on the full email address only (e.g. *spammer*@gmail.com)
-                    if "*" in pat and fnmatch.fnmatch(clean, pat):
-                        return True, f"Matched wildcard pattern: {pat} ({reason})"
-                    continue
+            # 2. If pattern itself is a public root domain and clean is an email on that domain,
+            # NEVER block all users of that public provider!
+            if pat in PUBLIC_EMAIL_DOMAINS and clean != pat:
+                continue
 
-                # 4. Custom domain matching:
-                # Exact domain match
-                if pat == domain:
-                    return True, f"Matched blacklist rule: {pat} ({reason})"
+            # 3. For public webmail providers, skip all domain-level checks
+            if is_pub:
+                # Allow explicit wildcard matching on the full email address only (e.g. *spammer*@gmail.com)
+                if "*" in pat and fnmatch.fnmatch(clean, pat):
+                    return True, f"Matched wildcard pattern: {pat} ({reason})"
+                continue
 
-                # Subdomain match (e.g. pat='competitor.com' matches 'sub.competitor.com')
-                if domain.endswith(f".{pat}"):
-                    return True, f"Subdomain of blacklisted entity: {pat} ({reason})"
+            # 4. Custom domain matching:
+            # Exact domain match
+            if pat == domain:
+                return True, f"Matched blacklist rule: {pat} ({reason})"
 
-                # Wildcard matching (e.g. '*.gov', '*.mil', '*bank*')
-                if "*" in pat:
-                    if fnmatch.fnmatch(domain, pat):
-                        return True, f"Matched wildcard pattern: {pat} ({reason})"
-                    if fnmatch.fnmatch(clean, pat):
-                        return True, f"Matched wildcard pattern: {pat} ({reason})"
-                    # Also match if pattern is *.gov and domain is something.gov
-                    if pat.startswith("*.") and domain.endswith(pat[1:]):
-                        return True, f"Matched wildcard pattern: {pat} ({reason})"
+            # Subdomain match (e.g. pat='competitor.com' matches 'sub.competitor.com')
+            if domain.endswith(f".{pat}"):
+                return True, f"Subdomain of blacklisted entity: {pat} ({reason})"
 
-                # Dot prefix check (e.g. '.gov')
-                if pat.startswith(".") and domain.endswith(pat):
-                    return True, f"Matched domain suffix: {pat} ({reason})"
+            # Wildcard matching (e.g. '*.gov', '*.mil', '*bank*')
+            if "*" in pat:
+                if fnmatch.fnmatch(domain, pat):
+                    return True, f"Matched wildcard pattern: {pat} ({reason})"
+                if fnmatch.fnmatch(clean, pat):
+                    return True, f"Matched wildcard pattern: {pat} ({reason})"
+                # Also match if pattern is *.gov and domain is something.gov
+                if pat.startswith("*.") and domain.endswith(pat[1:]):
+                    return True, f"Matched wildcard pattern: {pat} ({reason})"
+
+            # Dot prefix check (e.g. '.gov')
+            if pat.startswith(".") and domain.endswith(pat):
+                return True, f"Matched domain suffix: {pat} ({reason})"
 
         return False, None
 

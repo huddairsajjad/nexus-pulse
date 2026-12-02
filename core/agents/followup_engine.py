@@ -48,6 +48,64 @@ class AutonomousFollowupEngine:
         triggered: List[Dict[str, Any]] = []
         suppressed: List[Dict[str, Any]] = []
 
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.is_live_mongo():
+                now_iso = datetime.now(timezone.utc).isoformat()
+                mq: Dict[str, Any] = {"status": "PENDING"}
+                if not force_all_pending:
+                    mq["followup_due_at"] = {"$lte": now_iso}
+                seqs = list(mongo.db.followup_sequences.find(mq))
+                for seq in seqs:
+                    seq_id = seq.get("id") or str(seq.get("_id"))
+                    recipient = seq.get("recipient_email", "")
+                    q_doc = mongo.db.outreach.find_one({"id": seq.get("initial_outreach_id")}) or {}
+                    comp = q_doc.get("company_name") or (recipient.split("@")[-1].capitalize() if "@" in recipient else "")
+                    country = q_doc.get("target_country") or "Germany"
+                    if self.reply_listener.is_blacklisted(recipient):
+                        mongo.db.followup_sequences.update_one({"_id": seq["_id"]}, {"$set": {"status": "TERMINATED"}})
+                        suppressed.append({"recipient": recipient, "reason": "DNC_BLACKLISTED"})
+                        continue
+                    if mongo.db.inbox_replies.find_one({"sender_email": recipient.lower()}, {"_id": 1}):
+                        mongo.db.followup_sequences.update_one({"_id": seq["_id"]}, {"$set": {"status": "TERMINATED"}})
+                        suppressed.append({"recipient": recipient, "reason": "ALREADY_REPLIED"})
+                        continue
+                    copy = generate_followup_copy(recipient, comp)
+                    queue_res = self.gate.queue_outreach(
+                        lead_id=seq.get("lead_id"),
+                        company_name=comp,
+                        recipient=recipient,
+                        country=country,
+                        niche="Commercial Construction",
+                        channel="EMAIL",
+                        custom_subject=copy["subject"],
+                        custom_body=copy["body"],
+                        operator_id=seq.get("operator_id"),
+                        owner_username=seq.get("owner_username"),
+                    )
+                    mongo.db.followup_sequences.update_one(
+                        {"_id": seq["_id"]},
+                        {"$set": {"status": "QUEUED_FOR_APPROVAL", "followup_sent_at": now_iso}, "$inc": {"step_number": 1}},
+                    )
+                    triggered.append({
+                        "sequence_id": seq_id,
+                        "recipient": recipient,
+                        "company_name": comp,
+                        "step_number": int(seq.get("step_number") or 1) + 1,
+                        "queue_id": queue_res["queue_id"],
+                        "status": "QUEUED_IN_APPROVAL_GATE",
+                    })
+                return {
+                    "total_scanned": len(seqs),
+                    "followups_triggered": len(triggered),
+                    "followups_suppressed": len(suppressed),
+                    "triggered_items": triggered,
+                    "suppressed_items": suppressed,
+                }
+        except Exception:
+            pass
+
         query = """
             SELECT f.id, f.lead_id, f.initial_outreach_id, f.recipient_email,
                    f.initial_sent_at, f.followup_due_at, f.step_number,

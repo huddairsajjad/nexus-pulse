@@ -152,7 +152,18 @@ class DynamicConfigManager:
         self.reload()
 
     def reload(self) -> Dict[str, Any]:
-        """Reload configuration from disk, preferring JSON if present, then YAML."""
+        """Reload configuration from MongoDB Atlas first (in live mode), then disk."""
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                doc = mongo.db.system_config.find_one({"key": "dynamic_settings"})
+                if doc and isinstance(doc.get("value"), dict):
+                    self._config = dict(doc["value"])
+                    return self._config
+        except Exception:
+            pass
+
         if JSON_PATH.exists():
             try:
                 with open(JSON_PATH, "r", encoding="utf-8") as f:
@@ -218,7 +229,21 @@ class DynamicConfigManager:
         self.save_all()
 
     def save_all(self) -> None:
-        """Persist config to both settings.json and settings.yaml simultaneously."""
+        """Persist config to MongoDB Atlas (primary) and local files in non-live mode."""
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                mongo.db.system_config.update_one(
+                    {"key": "dynamic_settings"},
+                    {"$set": {"key": "dynamic_settings", "value": dict(self._config)}},
+                    upsert=True,
+                )
+                if mongo.is_live_mongo():
+                    return
+        except Exception:
+            pass
+
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         # Write JSON
         with open(JSON_PATH, "w", encoding="utf-8") as f:

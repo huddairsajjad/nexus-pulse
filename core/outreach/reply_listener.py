@@ -1280,38 +1280,43 @@ class IMAPReplyListener:
                                     #    Skip ONLY if this exact message was already processed for THIS owner/tenant
                                     if raw_message_id:
                                         _already_seen = False
-                                        with self.db.get_connection() as dedup_conn:
-                                            if mb_owner or op_id:
-                                                _sq_seen = dedup_conn.execute(
-                                                    "SELECT id FROM inbox_replies WHERE message_id = ? AND (lower(owner_username) = ? OR operator_id = ?) LIMIT 1",
-                                                    (raw_message_id, mb_owner, op_id)
-                                                ).fetchone()
-                                            else:
-                                                _sq_seen = dedup_conn.execute(
-                                                    "SELECT id FROM inbox_replies WHERE message_id = ? LIMIT 1",
-                                                    (raw_message_id,)
-                                                ).fetchone()
-                                            if _sq_seen:
-                                                _already_seen = True
-                                        if not _already_seen:
+                                        _mdb_dd = None
+                                        try:
+                                            from database.mongo_engine import get_mongo_engine as _mge_dd
+                                            _mdb_dd = _mge_dd()
+                                        except Exception:
+                                            _mdb_dd = None
+                                        _live_mongo_dd = bool(_mdb_dd and _mdb_dd.is_live_mongo())
+                                        if _mdb_dd and _mdb_dd.db is not None:
                                             try:
-                                                from database.mongo_engine import get_mongo_engine as _mge_dd
-                                                _mdb_dd = _mge_dd()
-                                                if _mdb_dd and _mdb_dd.db is not None:
-                                                    _dd_q: Dict[str, Any] = {
-                                                        "$or": [
-                                                            {"message_id": raw_message_id},
-                                                            {"thread_history.message_id": raw_message_id},
-                                                        ]
-                                                    }
-                                                    _dd_tf = _mdb_dd._build_tenant_filter(owner_username=mb_owner, operator_id=op_id, tenant_id=mb_tid)
-                                                    if _dd_tf:
-                                                        _dd_q = {"$and": [_dd_q, _dd_tf]}
-                                                    _mg_seen = _mdb_dd.db.inbox_replies.find_one(_dd_q, {"_id": 1})
-                                                    if _mg_seen:
-                                                        _already_seen = True
+                                                _dd_q: Dict[str, Any] = {
+                                                    "$or": [
+                                                        {"message_id": raw_message_id},
+                                                        {"thread_history.message_id": raw_message_id},
+                                                    ]
+                                                }
+                                                _dd_tf = _mdb_dd._build_tenant_filter(owner_username=mb_owner, operator_id=op_id, tenant_id=mb_tid)
+                                                if _dd_tf:
+                                                    _dd_q = {"$and": [_dd_q, _dd_tf]}
+                                                _mg_seen = _mdb_dd.db.inbox_replies.find_one(_dd_q, {"_id": 1})
+                                                if _mg_seen:
+                                                    _already_seen = True
                                             except Exception:
                                                 pass
+                                        if not _already_seen and not _live_mongo_dd:
+                                            with self.db.get_connection() as dedup_conn:
+                                                if mb_owner or op_id:
+                                                    _sq_seen = dedup_conn.execute(
+                                                        "SELECT id FROM inbox_replies WHERE message_id = ? AND (lower(owner_username) = ? OR operator_id = ?) LIMIT 1",
+                                                        (raw_message_id, mb_owner, op_id)
+                                                    ).fetchone()
+                                                else:
+                                                    _sq_seen = dedup_conn.execute(
+                                                        "SELECT id FROM inbox_replies WHERE message_id = ? LIMIT 1",
+                                                        (raw_message_id,)
+                                                    ).fetchone()
+                                                if _sq_seen:
+                                                    _already_seen = True
                                         if _already_seen:
                                             continue
 
