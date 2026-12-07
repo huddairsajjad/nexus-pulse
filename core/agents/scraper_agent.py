@@ -401,7 +401,9 @@ class SearchDiscoveryAgent:
         if not query:
             return ""
         q = str(query)
-        # Strip operators like site:..., inurl:..., intitle:..., filetype:..., mailto:...
+        # Keep target domain token for thebluebook.com / linkedin.com even in simple mode
+        q = re.sub(r'\bsite:(https?://)?(thebluebook\.com|linkedin\.com)\S*', r' \2 ', q, flags=re.IGNORECASE)
+        # Strip other operators like site:..., inurl:..., intitle:..., filetype:..., mailto:...
         q = re.sub(r'(?:^|\s)[+-]?(?:site|inurl|intitle|filetype|mailto):[^\s\)]+', ' ', q, flags=re.IGNORECASE)
         q = re.sub(r'\b(?:site|inurl|intitle|filetype|mailto):[^\s\)]+', '', q, flags=re.IGNORECASE)
         # Strip standalone "mailto:"
@@ -460,10 +462,11 @@ class SearchDiscoveryAgent:
     # URL cleaning & validation helpers
     # ------------------------------------------------------------------
     @classmethod
-    def clean_candidate_url(cls, raw_url: str) -> Optional[str]:
-        """Validates, unpacks, and normalises a raw search result URL."""
+    def clean_candidate_url(cls, raw_url: str, workspace_mode: str = "google") -> Optional[str]:
+        """Validates, unpacks, and normalises a raw search result URL for the target workspace_mode."""
         if not raw_url:
             return None
+        mode = (workspace_mode or "google").strip().lower()
 
         # DuckDuckGo redirect /uddg=
         if "uddg=" in raw_url:
@@ -499,7 +502,26 @@ class SearchDiscoveryAgent:
 
         parsed = urlparse(raw_url)
         domain = parsed.netloc.lower().replace("www.", "").split(":")[0]
-        if not domain or any(d in domain for d in DISCARD_DOMAINS):
+        if not domain:
+            return None
+
+        # Mode-specific URL handling: preserve full profile/company URLs for Bluebook and LinkedIn
+        if mode == "bluebook":
+            if "thebluebook.com" not in domain:
+                return None
+            clean_path = parsed.path or ""
+            query_str = f"?{parsed.query}" if parsed.query else ""
+            return f"{parsed.scheme}://{parsed.netloc}{clean_path}{query_str}"
+
+        if mode == "linkedin":
+            if "linkedin.com" not in domain:
+                return None
+            clean_path = (parsed.path or "").rstrip("/")
+            if "/in/" not in clean_path.lower() and "/company/" not in clean_path.lower():
+                return None
+            return f"{parsed.scheme}://{parsed.netloc}{clean_path}"
+
+        if any(d in domain for d in DISCARD_DOMAINS):
             return None
 
         # Filter out placeholder seed domains (like example-contractor.de)
@@ -681,6 +703,7 @@ class SearchDiscoveryAgent:
             "hl": hl,
             "num": num,
             "page": page,
+            "start": max(0, (page - 1) * num),
         }
         logger.info(f"[SERPER:SEARCH] Requesting: '{effective_query}' (page={page}, gl={gl}, hl={hl}, mode={self.query_mode})")
         try:
@@ -754,6 +777,45 @@ class SearchDiscoveryAgent:
     # ------------------------------------------------------------------
     # Main Discovery Entry Point: Fast Serper Places & Search Pipeline
     # ------------------------------------------------------------------
+    @staticmethod
+    def build_bluebook_queries(niche: str, city: str, state: str) -> List[str]:
+        """Builds US-focused Serper queries targeting site:thebluebook.com."""
+        n = (niche or "Commercial Construction").strip()
+        c = (city or "").strip()
+        s = (state or "").strip()
+        loc = " ".join(p for p in (c, s) if p).strip() or "United States"
+        queries = [
+            f"site:thebluebook.com {n} {c} {s}".strip(),
+            f"site:thebluebook.com {n} contractors {s}".strip(),
+            f"site:thebluebook.com {n} subcontractors {loc}".strip(),
+            f"site:thebluebook.com {n} {loc} phone email".strip(),
+            f"thebluebook.com {n} {c} {s} contractors".strip(),
+            f"site:thebluebook.com {n} suppliers {loc}".strip(),
+            f"site:thebluebook.com construction {n} {s}".strip(),
+        ]
+        return [q for i, q in enumerate(queries) if q and q not in queries[:i]]
+
+    @staticmethod
+    def build_linkedin_queries(target_type: str, job_title: str, niche: str, location: str) -> List[str]:
+        """Builds B2B Serper queries targeting site:linkedin.com/in or site:linkedin.com/company."""
+        t = (target_type or "company").strip().lower()
+        site_prefix = "site:linkedin.com/in" if t == "people" else "site:linkedin.com/company"
+        role = (job_title or "").strip()
+        ind = (niche or "").strip()
+        loc = (location or "").strip()
+        queries = [
+            f"{site_prefix} {role} {ind} {loc}".strip(),
+            f"{site_prefix} {ind} {loc} email".strip(),
+            f"{site_prefix} {role} {ind} {loc} contact".strip(),
+            f"{site_prefix} {ind} {loc}".strip(),
+            f"{site_prefix} {role} {loc} {ind}".strip(),
+        ]
+        if t == "people":
+            queries.append(f"site:linkedin.com/in {role} {ind} {loc} gmail OR company".strip())
+        else:
+            queries.append(f"site:linkedin.com/company {ind} contractors {loc}".strip())
+        return [" ".join(q.split()) for i, q in enumerate(queries) if q and q not in queries[:i]]
+
     async def discover_candidate_urls(
         self,
         queries: Optional[List[Any]] = None,
@@ -763,11 +825,15 @@ class SearchDiscoveryAgent:
         niche: str = "Commercial Construction",
         excluded_domains: Optional[Set[str]] = None,
         is_cancelled: Optional[Any] = None,
+        workspace_mode: str = "google",
+        state: str = "",
+        linkedin_target_type: str = "company",
+        job_title: str = "",
     ) -> List[str]:
         """
-        Runs high-speed domain discovery via Serper.dev Places and Search APIs.
-        Expands queries and pagination until the candidate domain requirement is met.
-        Strictly enforces cancellation checks to halt immediately on cancel.
+        Runs high-speed domain/profile discovery via Serper.dev Places and Search APIs
+        across workspace_mode ('google', 'bluebook', 'linkedin').
+        Expands queries and pagination (FIX-SCRAPE40) until target candidate count is met.
         """
         if is_cancelled and is_cancelled():
             logger.info("[SERPER:DISCOVERY] Cancellation signal observed before start — aborting.")
@@ -776,43 +842,59 @@ class SearchDiscoveryAgent:
         # Validate that SERPER_API_KEY is present; raises explicit MissingSerperApiKeyError if missing
         self.check_api_key()
 
+        mode = (workspace_mode or "google").strip().lower()
         discovered_urls: List[str] = []
         seen_domains: Set[str] = set()
+        seen_urls_norm: Set[str] = set()
         excluded: Set[str] = {d.strip().lower() for d in (excluded_domains or set()) if d}
 
-        # Dynamic domain quota & pagination scaling for arbitrary counts 1 to 100+
+        # Dynamic domain quota & pagination scaling for arbitrary counts 1 to 100 (FIX-SCRAPE40)
         if limit <= 5:
-            needed_domains = max(limit * 3, 5)
-            max_pages = 2
+            needed_domains = max(5, limit * 3)
+            max_pages = 3
         elif limit <= 25:
-            needed_domains = max(limit * 3, 20)
-            max_pages = 4
+            needed_domains = max(limit * 4, 30)
+            max_pages = 5
         elif limit <= 50:
-            needed_domains = max(limit * 3, 50)
-            max_pages = 6
-        else:
-            needed_domains = max(limit * 3, 100)
+            needed_domains = max(limit * 4, 80)
             max_pages = 8
+        else:
+            needed_domains = max(limit * 4, 150)
+            max_pages = 10
 
-        def _register_candidate(raw_url: str, title: str = "", phone: str = "", address: str = "", source: str = "") -> bool:
+        def _register_candidate(raw_url: str, title: str = "", phone: str = "", address: str = "", source: str = "", snippet: str = "") -> bool:
             if not raw_url:
                 return False
-            clean_u = self.clean_candidate_url(raw_url)
+            clean_u = self.clean_candidate_url(raw_url, workspace_mode=mode)
             if not clean_u:
                 return False
+            u_low = clean_u.lower().rstrip("/")
             dom = urlparse(clean_u).netloc.replace("www.", "").lower().split(":")[0]
-            if not dom or dom in excluded or dom in seen_domains:
+            if not dom:
                 return False
-            seen_domains.add(dom)
+            # For directory/social modes, dedup by full URL; for google mode, dedup by domain
+            if mode in ("bluebook", "linkedin"):
+                if u_low in seen_urls_norm or u_low in excluded:
+                    return False
+                seen_urls_norm.add(u_low)
+            else:
+                if dom in excluded or dom in seen_domains:
+                    return False
+                seen_domains.add(dom)
             discovered_urls.append(clean_u)
-            self.discovered_metadata[dom] = {
+            meta = {
                 "url": clean_u,
                 "title": title.strip() if title else "",
                 "phone": phone.strip() if phone else "",
                 "address": address.strip() if address else "",
-                "source": source
+                "snippet": snippet.strip() if snippet else "",
+                "source": source,
+                "workspace_mode": mode,
             }
-            logger.info(f"[SERPER:DISCOVERY] ✓ Accepted [{source}] {clean_u} ({dom})")
+            self.discovered_metadata[u_low] = meta
+            if mode == "google":
+                self.discovered_metadata[dom] = meta
+            logger.info(f"[SERPER:DISCOVERY:{mode.upper()}] ✓ Accepted [{source}] {clean_u}")
             return True
 
         logger.info(
@@ -832,59 +914,60 @@ class SearchDiscoveryAgent:
             follow_redirects=True,
             verify=False,
         ) as client:
-            # 1. Serper Places API: Real local commercial businesses
-            if is_constr:
-                places_queries = [
-                    f"{niche} in {city} {country}",
-                    f"{niche} companies in {city}",
-                    f"{niche} contractors in {city}",
-                    f"{niche} firms in {city}",
-                ]
-            else:
-                places_queries = [
-                    f"{niche} in {city} {country}",
-                    f"{niche} companies in {city}",
-                    f"{niche} services in {city}",
-                    f"{niche} firms in {city}",
-                ]
-            if needed_domains > 25:
-                places_queries.extend([
-                    f"{niche} specialists in {city}",
-                    f"commercial {niche} in {city}",
-                    f"{niche} suppliers in {city}",
-                    f"best {niche} in {city}",
-                ])
+            # 1. Serper Places API: Real local commercial businesses (Google Web mode only)
+            if mode == "google":
+                if is_constr:
+                    places_queries = [
+                        f"{niche} in {city} {country}",
+                        f"{niche} companies in {city}",
+                        f"{niche} contractors in {city}",
+                        f"{niche} firms in {city}",
+                    ]
+                else:
+                    places_queries = [
+                        f"{niche} in {city} {country}",
+                        f"{niche} companies in {city}",
+                        f"{niche} services in {city}",
+                        f"{niche} firms in {city}",
+                    ]
+                if needed_domains > 25:
+                    places_queries.extend([
+                        f"{niche} specialists in {city}",
+                        f"commercial {niche} in {city}",
+                        f"{niche} suppliers in {city}",
+                        f"best {niche} in {city}",
+                    ])
 
-            for pq in places_queries:
-                if is_cancelled and is_cancelled():
-                    logger.info("[SERPER:DISCOVERY] Cancellation observed during places discovery.")
-                    break
-                if len(discovered_urls) >= needed_domains:
-                    break
-                pq_norm = (gl_key, pq.strip().lower())
-                if pq_norm in self._executed_places_queries:
-                    continue
-                self._executed_places_queries.add(pq_norm)
-                try:
-                    places = await self.query_serper_places(pq, country, client, is_cancelled=is_cancelled)
-                    for pl in places:
-                        w = pl.get("website")
-                        if w:
-                            _register_candidate(
-                                w,
-                                title=pl.get("title", ""),
-                                phone=pl.get("phoneNumber", ""),
-                                address=pl.get("address", ""),
-                                source="serper_places"
-                            )
-                            if len(discovered_urls) >= needed_domains:
-                                break
-                except SerperAPIError:
-                    raise
-                except Exception as ex:
-                    logger.warning(f"[SERPER:DISCOVERY] Places query '{pq}' warning: {ex}")
+                for pq in places_queries:
+                    if is_cancelled and is_cancelled():
+                        logger.info("[SERPER:DISCOVERY] Cancellation observed during places discovery.")
+                        break
+                    if len(discovered_urls) >= needed_domains:
+                        break
+                    pq_norm = (gl_key, pq.strip().lower())
+                    if pq_norm in self._executed_places_queries:
+                        continue
+                    self._executed_places_queries.add(pq_norm)
+                    try:
+                        places = await self.query_serper_places(pq, country, client, is_cancelled=is_cancelled)
+                        for pl in places:
+                            w = pl.get("website")
+                            if w:
+                                _register_candidate(
+                                    w,
+                                    title=pl.get("title", ""),
+                                    phone=pl.get("phoneNumber", ""),
+                                    address=pl.get("address", ""),
+                                    source="serper_places"
+                                )
+                                if len(discovered_urls) >= needed_domains:
+                                    break
+                    except SerperAPIError:
+                        raise
+                    except Exception as ex:
+                        logger.warning(f"[SERPER:DISCOVERY] Places query '{pq}' warning: {ex}")
 
-            # 2. Serper Search API: Multi-page organic search
+            # 2. Serper Search API: Multi-page organic search (all modes)
             search_query_list: List[str] = []
             if queries:
                 for q in queries:
@@ -893,7 +976,13 @@ class SearchDiscoveryAgent:
                     if q_str and q_str not in search_query_list:
                         search_query_list.append(q_str)
 
-            built_queries = self.build_query_variations(niche, city, country)
+            if mode == "bluebook":
+                built_queries = self.build_bluebook_queries(niche, city, state or country)
+            elif mode == "linkedin":
+                loc_str = ", ".join(p for p in (city, country) if p and p.lower() != "global").strip() or country
+                built_queries = self.build_linkedin_queries(linkedin_target_type, job_title, niche, loc_str)
+            else:
+                built_queries = self.build_query_variations(niche, city, country)
             for bq in built_queries:
                 if bq not in search_query_list:
                     search_query_list.append(bq)
@@ -910,7 +999,7 @@ class SearchDiscoveryAgent:
                         break
                     if len(discovered_urls) >= needed_domains:
                         break
-                    sq_norm = (gl_key, sq.strip().lower(), page)
+                    sq_norm = (mode, gl_key, sq.strip().lower(), page)
                     if sq_norm in self._executed_search_pages:
                         continue
                     self._executed_search_pages.add(sq_norm)
@@ -928,7 +1017,8 @@ class SearchDiscoveryAgent:
                                     title=item.get("title", ""),
                                     phone=item.get("phone", ""),
                                     address=item.get("address", ""),
-                                    source=item.get("source", "serper_organic")
+                                    source=item.get("source", f"serper_{mode}"),
+                                    snippet=item.get("snippet", ""),
                                 )
                                 if len(discovered_urls) >= needed_domains:
                                     break
@@ -1313,14 +1403,24 @@ class DeepScraperAgent:
         if not company_name or len(company_name) <= 2 or company_name.upper().strip() in {"AI", "IT", "HR", "PR", "HQ", "CO", "IO", "APP", "DEV", "TECH"}:
             company_name = LeadValidationFilter.clean_company_name(company_name, domain)
 
-        # Extract phone numbers from tel: links
+        # Extract phone numbers from tel: links first, then text fallback
         phones: Set[str] = set()
         for a_tag in soup.find_all("a", href=True):
             href = a_tag["href"].strip()
             if href.lower().startswith("tel:"):
                 phone_num = href[4:].strip()
-                if len(phone_num) >= 7:
+                digits_only = re.sub(r'\D', '', phone_num)
+                if 7 <= len(digits_only) <= 15:
                     phones.add(phone_num)
+        if not phones:
+            # Scan labeled or formatted phone numbers in page text (e.g. (312) 555-0192, +44 20 7946 0958)
+            for pm in re.findall(r'(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3}[\s.-])\d{3,4}[\s.-]\d{4}\b', raw_text):
+                cand = pm.strip()
+                digits_only = re.sub(r'\D', '', cand)
+                if 7 <= len(digits_only) <= 15 and not re.match(r'^(19|20)\d{2}[-/]', cand):
+                    phones.add(cand)
+                    if len(phones) >= 3:
+                        break
 
         tech_stack = TechStackDetector.detect(raw_text, headers)
 
@@ -1620,3 +1720,268 @@ class DeepScraperAgent:
                 exc_info=False,
             )
             return None
+
+    async def scrape_mode_candidate(
+        self,
+        url: str,
+        workspace_mode: str = "google",
+        discovery_agent: Optional[SearchDiscoveryAgent] = None,
+        country: str = "United States",
+        city: str = "",
+        niche: str = "Commercial Construction",
+        is_cancelled: Optional[Any] = None,
+        known_metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Lead]:
+        """
+        Mode-aware candidate scraper supporting:
+          - 'google': Standard company website DeepScraperAgent crawl (preserves existing logic).
+          - 'bluebook': Crawls The Bluebook profile URL + external official contractor website for 4 fields.
+          - 'linkedin': Resolves B2B company website / snippet contacts from Serper metadata + crawls website.
+        """
+        mode = (workspace_mode or "google").strip().lower()
+        if mode == "google":
+            lead = await self.scrape_url(
+                url=url, country=country, city=city, niche=niche,
+                is_cancelled=is_cancelled, known_metadata=known_metadata,
+            )
+            if lead:
+                lead.workspace_mode = "google"
+            return lead
+
+        if mode == "bluebook":
+            return await self._scrape_bluebook_candidate(
+                url=url, country=country, city=city, niche=niche,
+                is_cancelled=is_cancelled, known_metadata=known_metadata,
+            )
+
+        if mode == "linkedin":
+            return await self._scrape_linkedin_candidate(
+                url=url, discovery_agent=discovery_agent, country=country, city=city, niche=niche,
+                is_cancelled=is_cancelled, known_metadata=known_metadata,
+            )
+
+        return None
+
+    async def _scrape_bluebook_candidate(
+        self,
+        url: str,
+        country: str = "United States",
+        city: str = "",
+        niche: str = "Commercial Construction",
+        is_cancelled: Optional[Any] = None,
+        known_metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Lead]:
+        """Extracts Company Name, Phone, Website URL, and Emails from a Bluebook listing or linked site."""
+        if is_cancelled and is_cancelled():
+            return None
+        meta = known_metadata or {}
+        meta_title = (meta.get("title") or "").split("|")[0].split("- The Blue Book")[0].strip()
+        meta_phone = (meta.get("phone") or "").strip()
+        meta_snippet = (meta.get("snippet") or "").strip()
+
+        req_timeout = httpx.Timeout(connect=4.0, read=6.0, write=5.0, pool=5.0)
+        ext_website = ""
+        emails_found: Set[str] = set()
+        phones: List[str] = [meta_phone] if meta_phone else []
+
+        try:
+            async with httpx.AsyncClient(headers=_rotated_headers(), timeout=req_timeout, follow_redirects=True, verify=False) as client:
+                resp = await client.get(url)
+                if resp.status_code < 400:
+                    soup = BeautifulSoup(resp.text, "html.parser")
+                    raw_text = soup.get_text(" ", strip=True)
+                    h1 = soup.find("h1")
+                    if h1 and h1.get_text(strip=True):
+                        meta_title = h1.get_text(strip=True)[:120]
+                    for a in soup.find_all("a", href=True):
+                        href = a["href"].strip()
+                        if href.lower().startswith("mailto:"):
+                            em = self._clean_extracted_email(href[7:].split("?")[0].strip())
+                            if em and not self._is_junk_email(em):
+                                emails_found.add(em)
+                        elif href.lower().startswith("tel:"):
+                            ph = href[4:].strip()
+                            if ph and len(re.sub(r"\D", "", ph)) >= 7 and ph not in phones:
+                                phones.append(ph)
+                        elif href.startswith("http") and "thebluebook.com" not in href.lower():
+                            cand_u = SearchDiscoveryAgent.clean_candidate_url(href, workspace_mode="google")
+                            if cand_u and not ext_website:
+                                ext_website = cand_u
+                    for m in EMAIL_REGEX.findall(raw_text):
+                        em = self._clean_extracted_email(m)
+                        if em and not self._is_junk_email(em):
+                            emails_found.add(em)
+                    for pm in re.findall(r'(?:\+1[\s.-]?)?(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}\b', raw_text):
+                        if pm.strip() not in phones:
+                            phones.append(pm.strip())
+                            if len(phones) >= 2:
+                                break
+        except Exception as ex:
+            logger.debug(f"[BLUEBOOK] Profile fetch failed for {url}: {ex}")
+
+        # Scan snippet as fallback
+        for m in EMAIL_REGEX.findall(meta_snippet):
+            em = self._clean_extracted_email(m)
+            if em and not self._is_junk_email(em):
+                emails_found.add(em)
+
+        # Follow official company website to extract/enrich emails & phones
+        if ext_website:
+            site_lead = await self.scrape_url(
+                url=ext_website, country=country, city=city, niche=niche,
+                is_cancelled=is_cancelled,
+                known_metadata={"title": meta_title, "phone": phones[0] if phones else ""},
+            )
+            if site_lead:
+                site_lead.workspace_mode = "bluebook"
+                for p in phones:
+                    if p and p not in site_lead.phone_numbers:
+                        site_lead.phone_numbers.append(p)
+                if not site_lead.phone_numbers:
+                    site_lead.phone_numbers = []
+                if meta_title and (not site_lead.company_name or len(site_lead.company_name) <= 3):
+                    site_lead.company_name = meta_title
+                return site_lead
+
+        if not emails_found:
+            return None
+
+        valid_emails = []
+        for raw_em in emails_found:
+            em_dom = raw_em.split("@")[-1] if "@" in raw_em else "thebluebook.com"
+            ok, cl_em, _ = LeadValidationFilter.sanitize_and_validate_email(raw_em, em_dom)
+            if ok and cl_em:
+                valid_emails.append(cl_em)
+        if not valid_emails:
+            return None
+
+        ranked = PriorityEmailFinder.rank_emails(valid_emails, page_source=url)
+        prim = PriorityEmailFinder.pick_primary_email(ranked) or ranked[0]
+        target_site = ext_website or url
+        target_dom = urlparse(target_site).netloc.replace("www.", "").lower()
+        return Lead(
+            company_name=meta_title or LeadValidationFilter.extract_brand_name_from_domain(target_dom),
+            domain=target_dom,
+            website_url=target_site,
+            target_country=country or "United States",
+            target_city=city or "",
+            industry_niche=niche,
+            primary_email=prim.email,
+            primary_email_tier=prim.tier,
+            priority_score=max(65, prim.priority_score),
+            all_emails=ranked[:4],
+            phone_numbers=[p for p in phones if p],
+            workspace_mode="bluebook",
+            quality_tag="TIER-1-ESTIMATING",
+        )
+
+    async def _scrape_linkedin_candidate(
+        self,
+        url: str,
+        discovery_agent: Optional[SearchDiscoveryAgent] = None,
+        country: str = "United States",
+        city: str = "",
+        niche: str = "",
+        is_cancelled: Optional[Any] = None,
+        known_metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Lead]:
+        """Resolves B2B emails, phones, Company Name, and Website URL from LinkedIn search metadata + company website."""
+        if is_cancelled and is_cancelled():
+            return None
+        meta = known_metadata or {}
+        raw_title = (meta.get("title") or "").strip()
+        snippet = (meta.get("snippet") or "").strip()
+        combined_text = f"{raw_title} {snippet}"
+
+        # Parse Company Name from LinkedIn SERP title:
+        # e.g. "Acme Builders | LinkedIn" or "Jane Doe - VP Operations - Acme Builders | LinkedIn"
+        clean_t = re.sub(r'\s*\|\s*LinkedIn.*$', '', raw_title, flags=re.IGNORECASE).strip()
+        parts = [p.strip() for p in re.split(r'\s+[-–—]\s+', clean_t) if p.strip()]
+        if "/company/" in url.lower():
+            company_name = parts[0] if parts else clean_t
+        else:
+            company_name = parts[-1] if len(parts) >= 2 else (parts[0] if parts else "")
+
+        phones: List[str] = []
+        if meta.get("phone"):
+            phones.append(meta["phone"].strip())
+        for pm in re.findall(r'(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3}[\s.-])\d{3,4}[\s.-]\d{4}\b', combined_text):
+            if pm.strip() not in phones:
+                phones.append(pm.strip())
+
+        # Check direct email in Serper snippet
+        snippet_emails: List[str] = []
+        for m in EMAIL_REGEX.findall(combined_text):
+            em = self._clean_extracted_email(m)
+            if em and not self._is_junk_email(em):
+                snippet_emails.append(em)
+
+        # Resolve company official domain via Serper Search if company name identified
+        company_site = ""
+        if discovery_agent and company_name and len(company_name) >= 3:
+            try:
+                async with httpx.AsyncClient(headers=_rotated_headers(), timeout=5.0, follow_redirects=True, verify=False) as client:
+                    q = f"{company_name} {city} official website".strip()
+                    res_items = await discovery_agent.query_serper_search(q, country or "United States", page=1, client=client, num=5, is_cancelled=is_cancelled)
+                    for it in res_items:
+                        c_url = SearchDiscoveryAgent.clean_candidate_url(it.get("link", ""), workspace_mode="google")
+                        if c_url:
+                            company_site = c_url
+                            break
+            except Exception as ex:
+                logger.debug(f"[LINKEDIN] Domain lookup warning for '{company_name}': {ex}")
+
+        if company_site:
+            site_lead = await self.scrape_url(
+                url=company_site, country=country, city=city, niche=niche,
+                is_cancelled=is_cancelled,
+                known_metadata={"title": company_name, "phone": phones[0] if phones else ""},
+            )
+            if site_lead:
+                site_lead.workspace_mode = "linkedin"
+                site_lead.metadata["linkedin_url"] = url
+                for p in phones:
+                    if p and p not in site_lead.phone_numbers:
+                        site_lead.phone_numbers.append(p)
+                if snippet_emails:
+                    existing_em = {e.email.lower() for e in site_lead.all_emails}
+                    for se in snippet_emails:
+                        if se.lower() not in existing_em:
+                            ranked_se = PriorityEmailFinder.rank_emails([se], page_source=url)
+                            if ranked_se:
+                                site_lead.all_emails.insert(0, ranked_se[0])
+                                site_lead.primary_email = ranked_se[0].email
+                                site_lead.primary_email_tier = ranked_se[0].tier
+                return site_lead
+
+        if not snippet_emails:
+            return None
+
+        valid_em = []
+        for se in snippet_emails:
+            dom = se.split("@")[-1]
+            ok, cl, _ = LeadValidationFilter.sanitize_and_validate_email(se, dom)
+            if ok and cl:
+                valid_em.append(cl)
+        if not valid_em:
+            return None
+
+        ranked = PriorityEmailFinder.rank_emails(valid_em, page_source=url)
+        prim = PriorityEmailFinder.pick_primary_email(ranked) or ranked[0]
+        dom_fallback = prim.email.split("@")[-1]
+        return Lead(
+            company_name=company_name or LeadValidationFilter.extract_brand_name_from_domain(dom_fallback),
+            domain=dom_fallback,
+            website_url=url,
+            target_country=country or "United States",
+            target_city=city or "",
+            industry_niche=niche or "B2B",
+            primary_email=prim.email,
+            primary_email_tier=prim.tier,
+            priority_score=max(65, prim.priority_score),
+            all_emails=ranked[:4],
+            phone_numbers=phones,
+            workspace_mode="linkedin",
+            quality_tag=prim.tier.value.replace("_", "-"),
+            metadata={"linkedin_url": url},
+        )

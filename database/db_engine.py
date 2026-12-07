@@ -253,7 +253,13 @@ class DatabaseEngine:
                 ("trial_expires_at", "TEXT"),
                 ("subscription_status", "TEXT DEFAULT 'none'"),
                 ("subscription_plan", "TEXT DEFAULT ''"),
-                ("subscription_expires_at", "TEXT")
+                ("subscription_expires_at", "TEXT"),
+                ("bluebook_access", "INTEGER NOT NULL DEFAULT 0"),
+                ("linkedin_access", "INTEGER NOT NULL DEFAULT 0"),
+                ("default_mode", "TEXT DEFAULT 'google'"),
+                ("daily_scrapes_today", "INTEGER NOT NULL DEFAULT 0"),
+                ("daily_sends_today", "INTEGER NOT NULL DEFAULT 0"),
+                ("usage_reset_date", "TEXT DEFAULT ''")
             ]
             for col_name, col_def in migrations:
                 if col_name not in existing_user_cols:
@@ -275,6 +281,8 @@ class DatabaseEngine:
                 conn.execute("ALTER TABLE vault_leads ADD COLUMN unsubscribed INTEGER NOT NULL DEFAULT 0;")
             if "owner_username" not in existing_vl_cols:
                 conn.execute("ALTER TABLE vault_leads ADD COLUMN owner_username TEXT DEFAULT '';")
+            if "workspace_mode" not in existing_vl_cols:
+                conn.execute("ALTER TABLE vault_leads ADD COLUMN workspace_mode TEXT DEFAULT 'google';")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_vault_operator ON vault_leads(operator_id);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_vault_owner ON vault_leads(owner_username);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_vault_tenant ON vault_leads(tenant_id);")
@@ -326,7 +334,10 @@ class DatabaseEngine:
                 ("replied_at", "TIMESTAMP"),
                 ("reply_snippet", "TEXT"),
                 ("dispatched_at", "TIMESTAMP"),
-                ("industry_niche", "TEXT DEFAULT 'Commercial Construction'")
+                ("industry_niche", "TEXT DEFAULT 'Commercial Construction'"),
+                ("workspace_mode", "TEXT DEFAULT 'google'"),
+                ("website_url", "TEXT DEFAULT ''"),
+                ("phone_number", "TEXT DEFAULT 'N/A'")
             ]
             for col_name, col_def in oq_migrations:
                 if col_name not in existing_oq_cols:
@@ -384,7 +395,9 @@ class DatabaseEngine:
                 ("imap_port", "INTEGER DEFAULT 993"),
                 ("imap_username", "TEXT DEFAULT ''"),
                 ("imap_password", "TEXT DEFAULT ''"),
-                ("webhook_url", "TEXT DEFAULT ''")
+                ("webhook_url", "TEXT DEFAULT ''"),
+                ("provider", "TEXT DEFAULT 'google'"),
+                ("workspace_mode", "TEXT DEFAULT 'google'")
             ]
             for col_name, col_def in mb_migrations:
                 if col_name not in existing_mb_cols:
@@ -459,6 +472,8 @@ class DatabaseEngine:
                 conn.execute("ALTER TABLE inbox_replies ADD COLUMN owner_username TEXT DEFAULT '';")
             if "message_id" not in existing_rep_cols:
                 conn.execute("ALTER TABLE inbox_replies ADD COLUMN message_id TEXT;")
+            if "workspace_mode" not in existing_rep_cols:
+                conn.execute("ALTER TABLE inbox_replies ADD COLUMN workspace_mode TEXT DEFAULT 'google';")
 
             try:
                 conn.execute("UPDATE inbox_replies SET owner_username = (SELECT username FROM users WHERE users.id = inbox_replies.operator_id) WHERE (owner_username IS NULL OR owner_username = '') AND operator_id IS NOT NULL;")
@@ -549,6 +564,8 @@ class DatabaseEngine:
                 conn.execute("ALTER TABLE service_templates ADD COLUMN owner_username TEXT DEFAULT '';")
             if "tenant_id" not in existing_tpl_cols:
                 conn.execute("ALTER TABLE service_templates ADD COLUMN tenant_id TEXT DEFAULT '';")
+            if "workspace_mode" not in existing_tpl_cols:
+                conn.execute("ALTER TABLE service_templates ADD COLUMN workspace_mode TEXT DEFAULT 'google';")
             try:
                 conn.execute("UPDATE service_templates SET owner_username = (SELECT username FROM users WHERE users.id = service_templates.operator_id) WHERE (owner_username IS NULL OR owner_username = '') AND operator_id IS NOT NULL;")
                 conn.execute("UPDATE service_templates SET tenant_id = COALESCE(NULLIF(operator_id, ''), NULLIF(owner_username, '')) WHERE (tenant_id IS NULL OR tenant_id = '');")

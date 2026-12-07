@@ -431,5 +431,303 @@ class TestAuditFixesAndIsolation(unittest.TestCase):
         self.assertEqual(rendered["body"].lower().count("reply"), 1)
 
 
+class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
+    """
+    End-to-End verification for:
+    - Complete 3-mode isolation ('google', 'bluebook', 'linkedin')
+    - Default 2-day trial on Google Web, trial expiry dashboard lock (HTTP 403), Admin plan renewal unlock
+    - Admin Bluebook/LinkedIn access toggles & operator mode lock (HTTP 403 -> 200)
+    - FIX-QUOTA persisted daily scrape & send quotas
+    - Multi-provider Inbox Rotator (Google/Gmail, Microsoft 365, Custom SMTP) + fallback host resolution
+    - Spintax resolution ({Hi|Hello}) + DNS health check + 4-field Lead extraction ('N/A' phone)
+    - Live .xlsx export scoped strictly by active workspace_mode
+    - FIX-SCRAPE40 Serper multi-page pagination (60+ candidates) & Bluebook/LinkedIn scraping
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = create_app()
+        cls.client = TestClient(cls.app)
+        cls.db = get_db_engine()
+        cls.mongo = get_mongo_engine()
+        cls.gate = get_approval_gate()
+        cls.rotator = get_inbox_rotator()
+        cls.tpl_mgr = get_template_manager()
+
+    def setUp(self):
+        from auth.user_manager import get_user_manager
+        self.um = get_user_manager()
+        self.tag = uuid.uuid4().hex[:6]
+        self.admin_id = f"adm_m3_{self.tag}"
+        self.admin_user = f"adm_m3_{self.tag}"
+        self.um.create_operator_account  # verify loaded
+        with self.db.get_connection() as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO users (id, username, password_hash, role, full_name, email, is_active, created_at)
+                   VALUES (?, ?, 'x', 'admin', 'Master Test Admin', ?, 1, '2026-12-01 00:00:00')""",
+                (self.admin_id, self.admin_user, f"{self.admin_user}@nexus.io"),
+            )
+            conn.commit()
+        if self.mongo and self.mongo.db is not None:
+            self.mongo.upsert_user({
+                "id": self.admin_id, "username": self.admin_user, "role": "admin",
+                "full_name": "Master Test Admin", "email": f"{self.admin_user}@nexus.io", "is_active": 1,
+            })
+        self.admin_headers = {
+            "Authorization": f"Bearer {create_access_token(self.admin_id, self.admin_user, 'admin', 'Master Test Admin')}"
+        }
+
+        reg = self.um.register_user(
+            username=f"op_m3_{self.tag}",
+            password="Password123!",
+            full_name="Mode3 Operator",
+            email=f"op_m3_{self.tag}@example.com",
+        )
+        self.op_id = reg["user_id"]
+        self.op_user = reg["username"]
+        self.op_headers = {
+            "Authorization": f"Bearer {create_access_token(self.op_id, self.op_user, 'operator', 'Mode3 Operator')}"
+        }
+
+    def tearDown(self):
+        with self.db.get_connection() as conn:
+            for tbl in ("outreach_queue", "inbox_replies", "mailbox_rotator", "service_templates", "suppressed_entities", "vault_leads"):
+                conn.execute(f"DELETE FROM {tbl} WHERE operator_id LIKE 'op_m3_%' OR operator_id LIKE 'adm_m3_%' OR owner_username LIKE 'op_m3_%' OR owner_username LIKE 'adm_m3_%'")
+            conn.execute("DELETE FROM users WHERE id LIKE 'op_m3_%' OR id LIKE 'adm_m3_%' OR username LIKE 'op_m3_%' OR username LIKE 'adm_m3_%'")
+            conn.commit()
+        if self.mongo and self.mongo.db is not None:
+            for coll in ("outreach", "leads", "inbox_replies", "mailboxes", "service_templates", "logs"):
+                self.mongo.db[coll].delete_many({"operator_id": {"$regex": "^(op_m3_|adm_m3_)"}})
+            self.mongo.db["users"].delete_many({"$or": [{"id": self.op_id}, {"id": self.admin_id}]})
+
+    def test_01_trial_defaults_expiry_lock_and_mode_access_toggles(self):
+        # 1. New operator defaults to google mode, active 2-day trial, locked Bluebook/LinkedIn
+        me = self.client.get("/api/auth/me", headers=self.op_headers)
+        self.assertEqual(me.status_code, 200)
+        prof = me.json()
+        self.assertEqual(prof["default_mode"], "google")
+        self.assertEqual(prof["trial_active"], 1)
+        self.assertFalse(prof["bluebook_access"])
+        self.assertFalse(prof["linkedin_access"])
+        self.assertFalse(prof["is_expired"])
+
+        # 2. Locked modes must reject /api/scrape with 403 MODE_LOCKED
+        r_bb = self.client.post("/api/scrape", headers=self.op_headers, json={
+            "workspace_mode": "bluebook", "country": "United States", "city": "Houston", "state": "Texas",
+            "niche": "Electrical Contractor", "max_results": 5,
+        })
+        self.assertEqual(r_bb.status_code, 403)
+        self.assertIn("MODE_LOCKED", r_bb.json()["detail"])
+
+        r_li = self.client.post("/api/scrape", headers=self.op_headers, json={
+            "workspace_mode": "linkedin", "country": "United States", "city": "Texas",
+            "niche": "Construction", "max_results": 5,
+        })
+        self.assertEqual(r_li.status_code, 403)
+        self.assertIn("MODE_LOCKED", r_li.json()["detail"])
+
+        # 3. Admin toggles Bluebook & LinkedIn access ON -> operator /api/auth/me reflects unlocked
+        t_bb = self.client.post(f"/api/operators/{self.op_id}/toggle-mode", headers=self.admin_headers, json={"mode": "bluebook", "enabled": True})
+        self.assertEqual(t_bb.status_code, 200)
+        self.assertTrue(t_bb.json()["bluebook_access"])
+
+        t_li = self.client.post(f"/api/operators/{self.op_id}/toggle-mode", headers=self.admin_headers, json={"mode": "linkedin", "enabled": True})
+        self.assertEqual(t_li.status_code, 200)
+        self.assertTrue(t_li.json()["linkedin_access"])
+
+        me2 = self.client.get("/api/auth/me", headers=self.op_headers).json()
+        self.assertTrue(me2["bluebook_access"])
+        self.assertTrue(me2["linkedin_access"])
+
+        # 4. Expire trial via past expiry date -> dashboard operations blocked with HTTP 403 TRIAL_EXPIRED
+        if self.mongo and self.mongo.db is not None:
+            self.mongo.update_user(self.op_id, {
+                "trial_expires_at": "2020-01-01 00:00:00",
+                "expiry_date": "2020-01-01 00:00:00",
+                "trial_status": "expired",
+                "subscription_status": "none",
+            })
+        with self.db.get_connection() as conn:
+            conn.execute(
+                "UPDATE users SET trial_expires_at = '2020-01-01 00:00:00', expiry_date = '2020-01-01 00:00:00', trial_status = 'expired', subscription_status = 'none' WHERE id = ?",
+                (self.op_id,),
+            )
+            conn.commit()
+        me_exp = self.client.get("/api/auth/me", headers=self.op_headers).json()
+        self.assertTrue(me_exp["is_expired"])
+
+        blocked_scrape = self.client.post("/api/scrape", headers=self.op_headers, json={
+            "workspace_mode": "google", "country": "UK", "city": "London", "niche": "Builders", "max_results": 5,
+        })
+        self.assertEqual(blocked_scrape.status_code, 403)
+        self.assertIn("TRIAL_EXPIRED", blocked_scrape.json()["detail"])
+
+        blocked_disp = self.client.post("/api/outreach/dispatch-now", headers=self.op_headers, json={"workspace_mode": "google"})
+        self.assertEqual(blocked_disp.status_code, 403)
+
+        # 5. Admin extends subscription plan (+30d) -> unlocks dashboard immediately
+        q_res = self.client.put(f"/api/operators/{self.op_id}/quotas", headers=self.admin_headers, json={
+            "extend_days": 30, "daily_scrape_quota": 150, "daily_send_quota": 40,
+        })
+        self.assertEqual(q_res.status_code, 200)
+        me_unlocked = self.client.get("/api/auth/me", headers=self.op_headers).json()
+        self.assertFalse(me_unlocked["is_expired"])
+        self.assertTrue(me_unlocked["has_active_plan"])
+
+    def test_02_3mode_isolation_4fields_and_xlsx_export(self):
+        import io
+        from openpyxl import load_workbook
+
+        # Unlock Bluebook & LinkedIn for operator
+        self.client.post(f"/api/operators/{self.op_id}/toggle-mode", headers=self.admin_headers, json={"mode": "bluebook", "enabled": True})
+        self.client.post(f"/api/operators/{self.op_id}/toggle-mode", headers=self.admin_headers, json={"mode": "linkedin", "enabled": True})
+
+        # Queue 1 lead in each mode (including phone='N/A' case and populated phone case)
+        g_q = self.gate.queue_outreach(
+            lead_id=f"l_g_{self.tag}", company_name="GoogleCo Builders", recipient=f"g_{self.tag}@googleco.com",
+            country="United Kingdom", niche="Construction", operator_id=self.op_id, owner_username=self.op_user,
+            tenant_id=self.op_id, workspace_mode="google", website_url="https://googleco.com", phone_number="N/A",
+        )
+        b_q = self.gate.queue_outreach(
+            lead_id=f"l_b_{self.tag}", company_name="Texas Steel Electric", recipient=f"bb_{self.tag}@txsteel.com",
+            country="United States", niche="Electrical", operator_id=self.op_id, owner_username=self.op_user,
+            tenant_id=self.op_id, workspace_mode="bluebook", website_url="https://txsteel.com", phone_number="(713) 555-0142",
+        )
+        li_q = self.gate.queue_outreach(
+            lead_id=f"l_li_{self.tag}", company_name="LinkedInGC Corp", recipient=f"li_{self.tag}@linkedingc.com",
+            country="United States", niche="Estimating", operator_id=self.op_id, owner_username=self.op_user,
+            tenant_id=self.op_id, workspace_mode="linkedin", website_url="https://linkedin.com/company/linkedingc", phone_number="N/A",
+        )
+        self.assertTrue(g_q.get("queue_id") and b_q.get("queue_id") and li_q.get("queue_id"))
+
+        # Verify strict isolation on /api/kanban/leads and /api/outreach/pending per workspace_mode
+        for mode_name, expected_rec, expected_phone in [
+            ("google", f"g_{self.tag}@googleco.com", "N/A"),
+            ("bluebook", f"bb_{self.tag}@txsteel.com", "(713) 555-0142"),
+            ("linkedin", f"li_{self.tag}@linkedingc.com", "N/A"),
+        ]:
+            k_res = self.client.get(f"/api/kanban/leads?workspace_mode={mode_name}", headers=self.op_headers).json()
+            p_res = self.client.get(f"/api/outreach/pending?workspace_mode={mode_name}", headers=self.op_headers).json()
+            self.assertEqual([x["recipient"] for x in k_res], [expected_rec])
+            self.assertEqual([x["recipient"] for x in p_res], [expected_rec])
+            self.assertTrue(bool(k_res[0]["website_url"]))
+            self.assertEqual(k_res[0]["phone_number"], expected_phone)
+
+            # Verify live .xlsx export scoped to workspace_mode with all 4 columns + real Excel workbook
+            xlsx_resp = self.client.get(f"/api/leads/export?format=xlsx&workspace_mode={mode_name}", headers=self.op_headers)
+            self.assertEqual(xlsx_resp.status_code, 200)
+            self.assertIn("spreadsheetml", xlsx_resp.headers.get("content-type", ""))
+            wb = load_workbook(io.BytesIO(xlsx_resp.content))
+            ws = wb.active
+            rows = list(ws.iter_rows(values_only=True))
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(list(rows[0][:4]), ["Email Address", "Company / Website Name", "Website URL", "Contact / Phone Number"])
+            self.assertEqual(rows[1][0], expected_rec)
+            self.assertEqual(rows[1][3], expected_phone)
+
+    def test_03_multi_provider_mailboxes_spintax_and_daily_quotas(self):
+        from core.outreach.inbox_rotator import detect_mailbox_provider, build_smtp_candidates, build_imap_candidates
+
+        # 1. Provider detection & Microsoft 365 + Custom SMTP defaults
+        self.assertEqual(detect_mailbox_provider("user@outlook.com"), "microsoft365")
+        self.assertEqual(detect_mailbox_provider("Jason@professionalestimate.com"), "custom_smtp")
+        smtp_m365 = build_smtp_candidates("ops@contoso.com", provider="microsoft365")
+        self.assertEqual(smtp_m365[0], ("smtp.office365.com", 587))
+        smtp_cust = build_smtp_candidates("Jason@professionalestimate.com", provider="custom_smtp")
+        self.assertTrue(any(h == "mail.professionalestimate.com" for h, _ in smtp_cust))
+        imap_m365 = build_imap_candidates("ops@contoso.com", provider="microsoft365")
+        self.assertEqual(imap_m365[0], ("outlook.office365.com", 993))
+
+        # Enroll Custom SMTP & Microsoft 365 without webhook_url
+        mb_cust = self.client.post("/api/mailboxes", headers=self.op_headers, json={
+            "email_address": f"jason-{self.tag}@professionalestimate.com",
+            "display_name": "Jason Custom SMTP",
+            "provider": "custom_smtp",
+            "workspace_mode": "bluebook",
+            "smtp_password": "CustomPassword123!",
+        })
+        self.assertEqual(mb_cust.status_code, 200)
+        self.assertEqual(mb_cust.json()["provider"], "custom_smtp")
+        self.assertEqual(mb_cust.json()["workspace_mode"], "bluebook")
+
+        mb_m365 = self.client.post("/api/mailboxes", headers=self.op_headers, json={
+            "email_address": f"m365-{self.tag}@contoso.onmicrosoft.com",
+            "display_name": "M365 Desk",
+            "provider": "microsoft365",
+            "workspace_mode": "google",
+            "smtp_password": "M365AppPassword!",
+        })
+        self.assertEqual(mb_m365.status_code, 200)
+        self.assertEqual(mb_m365.json()["smtp_host"], "smtp.office365.com")
+        self.assertEqual(mb_m365.json()["smtp_port"], 587)
+        self.assertEqual(mb_m365.json()["imap_host"], "outlook.office365.com")
+
+        # Mode-scoped mailbox list filtering
+        google_mbs = self.client.get("/api/outreach/mailboxes?workspace_mode=google", headers=self.op_headers).json()
+        bb_mbs = self.client.get("/api/outreach/mailboxes?workspace_mode=bluebook", headers=self.op_headers).json()
+        self.assertEqual(len(google_mbs), 1)
+        self.assertEqual(len(bb_mbs), 1)
+
+        # 2. Spintax deterministic resolution
+        rendered = self.tpl_mgr.resolve_spintax("{Hi|Hello} team at {Acme|Corp}", seed="lead-42")
+        self.assertNotIn("{", rendered)
+        self.assertEqual(rendered, self.tpl_mgr.resolve_spintax("{Hi|Hello} team at {Acme|Corp}", seed="lead-42"))
+
+        # 3. FIX-QUOTA persisted daily scrape & send enforcement
+        self.client.put(f"/api/operators/{self.op_id}/quotas", headers=self.admin_headers, json={
+            "daily_scrape_quota": 2, "daily_send_quota": 1,
+        })
+        q1 = self.um.check_and_consume_quota(self.op_id, "scrape", 2, consume=True)
+        self.assertEqual(q1["remaining"], 0)
+        r_over = self.client.post("/api/scrape", headers=self.op_headers, json={
+            "workspace_mode": "google", "country": "UK", "city": "London", "niche": "Builders", "max_results": 5,
+        })
+        self.assertEqual(r_over.status_code, 429)
+        self.assertIn("DAILY_QUOTA_EXCEEDED", r_over.json()["detail"])
+
+    def test_04_scrape40_serper_pagination_and_bluebook_linkedin_discovery(self):
+        import asyncio
+        from core.agents.scraper_agent import SearchDiscoveryAgent
+
+        agent = SearchDiscoveryAgent()
+        agent.serper_api_key = "fake-serper-key"
+
+        async def _fake_serper_search(query, country, page, client, num=20, is_cancelled=None):
+            start_idx = (page - 1) * 10
+            if "thebluebook.com" in query:
+                return [{"link": f"https://www.thebluebook.com/iProView/{start_idx + i}", "title": f"BB Co {i}", "snippet": "Call (713) 555-0199"} for i in range(10)]
+            if "linkedin.com" in query:
+                return [{"link": f"https://www.linkedin.com/company/co-{start_idx + i}", "title": f"LI Co {i}", "snippet": "info@ltest.com"} for i in range(10)]
+            return [{"link": f"https://domain-{page}-{i}-{abs(hash(query)) % 9999}.com", "title": f"Co {i}", "snippet": ""} for i in range(10)]
+
+        async def _fake_places(*args, **kwargs):
+            return []
+
+        async def _run():
+            with patch.object(agent, "check_api_key", return_value="fake-serper-key"), \
+                 patch.object(agent, "query_serper_search", side_effect=_fake_serper_search), \
+                 patch.object(agent, "query_serper_places", side_effect=_fake_places):
+                g_urls = await agent.discover_candidate_urls(
+                    queries=["commercial contractors london uk"], limit=60, country="UK", city="London",
+                    niche="Construction", workspace_mode="google",
+                )
+                bb_urls = await agent.discover_candidate_urls(
+                    queries=None, limit=40, country="United States", city="Houston", state="Texas",
+                    niche="Electrical", workspace_mode="bluebook",
+                )
+                li_urls = await agent.discover_candidate_urls(
+                    queries=None, limit=40, country="United States", city="Texas",
+                    niche="Construction", workspace_mode="linkedin", linkedin_target_type="company", job_title="Estimator",
+                )
+                return g_urls, bb_urls, li_urls
+
+        g_urls, bb_urls, li_urls = asyncio.run(_run())
+        self.assertGreaterEqual(len(g_urls), 60)
+        self.assertGreaterEqual(len(bb_urls), 30)
+        self.assertTrue(all("thebluebook.com" in u for u in bb_urls))
+        self.assertGreaterEqual(len(li_urls), 30)
+        self.assertTrue(all("linkedin.com" in u for u in li_urls))
+
+
 if __name__ == "__main__":
     unittest.main()

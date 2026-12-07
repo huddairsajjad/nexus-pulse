@@ -74,6 +74,7 @@ class Lead(BaseModel):
     tech_stack: TechStack = Field(default_factory=TechStack)
     hygiene_report: Optional[HygieneReport] = None
     quality_tag: str = "UNTAGGED"
+    workspace_mode: str = "google"
     scraped_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     ready_to_send: bool = False
     dedup_hash: Optional[str] = None

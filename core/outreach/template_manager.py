@@ -99,6 +99,21 @@ class TemplateManager:
 
         return {"subject": clean_subj, "body": clean_body}
 
+    @staticmethod
+    def resolve_spintax(text: str, seed: Optional[str] = None) -> str:
+        """Resolves {option1|option2|option3} spintax patterns deterministically/randomly (FIX-SPAM)."""
+        if not text or "{" not in text:
+            return text
+        import random
+        rng = random.Random(seed) if seed is not None else random
+        pattern = re.compile(r"\{([^{}]*\|[^{}]*)\}")
+        out = text
+        for _ in range(5):
+            if not pattern.search(out):
+                break
+            out = pattern.sub(lambda m: rng.choice(m.group(1).split("|")), out)
+        return out
+
     def get_templates(
         self,
         operator_id: Optional[str] = None,
@@ -106,6 +121,7 @@ class TemplateManager:
         tenant_id: Optional[str] = None,
         is_admin: bool = False,
         current_user: Optional[Dict[str, Any]] = None,
+        workspace_mode: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Lists custom templates for an operator/user or global templates with strict tenant_id isolation.
@@ -137,7 +153,8 @@ class TemplateManager:
                 }
                 mongo_templates = mongo.find_templates(
                     current_user=user_ctx,
-                    operator_id=None
+                    operator_id=None,
+                    workspace_mode=workspace_mode,
                 )
                 if mongo.is_live_mongo():
                     return sorted(mongo_templates, key=lambda x: (not x.get("is_default", 0), x.get("title", "")))
@@ -290,15 +307,19 @@ class TemplateManager:
         body_template: str,
         is_default: bool = False,
         owner_username: Optional[str] = None,
-        tenant_id: Optional[str] = None
+        tenant_id: Optional[str] = None,
+        workspace_mode: str = "google",
     ) -> Dict[str, Any]:
-        """Creates a custom service proposal template with strict tenant isolation and persistent storage."""
+        """Creates a custom service proposal template with strict tenant + mode isolation and persistent storage."""
         clean_title = title.strip()
         clean_niche = niche.strip()
         clean_subj = subject_template.strip()
         clean_body = body_template.strip()
         owner = (owner_username or "").strip().lower()
         t_id_val = (tenant_id or operator_id or "").strip()
+        eff_mode = (workspace_mode or "google").strip().lower()
+        if eff_mode not in ("google", "bluebook", "linkedin", "all"):
+            eff_mode = "google"
 
         if not owner and operator_id:
             try:
@@ -339,11 +360,11 @@ class TemplateManager:
             conn.execute("""
                 INSERT INTO service_templates (
                     id, operator_id, owner_username, title, niche, subject_template, body_template,
-                    is_default, created_at, updated_at, tenant_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    is_default, created_at, updated_at, tenant_id, workspace_mode
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 t_id, operator_id, owner, clean_title, clean_niche, clean_subj, clean_body,
-                1 if is_default else 0, now_str, now_str, t_id_val
+                1 if is_default else 0, now_str, now_str, t_id_val, eff_mode
             ))
             conn.commit()
 
@@ -361,6 +382,7 @@ class TemplateManager:
                 "operator_id": operator_id,
                 "owner_username": owner,
                 "tenant_id": t_id_val,
+                "workspace_mode": eff_mode,
                 "title": clean_title,
                 "niche": clean_niche,
                 "subject_template": clean_subj,
@@ -382,6 +404,7 @@ class TemplateManager:
             "operator_id": operator_id,
             "owner_username": owner,
             "tenant_id": t_id_val,
+            "workspace_mode": eff_mode,
             "title": clean_title,
             "niche": clean_niche,
             "subject_template": clean_subj,
@@ -401,7 +424,8 @@ class TemplateManager:
         is_default: Optional[bool] = None,
         owner_username: Optional[str] = None,
         tenant_id: Optional[str] = None,
-        is_admin: bool = False
+        is_admin: bool = False,
+        workspace_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Updates an existing proposal template with strict tenant isolation and persistent storage."""
         owner = (owner_username or "").strip().lower()
@@ -472,6 +496,9 @@ class TemplateManager:
                 fields.append("subject_template = ?"); values.append(subject_template.strip())
             if body_template is not None:
                 fields.append("body_template = ?"); values.append(body_template.strip())
+            if workspace_mode is not None:
+                from database.mongo_engine import normalize_workspace_mode
+                fields.append("workspace_mode = ?"); values.append(normalize_workspace_mode(workspace_mode))
             if is_default is not None:
                 if is_default:
                     if t_id_val:
@@ -502,6 +529,9 @@ class TemplateManager:
                 m_set["subject_template"] = subject_template.strip()
             if body_template is not None:
                 m_set["body_template"] = body_template.strip()
+            if workspace_mode is not None:
+                from database.mongo_engine import normalize_workspace_mode
+                m_set["workspace_mode"] = normalize_workspace_mode(workspace_mode)
             if is_default is not None:
                 if is_default:
                     mongo.db["service_templates"].update_many(
@@ -622,7 +652,8 @@ class TemplateManager:
         country: str,
         city: str = "",
         tech_stack: Optional[List[str]] = None,
-        unsubscribe_url: Optional[str] = None
+        unsubscribe_url: Optional[str] = None,
+        workspace_mode: Optional[str] = None,
     ) -> Dict[str, str]:
         """
         Dynamic Industry/Niche Matching:
@@ -648,6 +679,12 @@ class TemplateManager:
                     if operator_id else {}
                 )
                 m_tpls = list(mongo.db.service_templates.find(op_scope))
+                if m_tpls and workspace_mode:
+                    from database.mongo_engine import normalize_workspace_mode
+                    w_m = normalize_workspace_mode(workspace_mode)
+                    mode_filtered = [t for t in m_tpls if (t.get("workspace_mode") or "google").lower() in (w_m, "all")]
+                    if mode_filtered:
+                        m_tpls = mode_filtered
                 if m_tpls:
                     # 1. Exact niche match
                     if clean_niche:

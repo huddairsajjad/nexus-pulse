@@ -141,3 +141,79 @@ def bulk_verify_mx(domains: List[str], timeout: int = 5) -> Dict[str, Dict[str, 
     Returns dict keyed by domain name.
     """
     return {d: verify_mx_record(d, timeout=timeout) for d in domains if d}
+
+
+def check_sender_dns_health(domain: str, timeout: int = 4) -> Dict[str, Any]:
+    """
+    Checks SPF, DKIM (common selectors), and DMARC TXT records for a sender domain (FIX-SPAM).
+    Fail-open on DNS timeouts so cloud sandboxes do not block dispatch.
+    """
+    clean_dom = (domain or "").strip().lower().split("@")[-1].split(":")[0].rstrip(".")
+    if not clean_dom:
+        return {"domain": "", "spf": False, "dkim": False, "dmarc": False, "score": 0, "details": ["No domain provided"]}
+    if clean_dom in _ALWAYS_DELIVERABLE:
+        return {
+            "domain": clean_dom,
+            "spf": True,
+            "dkim": True,
+            "dmarc": True,
+            "score": 100,
+            "details": [f"Managed provider ({clean_dom}) handles SPF/DKIM/DMARC automatically."],
+        }
+    try:
+        import dns.resolver  # type: ignore[import]
+    except ImportError:
+        return {"domain": clean_dom, "spf": True, "dkim": True, "dmarc": True, "score": 80, "details": ["dnspython unavailable"]}
+
+    has_spf = False
+    has_dkim = False
+    has_dmarc = False
+    details: List[str] = []
+
+    try:
+        txt_recs = dns.resolver.resolve(clean_dom, "TXT", lifetime=float(timeout))
+        for r in txt_recs:
+            txt = "".join(p.decode("utf-8", errors="ignore") if isinstance(p, bytes) else str(p) for p in r.strings).lower()
+            if "v=spf1" in txt:
+                has_spf = True
+                details.append("SPF: Present")
+                break
+    except Exception:
+        pass
+    if not has_spf:
+        details.append("SPF: Missing")
+
+    try:
+        dmarc_recs = dns.resolver.resolve(f"_dmarc.{clean_dom}", "TXT", lifetime=float(timeout))
+        for r in dmarc_recs:
+            txt = "".join(p.decode("utf-8", errors="ignore") if isinstance(p, bytes) else str(p) for p in r.strings).lower()
+            if "v=dmarc1" in txt:
+                has_dmarc = True
+                details.append("DMARC: Present")
+                break
+    except Exception:
+        pass
+    if not has_dmarc:
+        details.append("DMARC: Missing")
+
+    for sel in ("default", "google", "selector1", "selector2", "k1", "s1", "smtp", "mail"):
+        try:
+            dkim_recs = dns.resolver.resolve(f"{sel}._domainkey.{clean_dom}", "TXT", lifetime=float(min(2.0, timeout)))
+            if dkim_recs:
+                has_dkim = True
+                details.append(f"DKIM ({sel}): Present")
+                break
+        except Exception:
+            continue
+    if not has_dkim:
+        details.append("DKIM: Common selector not found")
+
+    score = (40 if has_spf else 0) + (30 if has_dkim else 0) + (30 if has_dmarc else 0)
+    return {
+        "domain": clean_dom,
+        "spf": has_spf,
+        "dkim": has_dkim,
+        "dmarc": has_dmarc,
+        "score": score,
+        "details": details,
+    }

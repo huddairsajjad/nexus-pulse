@@ -26,6 +26,40 @@ except ImportError:
     mongomock = None
 
 
+def normalize_workspace_mode(mode: Optional[str]) -> str:
+    """Normalizes workspace_mode to 'google', 'bluebook', or 'linkedin' (default 'google')."""
+    m = (mode or "google").strip().lower()
+    if m in ("bluebook", "thebluebook", "the_bluebook"):
+        return "bluebook"
+    if m in ("linkedin", "li"):
+        return "linkedin"
+    return "google"
+
+
+def build_mode_filter(workspace_mode: Optional[str], allow_shared: bool = False) -> Optional[Dict[str, Any]]:
+    """
+    Returns a MongoDB filter isolating records to the active workspace_mode.
+    Legacy records without workspace_mode belong to 'google'.
+    When allow_shared=True (e.g. mailboxes), records marked workspace_mode='all' also match.
+    """
+    if not workspace_mode:
+        return None
+    norm = normalize_workspace_mode(workspace_mode)
+    if norm == "google":
+        clauses: List[Dict[str, Any]] = [
+            {"workspace_mode": "google"},
+            {"workspace_mode": {"$exists": False}},
+            {"workspace_mode": None},
+            {"workspace_mode": ""},
+        ]
+        if allow_shared:
+            clauses.append({"workspace_mode": "all"})
+        return {"$or": clauses}
+    if allow_shared:
+        return {"$or": [{"workspace_mode": norm}, {"workspace_mode": "all"}]}
+    return {"workspace_mode": norm}
+
+
 class MongoDatabaseEngine:
     """
     Direct MongoDB persistence engine for Nexus-Pulse Lead persistence and multi-tenant isolation.
@@ -216,6 +250,12 @@ class MongoDatabaseEngine:
         clean_doc = dict(lead_dict)
         clean_doc.setdefault("created_at", datetime.now(timezone.utc).isoformat())
         clean_doc.setdefault("unsubscribed", False)
+        clean_doc["workspace_mode"] = normalize_workspace_mode(clean_doc.get("workspace_mode"))
+        if not clean_doc.get("phone_number"):
+            p_list = clean_doc.get("phone_numbers") or []
+            clean_doc["phone_number"] = str(p_list[0]).strip() if p_list else (clean_doc.get("phone") or "N/A")
+        if not clean_doc.get("website_url") and clean_doc.get("domain"):
+            clean_doc["website_url"] = f"https://{str(clean_doc['domain']).strip()}"
         
         # Enforce tenant_id across leads collection
         raw_tenant = clean_doc.get("tenant_id") or clean_doc.get("operator_id") or clean_doc.get("owner_username") or ""
@@ -754,6 +794,7 @@ class MongoDatabaseEngine:
         owner_username: Optional[str] = None,
         tenant_id: Optional[str] = None,
         message_id: Optional[str] = None,
+        workspace_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Persists incoming reply, hot-lead flags, reply snippet, and updated status
@@ -791,14 +832,16 @@ class MongoDatabaseEngine:
 
         existing_rep_status = str((existing_rep or {}).get("status") or "").upper().strip()
         existing_outreach_status = ""
+        inferred_mode = ""
         if queue_id:
             try:
                 _oq_st = {"$or": [{"id": queue_id}, {"queue_id": queue_id}]}
                 if tenant_filter:
                     _oq_st = {"$and": [_oq_st, tenant_filter]}
-                _od = self.db.outreach.find_one(_oq_st, {"status": 1})
+                _od = self.db.outreach.find_one(_oq_st, {"status": 1, "workspace_mode": 1})
                 if _od:
                     existing_outreach_status = str(_od.get("status") or "").upper().strip()
+                    inferred_mode = str(_od.get("workspace_mode") or "").strip()
             except Exception:
                 pass
         was_closed = (
@@ -914,6 +957,7 @@ class MongoDatabaseEngine:
                 "timestamp": now_iso,
             })
 
+        eff_mode = normalize_workspace_mode(workspace_mode or inferred_mode or (existing_rep or {}).get("workspace_mode"))
         reply_doc: Dict[str, Any] = {
             "id": (existing_rep or {}).get("id") or reply_id,
             "lead_id": lead_id or (existing_rep or {}).get("lead_id") or "",
@@ -931,6 +975,7 @@ class MongoDatabaseEngine:
             "operator_id": op_id,
             "owner_username": owner,
             "tenant_id": t_id,
+            "workspace_mode": eff_mode,
             "updated_at": now_iso,
             "thread_history": existing_history,
         }
@@ -1063,6 +1108,7 @@ class MongoDatabaseEngine:
         owner_username: Optional[str] = None,
         tenant_id: Optional[str] = None,
         is_admin: bool = False,
+        workspace_mode: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Queries active hot leads from MongoDB inbox_replies collection, strictly scoped per user/admin."""
         self._ensure_connected()
@@ -1100,6 +1146,10 @@ class MongoDatabaseEngine:
             if tenant_filter:
                 q = {"$and": [q, tenant_filter]}
 
+        mf = build_mode_filter(workspace_mode)
+        if mf:
+            q = {"$and": [q, mf]}
+
         try:
             cursor = self.db.inbox_replies.find(q).sort("received_at", -1)
             results = []
@@ -1118,6 +1168,7 @@ class MongoDatabaseEngine:
         owner_username: Optional[str] = None,
         tenant_id: Optional[str] = None,
         is_admin: bool = False,
+        workspace_mode: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Queries all logged replies from MongoDB inbox_replies collection, strictly scoped per user/admin."""
         self._ensure_connected()
@@ -1141,6 +1192,10 @@ class MongoDatabaseEngine:
             tenant_filter = self._build_tenant_filter(owner_username=owner, operator_id=op_id, tenant_id=t_id)
             if tenant_filter:
                 q = tenant_filter
+
+        mf = build_mode_filter(workspace_mode)
+        if mf:
+            q = {"$and": [q, mf]} if q else mf
 
         try:
             cursor = self.db.inbox_replies.find(q).sort("received_at", -1)
@@ -1792,13 +1847,12 @@ class MongoDatabaseEngine:
         current_user: Dict[str, Any],
         operator_id: Optional[str] = None,
         status: Optional[str] = None,
-        limit: int = 500
+        limit: int = 500,
+        workspace_mode: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Queries outreach items from MongoDB Atlas.
-        Enforces strict per-user/admin isolation:
-        - Admin sees all outreach items matching admin/system/legacy scope, or filtered by operator_id.
-        - Operators strictly see only their own items (tenant_id / operator_id / owner_username).
+        Enforces strict per-user/admin isolation and workspace_mode partitioning.
         """
         self._ensure_connected()
         if self.db is None:
@@ -1806,8 +1860,11 @@ class MongoDatabaseEngine:
 
         scope_filter = self.build_scope_filter(current_user=current_user, operator_id=operator_id)
         final_query = dict(scope_filter) if scope_filter else {}
+        mf = build_mode_filter(workspace_mode)
+        if mf:
+            final_query = {"$and": [final_query, mf]} if final_query else mf
         if status:
-            final_query["status"] = {"$regex": f"^{status}$", "$options": "i"}
+            final_query = {"$and": [final_query, {"status": {"$regex": f"^{status}$", "$options": "i"}}]} if final_query else {"status": {"$regex": f"^{status}$", "$options": "i"}}
 
         try:
             sort_dir = pymongo.DESCENDING if pymongo else -1
@@ -1832,6 +1889,14 @@ class MongoDatabaseEngine:
                 d.setdefault("niche", d["industry_niche"])
                 d.setdefault("quality_tag", d.get("quality_tag", "TIER-1-ESTIMATING"))
                 d.setdefault("priority_score", d.get("priority_score", 0))
+                d["workspace_mode"] = normalize_workspace_mode(d.get("workspace_mode"))
+                if not d.get("website_url") and d.get("domain"):
+                    d["website_url"] = f"https://{d['domain']}"
+                d.setdefault("website_url", d.get("website_url", ""))
+                if not d.get("phone_number"):
+                    p_l = d.get("phone_numbers") or []
+                    d["phone_number"] = str(p_l[0]).strip() if p_l else (d.get("phone") or "N/A")
+                d.setdefault("phone", d["phone_number"])
                 items.append(d)
             return items
         except Exception as ex:
@@ -1843,18 +1908,21 @@ class MongoDatabaseEngine:
         current_user: Dict[str, Any],
         operator_id: Optional[str] = None,
         include_secrets: bool = False,
+        workspace_mode: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Queries mailboxes from MongoDB Atlas.
-        Enforces strict per-user/admin isolation and masks SMTP/IMAP passwords unless include_secrets=True.
+        Enforces strict per-user/admin isolation, optional workspace_mode filtering, and masks SMTP/IMAP passwords unless include_secrets=True.
         """
         self._ensure_connected()
         if self.db is None:
             return []
 
         scope_filter = self.build_scope_filter(current_user=current_user, operator_id=operator_id, allow_global=False)
+        mf = build_mode_filter(workspace_mode, allow_shared=True)
+        final_q = {"$and": [scope_filter, mf]} if (scope_filter and mf) else (mf or scope_filter)
         try:
-            cursor = self.db.mailboxes.find(scope_filter)
+            cursor = self.db.mailboxes.find(final_q)
             items = []
             for doc in cursor:
                 d = dict(doc)
@@ -1876,6 +1944,16 @@ class MongoDatabaseEngine:
                 d.setdefault("tenant_id", d.get("tenant_id") or d["operator_id"] or d["owner_username"])
                 d["has_smtp_password"] = bool(d.get("smtp_password"))
                 d["has_imap_password"] = bool(d.get("imap_password"))
+                d["workspace_mode"] = (d.get("workspace_mode") or "google").strip().lower()
+                if not d.get("provider"):
+                    em_l = (d.get("email_address") or "").lower()
+                    sh_l = (d.get("smtp_host") or "").lower()
+                    if "office365" in sh_l or "outlook" in sh_l:
+                        d["provider"] = "microsoft365"
+                    elif "gmail" in em_l or "googlemail" in em_l or "gmail" in sh_l:
+                        d["provider"] = "google"
+                    else:
+                        d["provider"] = "custom_smtp"
                 if not include_secrets:
                     d["smtp_password"] = ""
                     d["imap_password"] = ""
@@ -1888,21 +1966,21 @@ class MongoDatabaseEngine:
     def find_templates(
         self,
         current_user: Dict[str, Any],
-        operator_id: Optional[str] = None
+        operator_id: Optional[str] = None,
+        workspace_mode: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Queries proposal templates from MongoDB Atlas.
-        Enforces strict per-user/admin isolation:
-        - Admin sees all templates.
-        - Operators see their own templates + global templates.
+        Queries proposal templates from MongoDB Atlas scoped by user & workspace_mode.
         """
         self._ensure_connected()
         if self.db is None:
             return []
 
         scope_filter = self.build_scope_filter(current_user=current_user, operator_id=operator_id, allow_global=False)
+        mf = build_mode_filter(workspace_mode, allow_shared=True)
+        final_q = {"$and": [scope_filter, mf]} if (scope_filter and mf) else (mf or scope_filter)
         try:
-            cursor = self.db.service_templates.find(scope_filter).sort([("is_default", -1), ("title", 1)])
+            cursor = self.db.service_templates.find(final_q).sort([("is_default", -1), ("title", 1)])
             items = []
             for doc in cursor:
                 d = dict(doc)
@@ -1917,6 +1995,7 @@ class MongoDatabaseEngine:
                 d.setdefault("subject_template", d.get("subject_template", ""))
                 d.setdefault("body_template", d.get("body_template", ""))
                 d.setdefault("is_default", 1 if d.get("is_default") else 0)
+                d["workspace_mode"] = normalize_workspace_mode(d.get("workspace_mode"))
                 items.append(d)
             return items
         except Exception as ex:
@@ -1951,6 +2030,19 @@ class MongoDatabaseEngine:
                 d.setdefault("daily_scrape_quota", int(d.get("daily_scrape_quota", 5000 if d["role"] == "admin" else 200)))
                 d.setdefault("daily_send_quota", int(d.get("daily_send_quota", 1000 if d["role"] == "admin" else 50)))
                 d.setdefault("license_key", d.get("license_key", ""))
+                is_adm_u = (d["role"] == "admin")
+                d["bluebook_access"] = bool(is_adm_u or d.get("bluebook_access", False))
+                d["linkedin_access"] = bool(is_adm_u or d.get("linkedin_access", False))
+                d["default_mode"] = d.get("default_mode") or "google"
+                d.setdefault("trial_active", int(d.get("trial_active", 0)))
+                d.setdefault("trial_status", d.get("trial_status", "permanent" if is_adm_u else "pending"))
+                d.setdefault("trial_expires_at", d.get("trial_expires_at"))
+                d.setdefault("subscription_status", d.get("subscription_status", "active" if is_adm_u else "none"))
+                d.setdefault("subscription_plan", d.get("subscription_plan", ""))
+                d.setdefault("subscription_expires_at", d.get("subscription_expires_at"))
+                d.setdefault("daily_scrapes_today", int(d.get("daily_scrapes_today", 0)))
+                d.setdefault("daily_sends_today", int(d.get("daily_sends_today", 0)))
+                d.setdefault("usage_reset_date", d.get("usage_reset_date", ""))
                 results.append(d)
             return results
         except Exception as ex:
@@ -1961,16 +2053,19 @@ class MongoDatabaseEngine:
         self,
         current_user: Dict[str, Any],
         operator_id: Optional[str] = None,
-        limit: int = 500
+        limit: int = 500,
+        workspace_mode: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Queries leads from MongoDB Atlas with strict tenant scope filter."""
+        """Queries leads from MongoDB Atlas with strict tenant scope & workspace_mode filter."""
         self._ensure_connected()
         if self.db is None:
             return []
         scope_filter = self.build_scope_filter(current_user=current_user, operator_id=operator_id)
+        mf = build_mode_filter(workspace_mode)
+        final_q = {"$and": [scope_filter, mf]} if (scope_filter and mf) else (mf or scope_filter)
         try:
             sort_dir = pymongo.DESCENDING if pymongo else -1
-            cursor = self.db.leads.find(scope_filter).sort("created_at", sort_dir).limit(limit)
+            cursor = self.db.leads.find(final_q).sort("created_at", sort_dir).limit(limit)
             results = []
             for doc in cursor:
                 d = dict(doc)
@@ -1978,6 +2073,14 @@ class MongoDatabaseEngine:
                 lid = d.get("id") or d.get("lead_id") or str(d.get("_id") or "")
                 d["id"] = lid
                 d.setdefault("lead_id", lid)
+                d["workspace_mode"] = normalize_workspace_mode(d.get("workspace_mode"))
+                if not d.get("website_url") and d.get("domain"):
+                    d["website_url"] = f"https://{d['domain']}"
+                d.setdefault("website_url", d.get("website_url", ""))
+                if not d.get("phone_number"):
+                    p_l = d.get("phone_numbers") or []
+                    d["phone_number"] = str(p_l[0]).strip() if p_l else (d.get("phone") or "N/A")
+                d.setdefault("phone", d["phone_number"])
                 results.append(d)
             return results
         except Exception as ex:

@@ -147,7 +147,64 @@ def get_current_user(
     # Ensure 'tenant_id' is always present in current_user for strict multi-tenant isolation
     if "tenant_id" not in payload or not payload["tenant_id"]:
         payload["tenant_id"] = payload.get("id") or payload.get("sub") or payload.get("username")
+
+    # Synchronize live account flags (active status, expiry, mode access locks) from persistent storage
+    try:
+        uid = payload.get("id") or payload.get("sub")
+        if uid:
+            live_prof = get_user_manager().get_user_profile(str(uid))
+            if live_prof:
+                if int(live_prof.get("is_active", 1)) != 1:
+                    raise HTTPException(status_code=403, detail="ACCOUNT_REVOKED: Your account access has been revoked.")
+                payload["role"] = live_prof.get("role", payload.get("role", "operator"))
+                payload["is_expired"] = bool(live_prof.get("is_expired", False))
+                payload["has_active_plan"] = bool(live_prof.get("has_active_plan", False))
+                payload["bluebook_access"] = bool(live_prof.get("bluebook_access", False))
+                payload["linkedin_access"] = bool(live_prof.get("linkedin_access", False))
+                payload["default_mode"] = live_prof.get("default_mode", "google")
+                payload["trial_status"] = live_prof.get("trial_status", "active")
+                payload["trial_active"] = live_prof.get("trial_active", 0)
+                payload["trial_expires_at"] = live_prof.get("trial_expires_at")
+                payload["subscription_status"] = live_prof.get("subscription_status", "none")
+                payload["subscription_expires_at"] = live_prof.get("subscription_expires_at")
+                payload["daily_scrape_quota"] = live_prof.get("daily_scrape_quota")
+                payload["daily_send_quota"] = live_prof.get("daily_send_quota")
+    except HTTPException:
+        raise
+    except Exception:
+        pass
     return payload
+
+
+def enforce_active_plan(current_user: Dict[str, Any]) -> None:
+    """Blocks expired trial/plan operator accounts from executing dashboard operations (HTTP 403)."""
+    if (current_user.get("role") or "").lower() == "admin":
+        return
+    if current_user.get("is_expired"):
+        raise HTTPException(
+            status_code=403,
+            detail="TRIAL_EXPIRED: Your 2-day trial or subscription plan has expired. Please contact Admin to assign an active plan.",
+        )
+
+
+def enforce_mode_access(current_user: Dict[str, Any], workspace_mode: Optional[str]) -> str:
+    """Enforces both active plan validity and per-operator mode access ('google', 'bluebook', 'linkedin')."""
+    enforce_active_plan(current_user)
+    from database.mongo_engine import normalize_workspace_mode
+    mode = normalize_workspace_mode(workspace_mode)
+    if (current_user.get("role") or "").lower() == "admin":
+        return mode
+    if mode == "bluebook" and not current_user.get("bluebook_access"):
+        raise HTTPException(
+            status_code=403,
+            detail="MODE_LOCKED: The Bluebook mode is locked for your account. Request Admin to unlock Bluebook Access.",
+        )
+    if mode == "linkedin" and not current_user.get("linkedin_access"):
+        raise HTTPException(
+            status_code=403,
+            detail="MODE_LOCKED: LinkedIn mode is locked for your account. Request Admin to unlock LinkedIn Access.",
+        )
+    return mode
 
 
 def require_admin(current_user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
@@ -250,6 +307,7 @@ class DispatchNowRequest(BaseModel):
     bypass_window: Optional[bool] = True
     queue_id: Optional[str] = None
     limit: Optional[int] = None
+    workspace_mode: Optional[str] = None
     edited_recipient: Optional[str] = None
     edited_subject: Optional[str] = None
     edited_body: Optional[str] = None
@@ -279,6 +337,10 @@ class ScrapeRequest(BaseModel):
     max_results: Optional[int] = 10
     target_urls: Optional[List[str]] = None
     seed_urls: Optional[List[str]] = None
+    workspace_mode: Optional[str] = "google"
+    state: Optional[str] = ""
+    linkedin_target_type: Optional[str] = "company"
+    job_title: Optional[str] = ""
 
 
 class MailboxCreateRequest(BaseModel):
@@ -286,6 +348,8 @@ class MailboxCreateRequest(BaseModel):
     display_name: str
     domain: Optional[str] = None
     daily_limit: Optional[int] = 45
+    provider: Optional[str] = None
+    workspace_mode: Optional[str] = "google"
     smtp_host: Optional[str] = ""
     smtp_port: Optional[int] = 587
     smtp_username: Optional[str] = ""
@@ -302,6 +366,8 @@ class MailboxUpdateRequest(BaseModel):
     display_name: Optional[str] = None
     domain: Optional[str] = None
     daily_limit: Optional[int] = None
+    provider: Optional[str] = None
+    workspace_mode: Optional[str] = None
     smtp_host: Optional[str] = None
     smtp_port: Optional[int] = None
     smtp_username: Optional[str] = None
@@ -331,6 +397,9 @@ class CreateOperatorRequest(BaseModel):
     expiry_days: Optional[int] = 90
     daily_scrape_quota: Optional[int] = 200
     daily_send_quota: Optional[int] = 50
+    bluebook_access: Optional[bool] = False
+    linkedin_access: Optional[bool] = False
+    subscription_status: Optional[str] = "none"
 
 
 class ResetPasswordRequest(BaseModel):
@@ -343,6 +412,15 @@ class ModifyQuotaRequest(BaseModel):
     daily_send_quota: Optional[int] = None
     device_lock_id: Optional[str] = None
     device_lock_enabled: Optional[bool] = None
+    bluebook_access: Optional[bool] = None
+    linkedin_access: Optional[bool] = None
+    subscription_status: Optional[str] = None
+    expiry_date: Optional[str] = None
+
+
+class ModeAccessToggleRequest(BaseModel):
+    mode: str
+    enabled: Optional[bool] = None
 
 
 class OperatorBillingRequest(BaseModel):
@@ -366,6 +444,7 @@ class TemplateCreateRequest(BaseModel):
     subject_template: str
     body_template: str
     is_default: Optional[bool] = False
+    workspace_mode: Optional[str] = "google"
 
 
 class TemplateUpdateRequest(BaseModel):
@@ -374,6 +453,7 @@ class TemplateUpdateRequest(BaseModel):
     subject_template: Optional[str] = None
     body_template: Optional[str] = None
     is_default: Optional[bool] = None
+    workspace_mode: Optional[str] = None
 
 
 class BlacklistCreateRequest(BaseModel):
@@ -460,9 +540,12 @@ def create_new_operator(req: CreateOperatorRequest, admin_user: Dict[str, Any] =
             email=req.email,
             device_lock_id=req.device_lock_id,
             device_lock_enabled=req.device_lock_enabled if req.device_lock_enabled is not None else True,
-            expiry_days=req.expiry_days or 90,
+            expiry_days=req.expiry_days or 2,
             daily_scrape_quota=req.daily_scrape_quota or 200,
-            daily_send_quota=req.daily_send_quota or 50
+            daily_send_quota=req.daily_send_quota or 50,
+            bluebook_access=bool(req.bluebook_access),
+            linkedin_access=bool(req.linkedin_access),
+            subscription_status=req.subscription_status or "none",
         )
         return res
     except ValueError as e:
@@ -491,7 +574,7 @@ def reset_operator_password(user_id: str, req: ResetPasswordRequest, admin_user:
 
 @router.put("/operators/{user_id}/quotas")
 def update_operator_quotas(user_id: str, req: ModifyQuotaRequest, admin_user: Dict[str, Any] = Depends(require_admin)):
-    """Modifies quotas, device lock, and subscription period for an operator."""
+    """Modifies quotas, device lock, mode access, and subscription period for an operator."""
     um = get_user_manager()
     try:
         return um.modify_license_and_quotas(
@@ -500,7 +583,26 @@ def update_operator_quotas(user_id: str, req: ModifyQuotaRequest, admin_user: Di
             daily_scrape_quota=req.daily_scrape_quota,
             daily_send_quota=req.daily_send_quota,
             device_lock_id=req.device_lock_id,
-            device_lock_enabled=req.device_lock_enabled
+            device_lock_enabled=req.device_lock_enabled,
+            bluebook_access=req.bluebook_access,
+            linkedin_access=req.linkedin_access,
+            subscription_status=req.subscription_status,
+            expiry_date=req.expiry_date,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/operators/{user_id}/toggle-mode")
+def toggle_operator_mode_access_route(user_id: str, req: ModeAccessToggleRequest, admin_user: Dict[str, Any] = Depends(require_admin)):
+    """Admin button endpoint: grants or revokes Bluebook / LinkedIn mode access immediately in MongoDB."""
+    um = get_user_manager()
+    try:
+        return um.toggle_operator_mode_access(
+            user_id=user_id,
+            mode=req.mode,
+            enabled=req.enabled,
+            admin_username=admin_user.get("username", "admin"),
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -701,8 +803,11 @@ def delete_blacklist_rule(rule_id: str, admin_user: Dict[str, Any] = Depends(req
 # 5. MULTI-SERVICE TEMPLATE POOL
 # -------------------------------------------------------------
 @router.get("/templates")
-def list_service_templates(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """Lists proposal templates belonging to the current tenant."""
+def list_service_templates(
+    workspace_mode: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Lists proposal templates belonging to the current tenant & workspace_mode."""
     mgr = get_template_manager()
     is_admin = current_user.get("role") == "admin"
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
@@ -713,13 +818,15 @@ def list_service_templates(current_user: Dict[str, Any] = Depends(get_current_us
         owner_username=owner_u,
         tenant_id=tenant_id,
         is_admin=is_admin,
-        current_user=current_user
+        current_user=current_user,
+        workspace_mode=workspace_mode,
     )
 
 
 @router.post("/templates")
 def create_service_template(req: TemplateCreateRequest, current_user: Dict[str, Any] = Depends(get_current_user)):
     """Composes and stores a new custom service proposal template."""
+    mode = enforce_mode_access(current_user, req.workspace_mode)
     mgr = get_template_manager()
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
     op_id = current_user["id"]
@@ -733,7 +840,8 @@ def create_service_template(req: TemplateCreateRequest, current_user: Dict[str, 
             body_template=req.body_template,
             is_default=req.is_default or False,
             owner_username=owner_u,
-            tenant_id=tenant_id
+            tenant_id=tenant_id,
+            workspace_mode=mode,
         )
         try:
             get_mongo_engine().log_audit_event(
@@ -769,7 +877,8 @@ def update_service_template(template_id: str, req: TemplateUpdateRequest, curren
             is_default=req.is_default,
             owner_username=owner_u,
             tenant_id=tenant_id,
-            is_admin=is_admin
+            is_admin=is_admin,
+            workspace_mode=req.workspace_mode,
         )
     except (ValueError, PermissionError) as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -789,7 +898,7 @@ def delete_service_template(template_id: str, current_user: Dict[str, Any] = Dep
             operator_id=op_id,
             owner_username=owner_u,
             tenant_id=tenant_id,
-            is_admin=is_admin
+            is_admin=is_admin,
         )
         if not deleted:
             raise HTTPException(status_code=404, detail="Template not found.")
@@ -994,13 +1103,11 @@ def health_check():
 @router.get("/kanban/leads")
 def get_kanban_leads(
     current_user: Dict[str, Any] = Depends(get_current_user),
-    operator_id: Optional[str] = Query(None)
+    operator_id: Optional[str] = Query(None),
+    workspace_mode: Optional[str] = Query(None),
 ):
     """
-    Returns pipeline leads grouped by lifecycle status.
-    Enforces multi-tenant data isolation: operators and admin view their own leads.
-    Reads live from MongoDB Atlas first across Railway container redeployments,
-    merging with SQLite local cache so existing records persist and remain visible.
+    Returns pipeline leads grouped by lifecycle status, partitioned by tenant AND workspace_mode.
     """
     db = get_db_engine()
     owner_u = (current_user.get("username") or "").strip().lower()
@@ -1016,7 +1123,11 @@ def get_kanban_leads(
         from database.mongo_engine import get_mongo_engine
         mongo = get_mongo_engine()
         if mongo and mongo.db is not None:
-            mongo_items = mongo.find_outreach_items(current_user=current_user, operator_id=operator_id)
+            mongo_items = mongo.find_outreach_items(
+                current_user=current_user,
+                operator_id=operator_id,
+                workspace_mode=workspace_mode,
+            )
             live_mongo_active = mongo.is_live_mongo()
     except Exception as me:
         logger.warning(f"[KANBAN] MongoDB query notice: {me}")
@@ -1045,11 +1156,24 @@ def get_kanban_leads(
                 lq: Dict[str, Any] = {"$or": [{"lead_id": {"$in": lead_ids}}, {"id": {"$in": lead_ids}}]}
                 if scope_filter:
                     lq = {"$and": [lq, scope_filter]}
-                for ld in mongo.db.leads.find(lq, {"id": 1, "lead_id": 1, "quality_tag": 1, "priority_score": 1, "tech_stack": 1}):
+                for ld in mongo.db.leads.find(lq, {
+                    "id": 1, "lead_id": 1, "quality_tag": 1, "priority_score": 1, "tech_stack": 1,
+                    "website_url": 1, "phone_number": 1, "phone_numbers": 1, "workspace_mode": 1, "domain": 1,
+                }):
+                    _phones = ld.get("phone_numbers") or []
+                    _ph = (ld.get("phone_number") or (_phones[0] if _phones else "") or "").strip() or "N/A"
+                    _wurl = (ld.get("website_url") or "").strip()
+                    if not _wurl and ld.get("domain"):
+                        _dom = str(ld["domain"]).strip().lower()
+                        if _dom and _dom not in ("gmail.com", "yahoo.com", "hotmail.com", "outlook.com"):
+                            _wurl = f"https://{_dom}"
                     meta = {
                         "quality_tag": ld.get("quality_tag", "TIER-1-ESTIMATING"),
                         "priority_score": ld.get("priority_score", 85),
                         "tech_stack": ld.get("tech_stack") or [],
+                        "website_url": _wurl,
+                        "phone_number": _ph,
+                        "workspace_mode": (ld.get("workspace_mode") or "google").strip().lower(),
                     }
                     if ld.get("lead_id"):
                         lead_meta_map[ld["lead_id"]] = meta
@@ -1065,10 +1189,25 @@ def get_kanban_leads(
                 item.setdefault("priority_score", lead_meta_map[lid]["priority_score"])
                 if not item.get("tech_stack"):
                     item["tech_stack"] = lead_meta_map[lid]["tech_stack"]
+                if not item.get("website_url"):
+                    item["website_url"] = lead_meta_map[lid]["website_url"]
+                if not item.get("phone_number") or item.get("phone_number") == "N/A":
+                    item["phone_number"] = lead_meta_map[lid]["phone_number"]
+                if not item.get("workspace_mode"):
+                    item["workspace_mode"] = lead_meta_map[lid]["workspace_mode"]
             else:
                 item.setdefault("quality_tag", "TIER-1-ESTIMATING")
                 item.setdefault("priority_score", 85)
                 item.setdefault("tech_stack", [])
+            if not item.get("website_url") and "@" in str(item.get("recipient") or ""):
+                _edom = str(item["recipient"]).split("@")[-1].strip().lower()
+                if _edom and _edom not in ("gmail.com", "yahoo.com", "hotmail.com", "outlook.com"):
+                    item["website_url"] = f"https://{_edom}"
+            item.setdefault("website_url", "")
+            if not str(item.get("phone_number") or "").strip():
+                item["phone_number"] = "N/A"
+            if not str(item.get("workspace_mode") or "").strip():
+                item["workspace_mode"] = "google"
         return items
 
     # 2. Query local SQLite (for offline/test mode)
@@ -1081,7 +1220,10 @@ def get_kanban_leads(
                        opened_at, bounced_at, bounce_reason, replied_at, reply_snippet, created_at,
                        COALESCE(industry_niche, 'Commercial Construction') as industry_niche,
                        COALESCE(industry_niche, 'Commercial Construction') as niche,
-                       COALESCE(tenant_id, operator_id) as tenant_id
+                       COALESCE(tenant_id, operator_id) as tenant_id,
+                       COALESCE(workspace_mode, 'google') as workspace_mode,
+                       COALESCE(website_url, '') as website_url,
+                       COALESCE(phone_number, 'N/A') as phone_number
                 FROM outreach_queue
                 WHERE (tenant_id = ? OR operator_id = ? OR lower(owner_username) = ?)
                 ORDER BY created_at DESC
@@ -1094,7 +1236,10 @@ def get_kanban_leads(
                        opened_at, bounced_at, bounce_reason, replied_at, reply_snippet, created_at,
                        COALESCE(industry_niche, 'Commercial Construction') as industry_niche,
                        COALESCE(industry_niche, 'Commercial Construction') as niche,
-                       COALESCE(tenant_id, operator_id) as tenant_id
+                       COALESCE(tenant_id, operator_id) as tenant_id,
+                       COALESCE(workspace_mode, 'google') as workspace_mode,
+                       COALESCE(website_url, '') as website_url,
+                       COALESCE(phone_number, 'N/A') as phone_number
                 FROM outreach_queue
                 WHERE (
                     tenant_id IN (?, 'admin', 'global', '') OR tenant_id IS NULL OR
@@ -1111,7 +1256,10 @@ def get_kanban_leads(
                        opened_at, bounced_at, bounce_reason, replied_at, reply_snippet, created_at,
                        COALESCE(industry_niche, 'Commercial Construction') as industry_niche,
                        COALESCE(industry_niche, 'Commercial Construction') as niche,
-                       COALESCE(tenant_id, operator_id) as tenant_id
+                       COALESCE(tenant_id, operator_id) as tenant_id,
+                       COALESCE(workspace_mode, 'google') as workspace_mode,
+                       COALESCE(website_url, '') as website_url,
+                       COALESCE(phone_number, 'N/A') as phone_number
                 FROM outreach_queue
                 WHERE (tenant_id = ? OR lower(owner_username) = ? OR operator_id = ?)
                 ORDER BY created_at DESC
@@ -1131,6 +1279,10 @@ def get_kanban_leads(
                 items_by_id[s_id] = s_item
 
         items = list(items_by_id.values())
+        if workspace_mode:
+            from database.mongo_engine import normalize_workspace_mode
+            target_mode = normalize_workspace_mode(workspace_mode)
+            items = [it for it in items if normalize_workspace_mode(it.get("workspace_mode")) == target_mode]
 
         # Normalize stage integrity:
         # - Never collapse distinct queue_ids just because recipient email was overridden to the same test address.
@@ -1171,7 +1323,7 @@ def get_kanban_leads(
                     pass
                 lead_meta_map[vr["id"]] = meta
 
-        # Hydrate queue items with tech metadata
+        # Hydrate queue items with tech metadata + 4 core lead fields
         for item in items:
             lid = item.get("lead_id")
             if lid and lid in lead_meta_map:
@@ -1182,6 +1334,15 @@ def get_kanban_leads(
                 item.setdefault("quality_tag", "TIER-1-ESTIMATING")
                 item.setdefault("priority_score", 85)
                 item.setdefault("tech_stack", [])
+            if not item.get("website_url") and "@" in str(item.get("recipient") or ""):
+                _edom = str(item["recipient"]).split("@")[-1].strip().lower()
+                if _edom and _edom not in ("gmail.com", "yahoo.com", "hotmail.com", "outlook.com"):
+                    item["website_url"] = f"https://{_edom}"
+            item.setdefault("website_url", "")
+            if not str(item.get("phone_number") or "").strip():
+                item["phone_number"] = "N/A"
+            if not str(item.get("workspace_mode") or "").strip():
+                item["workspace_mode"] = "google"
 
         return items
 
@@ -1190,8 +1351,11 @@ def get_kanban_leads(
 # 8. HUMAN APPROVAL GATE (OPERATOR & ADMIN ACCESS)
 # -------------------------------------------------------------
 @router.get("/outreach/pending")
-def get_pending_outreach_approvals(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """Lists items held in the mandatory approval gate for this tenant."""
+def get_pending_outreach_approvals(
+    workspace_mode: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Lists items held in the mandatory approval gate for this tenant & workspace_mode."""
     gate = get_approval_gate()
     is_admin = current_user.get("role") == "admin"
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
@@ -1202,13 +1366,15 @@ def get_pending_outreach_approvals(current_user: Dict[str, Any] = Depends(get_cu
         owner_username=owner_u,
         tenant_id=tenant_id,
         is_admin=is_admin,
-        current_user=current_user
+        current_user=current_user,
+        workspace_mode=workspace_mode,
     )
 
 
 @router.post("/outreach/approve")
 def approve_outreach_item(req: ApproveOutreachRequest, current_user: Dict[str, Any] = Depends(get_current_user)):
     """Authorizes outreach item. Strictly scoped per user workspace."""
+    enforce_active_plan(current_user)
     gate = get_approval_gate()
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
     op_id = current_user["id"]
@@ -1288,6 +1454,7 @@ def purge_unapproved_gate(current_user: Dict[str, Any] = Depends(get_current_use
 @router.post("/outreach/batch-approve")
 def batch_approve_outreach(req: BatchApproveRequest, current_user: Dict[str, Any] = Depends(get_current_user)):
     """Batch approves all pending outreach items held in the gate for this tenant."""
+    enforce_active_plan(current_user)
     gate = get_approval_gate()
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
     op_id = current_user["id"]
@@ -1322,6 +1489,7 @@ def dispatch_approved_item(
     Wraps execution in try/finally so the current user's engine status always
     resets cleanly from DISPATCHING back to RUNNING.
     """
+    enforce_active_plan(current_user)
     gate = get_approval_gate()
     worker = get_dispatcher_worker()
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
@@ -1390,6 +1558,7 @@ def dispatch_now_trigger(
     Wraps dispatch execution in try/finally so the user's engine status always resets cleanly
     from DISPATCHING back to RUNNING even on error or timeout.
     """
+    enforce_active_plan(current_user)
     gate = get_approval_gate()
     worker = get_dispatcher_worker()
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
@@ -1397,6 +1566,7 @@ def dispatch_now_trigger(
     owner_u = (current_user.get("username") or "").strip().lower()
     effective_bypass = True if req is None or req.bypass_window is None else bool(req.bypass_window)
     limit = req.limit if req else None
+    req_mode = req.workspace_mode if (req and req.workspace_mode) else None
 
     # Pre-flight quota & account validity verification via MongoDB
     mongo = get_mongo_engine()
@@ -1462,7 +1632,7 @@ def dispatch_now_trigger(
                 dispatch_res = {"success": False, "error": str(e)}
                 raise HTTPException(status_code=400, detail=str(e))
 
-        res = gate.dispatch_ready_queue(bypass_window=effective_bypass, operator_id=op_id, owner_username=owner_u, limit=limit)
+        res = gate.dispatch_ready_queue(bypass_window=effective_bypass, operator_id=op_id, owner_username=owner_u, limit=limit, workspace_mode=req_mode)
         dispatch_res = res
         dispatched_count = int(res.get("dispatched_count", 0))
         if dispatched_count > 0:
@@ -1524,15 +1694,11 @@ async def trigger_dispatcher_run_now(
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
     """Triggers an immediate dispatcher execution cycle strictly scoped to the current user's workspace."""
-    if current_user.get("role") != "admin":
-        if int(current_user.get("is_active", 1)) != 1:
-            raise HTTPException(status_code=403, detail="Operator account access has been revoked.")
+    enforce_active_plan(current_user)
     worker = get_dispatcher_worker()
     op_id = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
     bypass = True if req is None or req.bypass_window is None else bool(req.bypass_window)
-    res = await worker.execute_cycle(bypass_window=bypass, operator_id=op_id, owner_username=owner_u)
-    return res
     res = await worker.execute_cycle(bypass_window=bypass, operator_id=op_id, owner_username=owner_u)
     return res
 
@@ -1585,8 +1751,11 @@ def get_target_timezone_preview(
 # -------------------------------------------------------------
 @router.get("/outreach/mailboxes")
 @router.get("/mailboxes")
-def list_enrolled_mailboxes(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """Returns sending mailboxes. Strictly scoped per user workspace."""
+def list_enrolled_mailboxes(
+    workspace_mode: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Returns sending mailboxes strictly scoped per user workspace & workspace_mode."""
     rotator = get_inbox_rotator()
     is_admin = current_user.get("role") == "admin"
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
@@ -1597,13 +1766,15 @@ def list_enrolled_mailboxes(current_user: Dict[str, Any] = Depends(get_current_u
         owner_username=owner_u,
         tenant_id=tenant_id,
         is_admin=is_admin,
-        current_user=current_user
+        current_user=current_user,
+        workspace_mode=workspace_mode,
     )
 
 
 @router.post("/mailboxes")
 def enroll_mailbox(req: MailboxCreateRequest, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """Enrolls an active SMTP profile with per-mailbox daily sending cap and optional webhook relay."""
+    """Enrolls a Google/Gmail, Microsoft 365, or Custom SMTP mailbox profile into MongoDB + rotator."""
+    enforce_active_plan(current_user)
     rotator = get_inbox_rotator()
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
     op_id = current_user["id"]
@@ -1629,7 +1800,9 @@ def enroll_mailbox(req: MailboxCreateRequest, current_user: Dict[str, Any] = Dep
             imap_username=req.imap_username or req.email_address,
             imap_password=req.imap_password or "",
             webhook_url=req.webhook_url or "",
-            tenant_id=tenant_id
+            tenant_id=tenant_id,
+            provider=req.provider,
+            workspace_mode=req.workspace_mode or "google",
         )
         try:
             get_mongo_engine().log_audit_event(
@@ -1711,6 +1884,13 @@ def update_mailbox(mailbox_id: str, req: MailboxUpdateRequest, current_user: Dic
         if req.daily_limit is not None:
             fields.append("daily_limit = ?"); values.append(req.daily_limit)
             mongo_updates["daily_limit"] = req.daily_limit
+        if req.provider is not None:
+            fields.append("provider = ?"); values.append(req.provider.strip().lower())
+            mongo_updates["provider"] = req.provider.strip().lower()
+        if req.workspace_mode is not None:
+            wm = req.workspace_mode.strip().lower()
+            fields.append("workspace_mode = ?"); values.append(wm)
+            mongo_updates["workspace_mode"] = wm
         if req.smtp_host is not None:
             fields.append("smtp_host = ?"); values.append(req.smtp_host.strip())
             mongo_updates["smtp_host"] = req.smtp_host.strip()
@@ -1817,15 +1997,23 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
         raise HTTPException(status_code=403, detail="Forbidden: You can only test your own mailboxes.")
 
     email_addr = (mb.get("email_address") or "").strip()
+    provider_val = (mb.get("provider") or "").strip().lower()
     webhook_url = (mb.get("webhook_url") or "").strip()
-    imap_host = (mb.get("imap_host") or "imap.gmail.com").strip()
+    imap_host = (mb.get("imap_host") or "").strip()
     imap_port = int(mb.get("imap_port") or 993)
     imap_user = (mb.get("imap_username") or mb.get("smtp_username") or email_addr).strip()
     imap_pwd = re.sub(r'\s+', '', mb.get("imap_password") or mb.get("smtp_password") or "")
-    smtp_host = (mb.get("smtp_host") or "smtp.gmail.com").strip()
+    smtp_host = (mb.get("smtp_host") or "").strip()
     smtp_port = int(mb.get("smtp_port") or 587)
     smtp_user = (mb.get("smtp_username") or email_addr).strip()
     smtp_pwd = re.sub(r'\s+', '', mb.get("smtp_password") or "")
+
+    from core.outreach.inbox_rotator import build_imap_candidates, build_smtp_candidates, resolve_provider_defaults
+    prov_defs = resolve_provider_defaults(email_addr, provider=provider_val, smtp_host=smtp_host, smtp_port=smtp_port, imap_host=imap_host, imap_port=imap_port)
+    imap_host = prov_defs["imap_host"]
+    imap_port = prov_defs["imap_port"]
+    smtp_host = prov_defs["smtp_host"]
+    smtp_port = prov_defs["smtp_port"]
 
     webhook_res: Dict[str, Any] = {"configured": bool(webhook_url), "ok": False, "detail": "Not configured"}
     if webhook_url:
@@ -1838,38 +2026,85 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
 
     imap_res: Dict[str, Any] = {"ok": False, "detail": "Missing IMAP credentials"}
     if imap_user and imap_pwd:
-        try:
-            m = imaplib.IMAP4_SSL(imap_host, imap_port, timeout=8)
-            m.login(imap_user, imap_pwd)
-            m.logout()
-            imap_res = {"ok": True, "detail": f"Authenticated {imap_host}:{imap_port} (SSL/TLS)"}
-        except Exception as ie:
-            imap_res = {"ok": False, "detail": f"{type(ie).__name__}: {str(ie)}"}
+        last_ie = None
+        for c_host, c_port in build_imap_candidates(email_addr, provider=prov_defs["provider"], primary_host=imap_host, primary_port=imap_port):
+            try:
+                m = imaplib.IMAP4_SSL(c_host, c_port, timeout=7)
+                m.login(imap_user, imap_pwd)
+                m.logout()
+                imap_res = {"ok": True, "detail": f"Authenticated {c_host}:{c_port} (SSL/TLS)"}
+                if (c_host, c_port) != (mb.get("imap_host"), mb.get("imap_port")):
+                    try:
+                        with db.get_connection() as uconn:
+                            uconn.execute("UPDATE mailbox_rotator SET imap_host = ?, imap_port = ? WHERE id = ?", (c_host, c_port, mailbox_id))
+                            uconn.commit()
+                        _mx_t = get_mongo_engine()
+                        if _mx_t and _mx_t.db is not None:
+                            _mx_t.db.mailboxes.update_one({"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]}, {"$set": {"imap_host": c_host, "imap_port": c_port}})
+                    except Exception:
+                        pass
+                break
+            except Exception as ie:
+                last_ie = ie
+        if not imap_res["ok"] and last_ie:
+            imap_res = {"ok": False, "detail": f"{type(last_ie).__name__}: {str(last_ie)}"}
 
     smtp_res: Dict[str, Any] = {"ok": False, "detail": "Missing SMTP credentials"}
     if smtp_user and smtp_pwd:
-        try:
-            if smtp_port == 465:
-                s = smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=6)
-                s.ehlo()
-            else:
-                s = smtplib.SMTP(smtp_host, smtp_port, timeout=6)
-                s.ehlo()
-                s.starttls()
-                s.ehlo()
-            s.login(smtp_user, smtp_pwd)
-            s.quit()
-            smtp_res = {"ok": True, "detail": f"Authenticated {smtp_host}:{smtp_port}"}
-        except Exception as se:
-            smtp_res = {"ok": False, "detail": f"{type(se).__name__}: {str(se)} (Use HTTPS Webhook if port blocked)"}
+        last_se = None
+        for s_host, s_port in build_smtp_candidates(email_addr, provider=prov_defs["provider"], primary_host=smtp_host, primary_port=smtp_port):
+            s = None
+            try:
+                if s_port == 465:
+                    s = smtplib.SMTP_SSL(s_host, s_port, timeout=6)
+                    s.ehlo()
+                else:
+                    s = smtplib.SMTP(s_host, s_port, timeout=6)
+                    s.ehlo()
+                    s.starttls()
+                    s.ehlo()
+                s.login(smtp_user, smtp_pwd)
+                s.quit()
+                smtp_res = {"ok": True, "detail": f"Authenticated {s_host}:{s_port}"}
+                if (s_host, s_port) != (mb.get("smtp_host"), mb.get("smtp_port")):
+                    try:
+                        with db.get_connection() as uconn:
+                            uconn.execute("UPDATE mailbox_rotator SET smtp_host = ?, smtp_port = ? WHERE id = ?", (s_host, s_port, mailbox_id))
+                            uconn.commit()
+                        _mx_t = get_mongo_engine()
+                        if _mx_t and _mx_t.db is not None:
+                            _mx_t.db.mailboxes.update_one({"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]}, {"$set": {"smtp_host": s_host, "smtp_port": s_port}})
+                    except Exception:
+                        pass
+                break
+            except Exception as se:
+                last_se = se
+                try:
+                    if s:
+                        s.close()
+                except Exception:
+                    pass
+                if not isinstance(se, (TimeoutError, ConnectionRefusedError, OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)):
+                    break
+        if not smtp_res["ok"] and last_se:
+            smtp_res = {"ok": False, "detail": f"{type(last_se).__name__}: {str(last_se)} (Try HTTPS Webhook if port blocked)"}
+
+    dns_health: Dict[str, Any] = {}
+    try:
+        from core.outreach.mx_verifier import check_sender_dns_health
+        dns_health = check_sender_dns_health(email_addr)
+    except Exception:
+        pass
 
     return {
         "success": bool(imap_res["ok"] and (webhook_res["ok"] or smtp_res["ok"])),
         "mailbox": email_addr,
+        "provider": prov_defs["provider"],
         "recommended_relay": "WEBHOOK" if webhook_res["ok"] else ("SMTP" if smtp_res["ok"] else "CONFIGURE_WEBHOOK"),
         "webhook": webhook_res,
         "imap": imap_res,
         "smtp": smtp_res,
+        "dns_health": dns_health,
     }
 
 
@@ -1965,13 +2200,21 @@ def delete_mailbox(mailbox_id: str, current_user: Dict[str, Any] = Depends(get_c
 # 10. HOT LEADS, REPLIES & IMAP BOUNCE LISTENER
 # -------------------------------------------------------------
 @router.get("/outreach/hot-leads")
-def get_hot_leads(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """Returns detected Hot Leads strictly scoped for this user."""
+def get_hot_leads(
+    workspace_mode: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Returns detected Hot Leads strictly scoped for this user & optional workspace_mode."""
     listener = get_reply_listener()
     target_op = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
     is_admin = current_user.get("role") == "admin"
-    return listener.get_hot_lead_alerts(operator_id=target_op, owner_username=owner_u, is_admin=is_admin)
+    return listener.get_hot_lead_alerts(
+        operator_id=target_op,
+        owner_username=owner_u,
+        is_admin=is_admin,
+        workspace_mode=workspace_mode,
+    )
 
 
 @router.post("/outreach/send-hot-reply")
@@ -2120,23 +2363,49 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
             msg["In-Reply-To"] = orig_msg_id
             msg["References"] = orig_msg_id
 
-        # Live SMTP Transmission
-        try:
-            if smtp_port == 465:
-                server = smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=25.0)
-                server.ehlo()
-            else:
-                server = smtplib.SMTP(smtp_host, smtp_port, timeout=25.0)
-                server.ehlo()
-                server.starttls()
-                server.ehlo()
+    enforce_active_plan(current_user)
+    try:
+        get_user_manager().check_and_consume_quota(target_op, quota_type="send", amount=1, consume=False)
+    except PermissionError as q_err:
+        raise HTTPException(status_code=403, detail=str(q_err))
+    except Exception:
+        pass
 
-            server.login(smtp_user, smtp_pwd)
-            send_errs = server.sendmail(sender, [req.recipient.strip()], msg.as_string())
-            server.quit()
-            if send_errs:
-                raise smtplib.SMTPException(f"Recipients refused by server: {send_errs}")
-        except Exception as e:
+    # Live SMTP Transmission with multi-provider port/host fallback
+        from core.outreach.inbox_rotator import build_smtp_candidates
+        last_hr_err = None
+        sent_hr = False
+        for h_host, h_port in build_smtp_candidates(sender, provider=mb.get("provider"), primary_host=smtp_host, primary_port=smtp_port):
+            server = None
+            try:
+                if h_port == 465:
+                    server = smtplib.SMTP_SSL(h_host, h_port, timeout=12.0)
+                    server.ehlo()
+                else:
+                    server = smtplib.SMTP(h_host, h_port, timeout=12.0)
+                    server.ehlo()
+                    server.starttls()
+                    server.ehlo()
+
+                server.login(smtp_user, smtp_pwd)
+                send_errs = server.sendmail(sender, [req.recipient.strip()], msg.as_string())
+                server.quit()
+                if send_errs:
+                    raise smtplib.SMTPException(f"Recipients refused by server: {send_errs}")
+                sent_hr = True
+                break
+            except Exception as e:
+                last_hr_err = e
+                try:
+                    if server:
+                        server.close()
+                except Exception:
+                    pass
+                if isinstance(e, (TimeoutError, ConnectionRefusedError, OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)):
+                    continue
+                break
+        if not sent_hr:
+            e = last_hr_err or RuntimeError("SMTP hot-reply failed.")
             err_msg = f"{type(e).__name__}: {str(e)}"
             if webhook_err:
                 err_msg += f" (Webhook attempt also failed: {webhook_err})"
@@ -2144,6 +2413,10 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
             raise HTTPException(status_code=500, detail=f"Dispatch failed: {err_msg}")
 
     rotator.record_email_dispatched(mb_id or sender, operator_id=target_op, owner_username=owner_u, tenant_id=tenant_id)
+    try:
+        get_user_manager().check_and_consume_quota(target_op, quota_type="send", amount=1, consume=True)
+    except Exception:
+        pass
 
     now_iso = datetime.now(timezone.utc).isoformat()
     dispatched_via_str = "WEBHOOK" if dispatched else "SMTP"
@@ -2366,8 +2639,9 @@ def sync_inbound_replies(current_user: Dict[str, Any] = Depends(get_current_user
     """
     Manual trigger to scan recent messages across inboxes via IMAP (Port 993, SSL/TLS).
     Matches incoming From addresses against leads currently in 'Dispatched' (SENT) status,
-    transitions matched leads to 'REPLIED', and returns count of newly detected replies.
+    transitions matched leads to 'REPLIED' / 'HOT_LEAD', and returns count of newly detected replies.
     """
+    enforce_active_plan(current_user)
     listener = get_reply_listener()
     target_op = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
@@ -2424,12 +2698,13 @@ def poll_imap_inboxes(current_user: Dict[str, Any] = Depends(get_current_user)):
 @router.get("/analytics/deliverability")
 def get_deliverability_analytics(
     operator_id: Optional[str] = None,
+    workspace_mode: Optional[str] = Query(None),
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
     """
     Visual metric indicators tracking:
     Open Rates %, Bounce Rates %, Conversion Rates %, Sent, Delivered, and Suppressed.
-    Strictly scoped per user workspace and backed by live MongoDB with SQLite fallback.
+    Strictly scoped per user workspace & workspace_mode and backed by live MongoDB.
     """
     op_id = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
@@ -2445,10 +2720,14 @@ def get_deliverability_analytics(
     try:
         mongo = get_mongo_engine()
         if mongo and mongo.db is not None:
+            from database.mongo_engine import build_mode_filter
             m_filter: Dict[str, Any] = mongo.build_scope_filter(
                 current_user=current_user,
                 operator_id=operator_id if is_admin else None
             )
+            mf = build_mode_filter(workspace_mode)
+            if mf:
+                m_filter = {"$and": [m_filter, mf]} if m_filter else mf
 
             def _scoped(extra: Dict[str, Any]) -> Dict[str, Any]:
                 return {"$and": [m_filter, extra]} if m_filter else extra
@@ -2513,6 +2792,17 @@ def get_deliverability_analytics(
             q_filter = "WHERE (lower(owner_username) = ? OR operator_id = ?)"
             q_params = [owner_u, op_id]
 
+        q_filter_sup = q_filter
+        q_params_sup = list(q_params)
+        if workspace_mode:
+            from database.mongo_engine import normalize_workspace_mode
+            t_mode = normalize_workspace_mode(workspace_mode)
+            if t_mode == "google":
+                q_filter = f"{q_filter} AND (workspace_mode IS NULL OR workspace_mode = '' OR lower(workspace_mode) = 'google')"
+            else:
+                q_filter = f"{q_filter} AND lower(workspace_mode) = ?"
+                q_params.append(t_mode)
+
         sq_sent = conn.execute(f"""
             SELECT count(*) FROM outreach_queue
             {q_filter} AND (
@@ -2532,7 +2822,7 @@ def get_deliverability_analytics(
         sq_hot = max(sq_queue_hot, sq_inbox_hot)
 
         sq_queued = conn.execute(f"SELECT count(*) FROM outreach_queue {q_filter} AND status = 'PENDING_APPROVAL'", q_params).fetchone()[0]
-        sq_suppressed = conn.execute(f"SELECT count(*) FROM suppressed_entities {q_filter}", q_params).fetchone()[0]
+        sq_suppressed = conn.execute(f"SELECT count(*) FROM suppressed_entities {q_filter_sup}", q_params_sup).fetchone()[0]
 
     total_sent = max(mongo_sent, sq_sent)
     total_opened = max(mongo_opened, sq_opened)
@@ -2944,17 +3234,23 @@ async def _run_scrape_job(
     if not region:
         region = prof_region or "Global"
 
+    from database.mongo_engine import normalize_workspace_mode, get_mongo_engine
+    mode = normalize_workspace_mode(getattr(req, "workspace_mode", None))
+    state_str = (getattr(req, "state", None) or "").strip()
+    linkedin_type = (getattr(req, "linkedin_target_type", None) or "company").strip().lower()
+    job_title = (getattr(req, "job_title", None) or "").strip()
+
     raw_limit = 20 if req.max_results is None else int(req.max_results)
     limit = max(1, min(raw_limit, 100))
     owner = (owner_username or "").strip().lower()
     op_id = (op_id or "").strip()
 
     logger.info(
-        f"[HUNT:{job_id}] Launching scrape pipeline: region='{region}', country='{country}', "
-        f"city='{city_override}', niche='{niche}', limit={limit}, operator='{op_id}', owner='{owner}'"
+        f"[HUNT:{job_id}] Launching scrape pipeline: mode='{mode}', region='{region}', country='{country}', "
+        f"city='{city_override}', state='{state_str}', niche='{niche}', limit={limit}, operator='{op_id}', owner='{owner}'"
     )
     print(
-        f"[HUNT:{job_id}] ▶ START — region='{region}' country='{country}' city='{city_override}' "
+        f"[HUNT:{job_id}] ▶ START — mode='{mode}' region='{region}' country='{country}' city='{city_override}' "
         f"niche='{niche}' limit={limit} operator='{op_id}' owner='{owner}'",
         flush=True,
     )
@@ -2962,19 +3258,31 @@ async def _run_scrape_job(
     # ── Pre-load known domains for zero-dup discovery exclusion (scoped strictly to current user) ─────────────
     _existing_domains: set = set()
     try:
-        with db.get_connection() as _pre_conn:
-            if owner:
-                _d_rows = _pre_conn.execute("""
-                    SELECT normalized_key FROM dedup_registry
-                    WHERE entity_type='domain' AND lower(owner_username) = ?
-                """, (owner,)).fetchall()
-                _existing_domains = {r[0].strip().lower() for r in _d_rows if r[0]}
-            _q_rows = _pre_conn.execute("""
-                SELECT DISTINCT lower(substr(recipient, instr(recipient,'@')+1)) FROM outreach_queue
-                WHERE status != 'BOUNCED' AND (lower(owner_username) = ? OR operator_id = ?)
-            """, (owner, op_id)).fetchall()
-            _existing_domains.update(r[0] for r in _q_rows if r[0])
-        logger.info(f"[HUNT:{job_id}] Pre-loaded {len(_existing_domains)} known domains for user '{owner}' dedup exclusion.")
+        mongo_pre = get_mongo_engine()
+        if mode == "google":
+            if mongo_pre and mongo_pre.db is not None and mongo_pre.is_live_mongo():
+                m_scope = mongo_pre.build_scope_filter(operator_id=op_id, owner_username=owner)
+                q_cond = {"status": {"$ne": "BOUNCED"}}
+                if m_scope:
+                    q_cond = {"$and": [q_cond, m_scope]}
+                for doc in mongo_pre.db.outreach.find(q_cond, {"recipient": 1}):
+                    rec = (doc.get("recipient") or "").strip().lower()
+                    if "@" in rec:
+                        _existing_domains.add(rec.split("@")[-1])
+            else:
+                with db.get_connection() as _pre_conn:
+                    if owner:
+                        _d_rows = _pre_conn.execute("""
+                            SELECT normalized_key FROM dedup_registry
+                            WHERE entity_type='domain' AND lower(owner_username) = ?
+                        """, (owner,)).fetchall()
+                        _existing_domains = {r[0].strip().lower() for r in _d_rows if r[0]}
+                    _q_rows = _pre_conn.execute("""
+                        SELECT DISTINCT lower(substr(recipient, instr(recipient,'@')+1)) FROM outreach_queue
+                        WHERE status != 'BOUNCED' AND (lower(owner_username) = ? OR operator_id = ?)
+                    """, (owner, op_id)).fetchall()
+                    _existing_domains.update(r[0] for r in _q_rows if r[0])
+        logger.info(f"[HUNT:{job_id}] Pre-loaded {len(_existing_domains)} known domains for mode='{mode}' user '{owner}' dedup exclusion.")
     except Exception as _pre_e:
         logger.warning(f"[HUNT:{job_id}] Pre-load dedup error: {_pre_e}")
 
@@ -3012,11 +3320,17 @@ async def _run_scrape_job(
         crawl_sem = asyncio.Semaphore(8)
         db_lock = asyncio.Lock()
 
-        # Build progressive query batches
-        query_batches: List[List[str]] = LocalizationEngine.generate_query_batches(country, city_override, niche, batch_size=3)
-        if not query_batches:
-            single_queries = LocalizationEngine.generate_localized_queries(country, city_override, niche)
-            query_batches = [single_queries] if single_queries else []
+        # Build progressive query batches per active workspace mode
+        if mode == "bluebook":
+            query_batches = [SearchDiscoveryAgent.build_bluebook_queries(niche, city_override, state_str or country)]
+        elif mode == "linkedin":
+            loc_combo = " ".join(p for p in (city_override, state_str, country) if p).strip()
+            query_batches = [SearchDiscoveryAgent.build_linkedin_queries(linkedin_type, job_title, niche, loc_combo)]
+        else:
+            query_batches = LocalizationEngine.generate_query_batches(country, city_override, niche, batch_size=3)
+            if not query_batches:
+                single_queries = LocalizationEngine.generate_localized_queries(country, city_override, niche)
+                query_batches = [single_queries] if single_queries else []
 
         # Prepare fallback sources
         niche_synonyms = _get_niche_synonyms(niche)
@@ -3034,41 +3348,57 @@ async def _run_scrape_job(
                 return
             domain_part = clean_url.split("/")[2] if "//" in clean_url else clean_url.split("/")[0]
             domain_part = domain_part.replace("www.", "").split(":")[0].lower()
-            tried_domains.add(domain_part)
+            is_directory_mode = mode in ("bluebook", "linkedin")
+            tried_domains.add(clean_url.lower() if is_directory_mode else domain_part)
 
-            is_bl, bl_reason = blacklist_mgr.is_domain_blacklisted(domain_part)
-            if is_bl:
-                async with db_lock:
-                    rejected_leads.append({"domain": domain_part, "url": clean_url, "reason": "BLACKLIST_BLOCKED", "details": bl_reason})
-                return
-
-            if reply_listener.is_suppressed(domain_part, operator_id=op_id, owner_username=owner):
-                async with db_lock:
-                    rejected_leads.append({"domain": domain_part, "url": clean_url, "reason": "SUPPRESSION_BLOCKED", "details": "Domain in suppression list"})
-                return
-
-            try:
-                with db.get_connection() as _dedup_conn:
-                    _hist_seen, _hist_reason = is_historically_seen(domain_part, "", _dedup_conn, owner_username=owner, operator_id=op_id)
-                if _hist_seen:
+            if not is_directory_mode:
+                is_bl, bl_reason = blacklist_mgr.is_domain_blacklisted(domain_part)
+                if is_bl:
                     async with db_lock:
-                        rejected_leads.append({"domain": domain_part, "url": clean_url, "reason": "HISTORICAL_DUPLICATE", "details": _hist_reason})
+                        rejected_leads.append({"domain": domain_part, "url": clean_url, "reason": "BLACKLIST_BLOCKED", "details": bl_reason})
                     return
-            except Exception as _dedup_err:
-                logger.debug(f"[HUNT:{job_id}] Dedup check error: {_dedup_err}")
 
-            known_meta = discovery_agent.discovered_metadata.get(domain_part) if hasattr(discovery_agent, "discovered_metadata") else None
+                if reply_listener.is_suppressed(domain_part, operator_id=op_id, owner_username=owner):
+                    async with db_lock:
+                        rejected_leads.append({"domain": domain_part, "url": clean_url, "reason": "SUPPRESSION_BLOCKED", "details": "Domain in suppression list"})
+                    return
+
+                try:
+                    with db.get_connection() as _dedup_conn:
+                        _hist_seen, _hist_reason = is_historically_seen(domain_part, "", _dedup_conn, owner_username=owner, operator_id=op_id)
+                    if _hist_seen:
+                        async with db_lock:
+                            rejected_leads.append({"domain": domain_part, "url": clean_url, "reason": "HISTORICAL_DUPLICATE", "details": _hist_reason})
+                        return
+                except Exception as _dedup_err:
+                    logger.debug(f"[HUNT:{job_id}] Dedup check error: {_dedup_err}")
+
+            known_meta = None
+            if hasattr(discovery_agent, "discovered_metadata"):
+                known_meta = discovery_agent.discovered_metadata.get(clean_url) or discovery_agent.discovered_metadata.get(domain_part)
             async with crawl_sem:
                 if _cancelled() or len(verified_leads) >= limit:
                     return
-                lead = await scraper.scrape_url(
-                    url=clean_url,
-                    country=country,
-                    city=city_override,
-                    niche=niche,
-                    is_cancelled=_cancelled,
-                    known_metadata=known_meta,
-                )
+                if mode == "google":
+                    lead = await scraper.scrape_url(
+                        url=clean_url,
+                        country=country,
+                        city=city_override,
+                        niche=niche,
+                        is_cancelled=_cancelled,
+                        known_metadata=known_meta,
+                    )
+                else:
+                    lead = await scraper.scrape_mode_candidate(
+                        url=clean_url,
+                        workspace_mode=mode,
+                        discovery_agent=discovery_agent,
+                        country=country,
+                        city=city_override,
+                        niche=niche,
+                        is_cancelled=_cancelled,
+                        known_metadata=known_meta,
+                    )
 
             if _cancelled():
                 return
@@ -3124,6 +3454,13 @@ async def _run_scrape_job(
                     contact_lead.primary_email = target_email
                     contact_lead.primary_email_tier = scraped_em.tier
                     contact_lead.priority_score = max(scraped_em.priority_score, lead.priority_score)
+                    contact_lead.workspace_mode = mode
+                    lead_site_url = (contact_lead.website_url or "").strip() or (
+                        f"https://{contact_lead.domain}" if contact_lead.domain and contact_lead.domain not in ("gmail.com", "yahoo.com", "hotmail.com", "outlook.com") else clean_url
+                    )
+                    contact_lead.website_url = lead_site_url
+                    lead_phones = getattr(contact_lead, "phone_numbers", None) or []
+                    lead_phone = (lead_phones[0] if lead_phones else "").strip() or "N/A"
 
                     pres = await asyncio.to_thread(
                         orchestrator.process_and_preserve_lead,
@@ -3141,6 +3478,9 @@ async def _run_scrape_job(
                         "domain": contact_lead.domain,
                         "company_name": contact_lead.company_name,
                         "primary_email": target_email,
+                        "website_url": lead_site_url,
+                        "phone_number": lead_phone,
+                        "workspace_mode": mode,
                         "email_tier": contact_lead.primary_email_tier.value,
                         "quality_tag": contact_lead.quality_tag,
                         "priority_score": contact_lead.priority_score,
@@ -3160,15 +3500,19 @@ async def _run_scrape_job(
                             operator_id=op_id,
                             owner_username=owner,
                             city=city_override,
-                            tenant_id=t_id
+                            tenant_id=t_id,
+                            workspace_mode=mode,
+                            website_url=lead_site_url,
+                            phone_number=lead_phone,
                         )
                         if q_res.get("queue_id"):
                             verified_leads.append(pres)
                             saved_any_for_company = True
-                            print(f"[HUNT:{job_id}] ✓ VERIFIED #{len(verified_leads)}/{limit} — {lead.domain} <{target_email}> ({scraped_em.tier.value})", flush=True)
+                            print(f"[HUNT:{job_id}] ✓ VERIFIED #{len(verified_leads)}/{limit} [{mode}] — {lead.domain} <{target_email}> ({scraped_em.tier.value})", flush=True)
                             try:
+                                _reg_dom = "" if is_directory_mode else lead.domain
                                 with db.get_connection() as _reg_conn:
-                                    register_domain_seen(lead.domain, target_email, pres.get("lead_id"), _reg_conn, owner_username=owner)
+                                    register_domain_seen(_reg_dom, target_email, pres.get("lead_id"), _reg_conn, owner_username=owner)
                             except Exception:
                                 pass
                             if len(verified_leads) >= limit:
@@ -3187,7 +3531,7 @@ async def _run_scrape_job(
                             "status": pres.get("status")
                         })
 
-                if saved_any_for_company:
+                if saved_any_for_company and not is_directory_mode:
                     _existing_domains.add(lead.domain.lower())
 
                 _update_job(job_id, progress={
@@ -3233,7 +3577,13 @@ async def _run_scrape_job(
                 synonym_idx += 1
                 fallback_triggered = True
                 fallback_source = f"niche_synonym:{syn_niche}"
-                syn_batches = LocalizationEngine.generate_query_batches(country, city_override, syn_niche, batch_size=3)
+                if mode == "bluebook":
+                    syn_batches = [SearchDiscoveryAgent.build_bluebook_queries(syn_niche, city_override, state_str or country)]
+                elif mode == "linkedin":
+                    loc_combo = " ".join(p for p in (city_override, state_str, country) if p).strip()
+                    syn_batches = [SearchDiscoveryAgent.build_linkedin_queries(linkedin_type, job_title, syn_niche, loc_combo)]
+                else:
+                    syn_batches = LocalizationEngine.generate_query_batches(country, city_override, syn_niche, batch_size=3)
                 if syn_batches:
                     next_queries = syn_batches.pop(0)
                     query_batches.extend(syn_batches)
@@ -3242,7 +3592,13 @@ async def _run_scrape_job(
                 adj_idx += 1
                 fallback_triggered = True
                 fallback_source = f"adjacent_city:{adj_city}"
-                adj_batches = LocalizationEngine.generate_query_batches(country, adj_city, niche, batch_size=3)
+                if mode == "bluebook":
+                    adj_batches = [SearchDiscoveryAgent.build_bluebook_queries(niche, adj_city, state_str or country)]
+                elif mode == "linkedin":
+                    loc_combo = " ".join(p for p in (adj_city, state_str, country) if p).strip()
+                    adj_batches = [SearchDiscoveryAgent.build_linkedin_queries(linkedin_type, job_title, niche, loc_combo)]
+                else:
+                    adj_batches = LocalizationEngine.generate_query_batches(country, adj_city, niche, batch_size=3)
                 if adj_batches:
                     next_queries = adj_batches.pop(0)
                     query_batches.extend(adj_batches)
@@ -3254,20 +3610,35 @@ async def _run_scrape_job(
             if next_queries:
                 queries_run += len(next_queries)
                 remaining_quota = max(1, limit - len(verified_leads))
-                # Pass bounded lead quota per wave (discover_candidate_urls scales to ~3x domains internally)
-                wave_lead_target = min(remaining_quota, 35)
-                logger.info(f"[HUNT:{job_id}] Discovering with queries: {next_queries[:2]} (wave lead target {wave_lead_target})")
-                print(f"[HUNT:{job_id}] 🔍 DISCOVERY queries_run={queries_run} wave_target={wave_lead_target} sample={str(next_queries[0])[:80]}", flush=True)
+                # Pass full remaining lead quota per wave (FIX-SCRAPE40: no 35 cap, supports 1-100)
+                wave_lead_target = remaining_quota
+                logger.info(f"[HUNT:{job_id}] Discovering [{mode}] with queries: {next_queries[:2]} (wave lead target {wave_lead_target})")
+                print(f"[HUNT:{job_id}] 🔍 DISCOVERY [{mode}] queries_run={queries_run} wave_target={wave_lead_target} sample={str(next_queries[0])[:80]}", flush=True)
                 try:
-                    discovered = await discovery_agent.discover_candidate_urls(
-                        queries=next_queries,
-                        limit=wave_lead_target,
-                        country=country,
-                        city=city_override,
-                        niche=niche,
-                        excluded_domains=tried_domains,
-                        is_cancelled=_cancelled,
-                    )
+                    if mode == "google":
+                        discovered = await discovery_agent.discover_candidate_urls(
+                            queries=next_queries,
+                            limit=wave_lead_target,
+                            country=country,
+                            city=city_override,
+                            niche=niche,
+                            excluded_domains=tried_domains,
+                            is_cancelled=_cancelled,
+                        )
+                    else:
+                        discovered = await discovery_agent.discover_candidate_urls(
+                            queries=next_queries,
+                            limit=wave_lead_target,
+                            country=country,
+                            city=city_override,
+                            niche=niche,
+                            excluded_domains=tried_domains,
+                            is_cancelled=_cancelled,
+                            workspace_mode=mode,
+                            state=state_str,
+                            linkedin_target_type=linkedin_type,
+                            job_title=job_title,
+                        )
                 except (MissingSerperApiKeyError, SerperAPIError) as serper_err:
                     err_msg = str(serper_err)
                     logger.error(f"[HUNT:{job_id}] Serper API discovery error: {err_msg}")
@@ -3306,11 +3677,17 @@ async def _run_scrape_job(
             except Exception as _exp_err:
                 logger.warning(f"[HUNT:{job_id}] Partition spreadsheet sync warning for {_pdir}: {_exp_err}")
 
+        if verified_leads:
+            try:
+                get_user_manager().check_and_consume_quota(op_id, "scrape", len(verified_leads), consume=True)
+            except Exception as _q_err:
+                logger.debug(f"[HUNT:{job_id}] Scrape quota consumption notice: {_q_err}")
+
         if _cancelled():
             logger.info(f"[HUNT:{job_id}] Cancelled by operator — stopping crawl cleanly and preserving {len(verified_leads)} leads.")
             cancelled_result = {
                 "status": "CANCELLED",
-                "target": {"country": country, "niche": niche, "city": city_override, "region": region},
+                "target": {"country": country, "niche": niche, "city": city_override, "region": region, "workspace_mode": mode},
                 "scraped_count": len(scraped_leads_summary),
                 "verified_count": len(verified_leads),
                 "leads_preserved_count": len(verified_leads),
@@ -3360,7 +3737,7 @@ async def _run_scrape_job(
 
         result = {
             "status": "COMPLETED",
-            "target": {"country": country, "niche": niche, "city": city_override, "region": region},
+            "target": {"country": country, "niche": niche, "city": city_override, "region": region, "workspace_mode": mode},
             "scraped_count": len(scraped_leads_summary),
             "verified_count": verified_count,
             "leads_preserved_count": verified_count,
@@ -3421,20 +3798,28 @@ async def launch_scrape_pipeline(
 ):
     """
     Hunt & Verify pipeline — runs as a tracked async background job to prevent Railway 502 timeouts.
-    Returns a job_id immediately; poll /api/scrape/status/{job_id} for completion.
+    Enforces active trial/plan, Bluebook/LinkedIn mode locks, and persisted daily scrape quota (FIX-QUOTA).
     Zero-Seed Policy: NO fake or synthetic companies are generated.
     """
+    mode = enforce_mode_access(current_user, req.workspace_mode)
+    req.workspace_mode = mode
     op_id = current_user["id"]
     owner_username = (current_user.get("username") or "").strip().lower()
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
+    try:
+        get_user_manager().check_and_consume_quota(op_id, "scrape", 1, consume=False)
+    except PermissionError as qe:
+        raise HTTPException(status_code=429, detail=str(qe))
+
     job_id = str(uuid.uuid4())
     _register_job(job_id, op_id)
     background_tasks.add_task(_run_scrape_job, job_id, req, op_id, owner_username, tenant_id)
     return {
         "status": "STARTED",
         "job_id": job_id,
-        "message": f"Hunt & Verify pipeline started in background. Poll /api/scrape/status/{job_id} for results.",
-        "target": {"country": req.country, "niche": req.niche, "city": req.city or "London"}
+        "workspace_mode": mode,
+        "message": f"Hunt & Verify ({mode}) pipeline started in background. Poll /api/scrape/status/{job_id} for results.",
+        "target": {"country": req.country, "niche": req.niche, "city": req.city or "London", "workspace_mode": mode}
     }
 
 
@@ -3569,40 +3954,132 @@ def trigger_snapshot_backup(current_user: Dict[str, Any] = Depends(get_current_u
 @router.post("/export/leads")
 @router.get("/reports/export")
 @router.post("/reports/export")
-def backup_and_download(format: Optional[str] = "json", current_user: Dict[str, Any] = Depends(get_current_user)):
-    """Exports and downloads vault snapshots directly."""
-    vault = get_vault_manager()
-    op_id = current_user["id"]
-    owner_u = (current_user.get("username") or "").strip().lower()
-    result = vault.export_global_snapshot_backups(operator_id=op_id, owner_username=owner_u)
+def backup_and_download(
+    format: Optional[str] = "xlsx",
+    workspace_mode: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    operator_id: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """
+    Exports live MongoDB leads/pipeline records directly as real .xlsx, .csv, or .json,
+    strictly scoped to the active tenant and workspace_mode ('google' | 'bluebook' | 'linkedin').
+    """
+    import io
+    import csv
+    import json
+    from openpyxl import Workbook
+    from database.mongo_engine import get_mongo_engine, normalize_workspace_mode
 
-    fmt = (format or "json").lower().strip()
-    if fmt == "csv":
-        path = result.get("csv_backup")
-        media_type = "text/csv"
-    elif fmt in ("xlsx", "excel"):
-        path = result.get("xlsx_backup")
-        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    else:
-        path = result.get("json_backup")
-        media_type = "application/json"
-
-    if not path or not os.path.exists(path):
-        path = result.get("json_backup")
-        media_type = "application/json"
-    if not path or not os.path.exists(path):
-        raise HTTPException(status_code=500, detail="Backup file was not created on disk.")
-
-    filename = os.path.basename(path)
-    return FileResponse(
-        path=path,
-        media_type=media_type,
-        filename=filename,
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "Access-Control-Expose-Headers": "Content-Disposition"
-        }
+    is_admin = current_user.get("role") == "admin"
+    target_mode = normalize_workspace_mode(workspace_mode) if workspace_mode else None
+    items = get_kanban_leads(
+        current_user=current_user,
+        operator_id=operator_id if is_admin else None,
+        workspace_mode=target_mode,
     )
+    if status:
+        want_st = status.strip().upper()
+        items = [it for it in items if str(it.get("status") or "").strip().upper() == want_st]
+
+    export_rows = []
+    for it in items:
+        rec_email = (it.get("recipient") or it.get("primary_email") or "").strip()
+        company = (it.get("company_name") or "").strip() or "N/A"
+        site_url = (it.get("website_url") or "").strip()
+        if not site_url and "@" in rec_email:
+            dom = rec_email.split("@")[-1].strip().lower()
+            if dom and dom not in ("gmail.com", "yahoo.com", "hotmail.com", "outlook.com"):
+                site_url = f"https://{dom}"
+        phone_val = (it.get("phone_number") or "").strip() or "N/A"
+        export_rows.append({
+            "Email Address": rec_email,
+            "Company / Website Name": company,
+            "Website URL": site_url or "N/A",
+            "Contact / Phone Number": phone_val,
+            "Workspace Mode": normalize_workspace_mode(it.get("workspace_mode")),
+            "Pipeline Status": str(it.get("status") or "PENDING_APPROVAL").upper(),
+            "Country": it.get("target_country") or "",
+            "City": it.get("target_city") or it.get("city") or "",
+            "Industry / Niche": it.get("industry_niche") or it.get("niche") or "",
+            "Quality Tag": it.get("quality_tag") or "",
+            "Priority Score": it.get("priority_score") or 0,
+            "Created At": str(it.get("created_at") or ""),
+        })
+
+    mode_slug = target_mode or "all_modes"
+    fmt = (format or "xlsx").lower().strip()
+    if fmt in ("xlsx", "excel"):
+        wb = Workbook()
+        ws = wb.active
+        ws.title = f"Leads ({mode_slug})"[:31]
+        headers = [
+            "Email Address",
+            "Company / Website Name",
+            "Website URL",
+            "Contact / Phone Number",
+            "Workspace Mode",
+            "Pipeline Status",
+            "Country",
+            "City",
+            "Industry / Niche",
+            "Quality Tag",
+            "Priority Score",
+            "Created At",
+        ]
+        ws.append(headers)
+        for row in export_rows:
+            ws.append([row.get(h, "") for h in headers])
+        buf = io.BytesIO()
+        wb.save(buf)
+        filename = f"nexus_pulse_leads_{mode_slug}.xlsx"
+        return Response(
+            content=buf.getvalue(),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Access-Control-Expose-Headers": "Content-Disposition",
+            },
+        )
+    elif fmt == "csv":
+        sbuf = io.StringIO()
+        headers = [
+            "Email Address",
+            "Company / Website Name",
+            "Website URL",
+            "Contact / Phone Number",
+            "Workspace Mode",
+            "Pipeline Status",
+            "Country",
+            "City",
+            "Industry / Niche",
+            "Quality Tag",
+            "Priority Score",
+            "Created At",
+        ]
+        writer = csv.DictWriter(sbuf, fieldnames=headers)
+        writer.writeheader()
+        for row in export_rows:
+            writer.writerow(row)
+        filename = f"nexus_pulse_leads_{mode_slug}.csv"
+        return Response(
+            content=sbuf.getvalue().encode("utf-8"),
+            media_type="text/csv",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Access-Control-Expose-Headers": "Content-Disposition",
+            },
+        )
+    else:
+        filename = f"nexus_pulse_leads_{mode_slug}.json"
+        return Response(
+            content=json.dumps({"workspace_mode": mode_slug, "count": len(export_rows), "leads": export_rows}, indent=2).encode("utf-8"),
+            media_type="application/json",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Access-Control-Expose-Headers": "Content-Disposition",
+            },
+        )
 
 
 @router.post("/leads/verify")

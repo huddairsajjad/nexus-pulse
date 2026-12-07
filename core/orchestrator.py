@@ -247,20 +247,28 @@ class NexusPulseOrchestrator:
             tenant_id=t_id,
         )
 
-        # 7. Mirror lead to MongoDB with unique constraint indexing and strict tenant_id isolation
+        # 7. Mirror lead to MongoDB with unique constraint indexing, 4 core fields, and workspace_mode isolation
+        lead_mode = (getattr(raw_lead, "workspace_mode", None) or (raw_lead.metadata or {}).get("workspace_mode") or "google").strip().lower()
+        phone_list = [str(p).strip() for p in (raw_lead.phone_numbers or []) if str(p).strip()]
+        primary_phone = phone_list[0] if phone_list else "N/A"
+        site_url = (raw_lead.website_url or (f"https://{raw_lead.domain}" if raw_lead.domain else "")).strip()
         try:
             from database.mongo_engine import get_mongo_engine
             mongo = get_mongo_engine()
             mongo.insert_lead({
                 "lead_id": raw_lead.id,
                 "domain": raw_lead.domain,
+                "website_url": site_url,
                 "primary_email": raw_lead.primary_email,
                 "company_name": raw_lead.company_name,
+                "phone_numbers": phone_list,
+                "phone_number": primary_phone,
                 "country": raw_lead.target_country,
                 "city": raw_lead.target_city,
                 "niche": raw_lead.industry_niche,
                 "quality_tag": raw_lead.quality_tag,
                 "priority_score": raw_lead.priority_score,
+                "workspace_mode": lead_mode,
                 "operator_id": op_id,
                 "owner_username": owner,
                 "tenant_id": t_id,
@@ -274,6 +282,10 @@ class NexusPulseOrchestrator:
             "lead_id": raw_lead.id,
             "company_name": raw_lead.company_name,
             "primary_email": raw_lead.primary_email,
+            "website_url": site_url,
+            "phone_number": primary_phone,
+            "phone_numbers": phone_list,
+            "workspace_mode": lead_mode,
             "email_tier": raw_lead.primary_email_tier.value,
             "priority_score": raw_lead.priority_score,
             "quality_tag": raw_lead.quality_tag,

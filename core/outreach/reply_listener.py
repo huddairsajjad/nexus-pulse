@@ -798,7 +798,11 @@ class IMAPReplyListener:
 
             # Generate AI reply for hot leads OR follow-up replies on matched threads
             _needs_ai_reply = effective_hot or (matching_q is not None and classification not in ("BOUNCE", "UNSUBSCRIBE"))
-            ai_reply = ReplyClassifier.draft_1click_response(clean_sender, comp, display_body, niche=lead_niche, sender_name=owner or "H.Huddair") if _needs_ai_reply else ""
+            if _needs_ai_reply:
+                ai_reply = ReplyClassifier.draft_1click_response(clean_sender, comp, display_body, niche=lead_niche, sender_name=owner or "H.Huddair")
+            else:
+                ai_reply = ""
+            reply_workspace_mode = (matching_q_dict.get("workspace_mode") or "google").strip().lower() or "google"
             snippet = display_body.strip()[:280]
 
             # Determine if this is a newly detected reply on a dispatched/active lead
@@ -1009,6 +1013,7 @@ class IMAPReplyListener:
                     owner_username=owner,
                     tenant_id=t_id,
                     message_id=message_id,
+                    workspace_mode=reply_workspace_mode,
                 )
         except Exception as mex:
             pass
@@ -1172,8 +1177,21 @@ class IMAPReplyListener:
                 continue
 
             try:
-                mail = imaplib.IMAP4_SSL(host, port, timeout=15)
-                mail.login(user, pwd)
+                from .inbox_rotator import build_imap_candidates
+                imap_cands = build_imap_candidates(mb_email, provider=mb.get("provider"), primary_host=host, primary_port=port)
+                mail = None
+                last_imap_err = None
+                for cand_host, cand_port in imap_cands:
+                    try:
+                        mail = imaplib.IMAP4_SSL(cand_host, cand_port, timeout=10)
+                        mail.login(user, pwd)
+                        host, port = cand_host, cand_port
+                        break
+                    except Exception as _ce:
+                        last_imap_err = _ce
+                        mail = None
+                if mail is None:
+                    raise last_imap_err or RuntimeError(f"Could not connect to any IMAP server for {mb_email}")
                 mail.select("INBOX")
 
                 # Robust 7-day scan: look for messages SINCE cutoff_date (both read and unread)
@@ -1357,9 +1375,10 @@ class IMAPReplyListener:
         self,
         operator_id: Optional[str] = None,
         owner_username: Optional[str] = None,
-        is_admin: bool = False
+        is_admin: bool = False,
+        workspace_mode: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Returns hot lead replies requiring action, filtered by tenant/user, backed by live MongoDB with SQLite fallback."""
+        """Returns hot lead replies requiring action, filtered by tenant/user & workspace_mode, backed by live MongoDB."""
         owner = (owner_username or "").strip().lower()
         op_id = (operator_id or "").strip()
 
@@ -1369,7 +1388,7 @@ class IMAPReplyListener:
             from database.mongo_engine import get_mongo_engine
             mongo = get_mongo_engine()
             if mongo and mongo.db is not None:
-                mongo_hot = mongo.find_hot_leads(operator_id=op_id, owner_username=owner, is_admin=is_admin)
+                mongo_hot = mongo.find_hot_leads(operator_id=op_id, owner_username=owner, is_admin=is_admin, workspace_mode=workspace_mode)
                 if mongo.is_live_mongo():
                     return mongo_hot
         except Exception:
@@ -1456,9 +1475,10 @@ class IMAPReplyListener:
         self,
         operator_id: Optional[str] = None,
         owner_username: Optional[str] = None,
-        is_admin: bool = False
+        is_admin: bool = False,
+        workspace_mode: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Returns all logged replies, filtered by tenant/user, backed by live MongoDB with SQLite fallback."""
+        """Returns all logged replies, filtered by tenant/user & workspace_mode, backed by live MongoDB."""
         owner = (owner_username or "").strip().lower()
         op_id = (operator_id or "").strip()
 
@@ -1468,7 +1488,7 @@ class IMAPReplyListener:
             from database.mongo_engine import get_mongo_engine
             mongo = get_mongo_engine()
             if mongo and mongo.db is not None:
-                mongo_replies = mongo.find_all_replies(operator_id=op_id, owner_username=owner, is_admin=is_admin)
+                mongo_replies = mongo.find_all_replies(operator_id=op_id, owner_username=owner, is_admin=is_admin, workspace_mode=workspace_mode)
                 if mongo.is_live_mongo():
                     return mongo_replies
         except Exception:

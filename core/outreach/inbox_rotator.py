@@ -12,6 +12,137 @@ from typing import Dict, Any, List, Optional
 from database.db_engine import get_db_engine
 
 
+def detect_mailbox_provider(email_address: str, explicit_provider: Optional[str] = None, smtp_host: str = "") -> str:
+    """Normalizes provider to 'google', 'microsoft365', or 'custom_smtp'."""
+    p = (explicit_provider or "").strip().lower()
+    if p in ("google", "gmail"):
+        return "google"
+    if p in ("microsoft365", "microsoft", "m365", "office365", "outlook"):
+        return "microsoft365"
+    if p in ("custom", "custom_smtp", "smtp", "business"):
+        return "custom_smtp"
+    em = (email_address or "").strip().lower()
+    dom = em.split("@")[-1] if "@" in em else ""
+    sh = (smtp_host or "").strip().lower()
+    if dom in ("gmail.com", "googlemail.com") or "gmail.com" in sh:
+        return "google"
+    if dom in ("outlook.com", "hotmail.com", "live.com", "msn.com") or "office365" in sh or "outlook." in sh:
+        return "microsoft365"
+    return "custom_smtp"
+
+
+def resolve_provider_defaults(
+    email_address: str,
+    provider: Optional[str] = None,
+    smtp_host: str = "",
+    smtp_port: Optional[int] = None,
+    imap_host: str = "",
+    imap_port: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Resolves smart SMTP/IMAP defaults for Google/Gmail, Microsoft 365, and Custom SMTP domains."""
+    email = (email_address or "").strip().lower()
+    dom = email.split("@")[-1] if "@" in email else ""
+    prov = detect_mailbox_provider(email, provider, smtp_host)
+
+    sh = (smtp_host or "").strip()
+    ih = (imap_host or "").strip()
+    sp = int(smtp_port or 0)
+    ip = int(imap_port or 0)
+
+    if prov == "google":
+        sh = sh or "smtp.gmail.com"
+        sp = sp or 587
+        ih = ih or "imap.gmail.com"
+        ip = ip or 993
+    elif prov == "microsoft365":
+        sh = sh or "smtp.office365.com"
+        sp = sp or 587
+        ih = ih or "outlook.office365.com"
+        ip = ip or 993
+    else:
+        sh = sh or (f"mail.{dom}" if dom else "")
+        sp = sp or 465
+        ih = ih or (f"mail.{dom}" if dom else "")
+        ip = ip or 993
+
+    return {
+        "provider": prov,
+        "smtp_host": sh,
+        "smtp_port": sp,
+        "imap_host": ih,
+        "imap_port": ip,
+    }
+
+
+def build_smtp_candidates(email_address: str, provider: Optional[str] = None, primary_host: str = "", primary_port: int = 587) -> List[tuple]:
+    """Builds ordered unique (host, port) SMTP fallback candidates for resilient delivery."""
+    email = (email_address or "").strip().lower()
+    dom = email.split("@")[-1] if "@" in email else ""
+    prov = detect_mailbox_provider(email, provider, primary_host)
+    candidates: List[tuple] = []
+
+    def _add(h: str, p: int):
+        h_c = (h or "").strip()
+        if h_c and (h_c, int(p)) not in candidates:
+            candidates.append((h_c, int(p)))
+
+    if primary_host:
+        _add(primary_host, int(primary_port or 587))
+        _add(primary_host, 465 if int(primary_port or 587) != 465 else 587)
+
+    if prov == "google":
+        _add("smtp.gmail.com", 587)
+        _add("smtp.gmail.com", 465)
+    elif prov == "microsoft365":
+        _add("smtp.office365.com", 587)
+        _add("smtp-mail.outlook.com", 587)
+        _add("smtp.office365.com", 465)
+    else:
+        if dom:
+            _add(f"mail.{dom}", 465)
+            _add(f"mail.{dom}", 587)
+            _add(f"smtp.{dom}", 587)
+            _add(f"smtp.{dom}", 465)
+        for relay_h, relay_p in (
+            ("smtpout.secureserver.net", 465),
+            ("smtpout.secureserver.net", 587),
+            ("smtp.zoho.com", 465),
+            ("smtp.hostinger.com", 465),
+            ("smtp.titan.email", 465),
+        ):
+            _add(relay_h, relay_p)
+    return candidates
+
+
+def build_imap_candidates(email_address: str, provider: Optional[str] = None, primary_host: str = "", primary_port: int = 993) -> List[tuple]:
+    """Builds ordered unique (host, port) IMAP SSL fallback candidates for resilient sync."""
+    email = (email_address or "").strip().lower()
+    dom = email.split("@")[-1] if "@" in email else ""
+    prov = detect_mailbox_provider(email, provider, primary_host)
+    candidates: List[tuple] = []
+
+    def _add(h: str, p: int):
+        h_c = (h or "").strip()
+        if h_c and (h_c, int(p)) not in candidates:
+            candidates.append((h_c, int(p)))
+
+    if primary_host:
+        _add(primary_host, int(primary_port or 993))
+
+    if prov == "google":
+        _add("imap.gmail.com", 993)
+    elif prov == "microsoft365":
+        _add("outlook.office365.com", 993)
+        _add("imap-mail.outlook.com", 993)
+    else:
+        if dom:
+            _add(f"mail.{dom}", 993)
+            _add(f"imap.{dom}", 993)
+        for relay_h in ("imap.secureserver.net", "imap.zoho.com", "imap.hostinger.com", "imap.titan.email"):
+            _add(relay_h, 993)
+    return candidates
+
+
 class InboxRotator:
     """
     Manages sending mailboxes, multi-tenant mailbox isolation,
@@ -37,20 +168,18 @@ class InboxRotator:
         operator_id: Optional[str] = None,
         owner_username: Optional[str] = None,
         tenant_id: Optional[str] = None,
+        workspace_mode: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Auto-switching load balancer:
-        Selects the next active mailbox that has not exceeded its daily cap (e.g., 40-50).
-        Automatically transitions to the next available SMTP profile once an inbox hits its cap,
-        preventing workflow interruption.
-        Supports strict multi-tenant tenant_id, operator and user isolation.
+        Selects the next active mailbox in the target workspace_mode (or 'all' pool)
+        that has not exceeded its daily cap.
         """
         t_id = (tenant_id or "").strip()
         owner = (owner_username or "").strip().lower()
         op_id = (operator_id or "").strip()
+        w_mode = (workspace_mode or "").strip().lower() or None
 
-        # In live MongoDB Atlas mode, read directly from MongoDB with internal credentials
-        # so container restarts or stale SQLite rows never desync quota/webhook state.
         try:
             from database.mongo_engine import get_mongo_engine
             mongo = get_mongo_engine()
@@ -65,12 +194,16 @@ class InboxRotator:
                     current_user=user_ctx,
                     operator_id=op_id or None,
                     include_secrets=True,
+                    workspace_mode=w_mode,
                 )
                 eligible = [
                     mb for mb in m_mailboxes
                     if int(mb.get("is_active", 1)) == 1 and int(mb.get("sent_today", 0)) < int(mb.get("daily_limit", 45))
                 ]
-                eligible.sort(key=lambda m: (int(m.get("sent_today", 0)), str(m.get("email_address", ""))))
+                if not eligible and w_mode:
+                    # Also check if user has mode-specific vs unassigned legacy fallback only when mode='google'
+                    eligible = []
+                eligible.sort(key=lambda m: (0 if (m.get("workspace_mode") or "google") == (w_mode or "google") else 1, int(m.get("sent_today", 0)), str(m.get("email_address", ""))))
                 if eligible:
                     return eligible[0]
         except Exception:
@@ -84,7 +217,9 @@ class InboxRotator:
                        operator_id, owner_username, smtp_host, smtp_port, smtp_username, smtp_password,
                        imap_host, imap_port, imap_username, imap_password,
                        COALESCE(webhook_url, '') as webhook_url,
-                       COALESCE(tenant_id, operator_id) as tenant_id
+                       COALESCE(tenant_id, operator_id) as tenant_id,
+                       COALESCE(provider, 'gmail') as provider,
+                       COALESCE(workspace_mode, 'google') as workspace_mode
                 FROM mailbox_rotator
                 WHERE is_active = 1 AND sent_today < daily_limit
             """
@@ -92,8 +227,12 @@ class InboxRotator:
             if t_id or owner or op_id:
                 query += " AND (tenant_id = ? OR lower(owner_username) = ? OR operator_id = ?)"
                 params.extend([t_id or op_id, owner or t_id, op_id or t_id])
+            if w_mode:
+                query += " AND (lower(COALESCE(workspace_mode, 'google')) = ? OR lower(COALESCE(workspace_mode, 'google')) = 'all')"
+                params.append(w_mode)
 
-            query += " ORDER BY sent_today ASC, email_address ASC LIMIT 1"
+            query += " ORDER BY CASE WHEN lower(COALESCE(workspace_mode, 'google')) = ? THEN 0 ELSE 1 END, sent_today ASC, email_address ASC LIMIT 1"
+            params.append(w_mode or "google")
             row = conn.execute(query, params).fetchone()
 
             if row:
@@ -231,16 +370,15 @@ class InboxRotator:
         tenant_id: Optional[str] = None,
         is_admin: bool = False,
         current_user: Optional[Dict[str, Any]] = None,
+        workspace_mode: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Returns live statistics across enrolled sending inboxes.
-        Reads live from MongoDB Atlas first across Railway container redeployments,
-        merging with SQLite local cache so all mailboxes persist and remain visible.
-        Strictly filters by tenant_id / owner_username / operator_id for total multi-tenant isolation.
+        Returns live statistics across enrolled sending inboxes scoped by tenant & workspace_mode.
         """
         t_id = (tenant_id or "").strip()
         owner = (owner_username or "").strip().lower()
         op_id = (operator_id or "").strip()
+        w_mode = (workspace_mode or "").strip().lower() or None
 
         mongo_mailboxes = []
         try:
@@ -257,6 +395,7 @@ class InboxRotator:
                     current_user=user_ctx,
                     operator_id=None,
                     include_secrets=False,
+                    workspace_mode=w_mode,
                 )
                 if mongo.is_live_mongo():
                     return sorted(mongo_mailboxes, key=lambda x: (x.get("domain", ""), x.get("email_address", "")))
@@ -279,7 +418,9 @@ class InboxRotator:
                        COALESCE(imap_username, '') as imap_username,
                        COALESCE(imap_password, '') as imap_password,
                        COALESCE(webhook_url, '') as webhook_url,
-                       COALESCE(tenant_id, operator_id) as tenant_id
+                       COALESCE(tenant_id, operator_id) as tenant_id,
+                       COALESCE(provider, 'gmail') as provider,
+                       COALESCE(workspace_mode, 'google') as workspace_mode
                 FROM mailbox_rotator
             """
             params: List[Any] = []
@@ -351,6 +492,10 @@ class InboxRotator:
             k = mb.get("id") or mb.get("email_address")
             if k not in seen:
                 seen.add(k)
+                if w_mode:
+                    mb_mode = (mb.get("workspace_mode") or "google").strip().lower()
+                    if mb_mode not in (w_mode, "all"):
+                        continue
                 safe_mb = dict(mb)
                 safe_mb["has_smtp_password"] = bool(safe_mb.get("smtp_password"))
                 safe_mb["has_imap_password"] = bool(safe_mb.get("imap_password"))
@@ -378,8 +523,10 @@ class InboxRotator:
         imap_password: str = "",
         webhook_url: str = "",
         tenant_id: Optional[str] = None,
+        provider: Optional[str] = None,
+        workspace_mode: str = "google",
     ) -> Dict[str, Any]:
-        """Enrolls a new SMTP/IMAP mailbox profile bound to tenant_id, operator and owner_username."""
+        """Enrolls a new multi-provider SMTP/IMAP mailbox profile bound to tenant_id, operator, and workspace_mode."""
         email = email_address.strip().lower()
         if not email or "@" not in email:
             raise ValueError("Valid email address is required.")
@@ -389,11 +536,24 @@ class InboxRotator:
         today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         owner = (owner_username or "").strip().lower()
         t_id = (tenant_id or operator_id or owner or "").strip()
+        w_mode = (workspace_mode or "google").strip().lower()
+        if w_mode not in ("google", "bluebook", "linkedin", "all"):
+            w_mode = "google"
 
-        eff_smtp_host = smtp_host.strip() or ("smtp.gmail.com" if dom in ("gmail.com", "googlemail.com") else "")
+        prov_defs = resolve_provider_defaults(
+            email_address=email,
+            provider=provider,
+            smtp_host=smtp_host,
+            smtp_port=smtp_port,
+            imap_host=imap_host,
+            imap_port=imap_port,
+        )
+        eff_provider = prov_defs["provider"]
+        eff_smtp_host = prov_defs["smtp_host"]
+        eff_smtp_port = int(prov_defs["smtp_port"] or 587)
         eff_smtp_user = smtp_username.strip() or email
-        eff_imap_host = imap_host.strip() or ("imap.gmail.com" if dom in ("gmail.com", "googlemail.com") else ("imap." + dom if dom else ""))
-        eff_imap_port = int(imap_port or 993)
+        eff_imap_host = prov_defs["imap_host"]
+        eff_imap_port = int(prov_defs["imap_port"] or 993)
         eff_imap_user = imap_username.strip() or eff_smtp_user or email
         eff_imap_pwd = imap_password or smtp_password
 
@@ -416,14 +576,14 @@ class InboxRotator:
                     last_reset_date, is_active, operator_id, owner_username, tenant_id,
                     smtp_host, smtp_port, smtp_username, smtp_password,
                     imap_host, imap_port, imap_username, imap_password,
-                    webhook_url
-                ) VALUES (?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    webhook_url, provider, workspace_mode
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 mb_id, email, display_name.strip(), dom, daily_limit, today_str,
                 operator_id, owner, t_id,
-                eff_smtp_host, smtp_port, eff_smtp_user, smtp_password,
+                eff_smtp_host, eff_smtp_port, eff_smtp_user, smtp_password,
                 eff_imap_host, eff_imap_port, eff_imap_user, eff_imap_pwd,
-                webhook_url.strip()
+                webhook_url.strip(), eff_provider, w_mode
             ))
             conn.commit()
 
@@ -447,8 +607,10 @@ class InboxRotator:
                         "is_active": 1,
                         "operator_id": operator_id,
                         "owner_username": owner,
+                        "provider": eff_provider,
+                        "workspace_mode": w_mode,
                         "smtp_host": eff_smtp_host,
-                        "smtp_port": smtp_port,
+                        "smtp_port": eff_smtp_port,
                         "smtp_username": eff_smtp_user,
                         "smtp_password": smtp_password,
                         "imap_host": eff_imap_host,
@@ -472,6 +634,12 @@ class InboxRotator:
             "daily_limit": daily_limit,
             "operator_id": operator_id,
             "owner_username": owner,
+            "provider": eff_provider,
+            "workspace_mode": w_mode,
+            "smtp_host": eff_smtp_host,
+            "smtp_port": eff_smtp_port,
+            "imap_host": eff_imap_host,
+            "imap_port": eff_imap_port,
             "webhook_url": webhook_url.strip()
         }
 

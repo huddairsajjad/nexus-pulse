@@ -170,7 +170,10 @@ class HumanApprovalGate:
         operator_id: Optional[str] = None,
         city: str = "",
         owner_username: Optional[str] = None,
-        tenant_id: Optional[str] = None
+        tenant_id: Optional[str] = None,
+        workspace_mode: str = "google",
+        website_url: str = "",
+        phone_number: str = "N/A",
     ) -> Dict[str, Any]:
         """
         Places a lead into the mandatory Human Approval Gate (status: PENDING_APPROVAL).
@@ -272,13 +275,20 @@ class HumanApprovalGate:
                 country=country,
                 city=city,
                 tech_stack=tech_stack,
-                unsubscribe_url=unsub_link
+                unsubscribe_url=unsub_link,
+                workspace_mode=workspace_mode,
             )
             subject = rendered["subject"]
             body = rendered["body"]
 
-        # Automatically map lead to matching available mailbox for this user
-        mb = self.rotator.get_next_available_mailbox(operator_id=operator_id, owner_username=owner, tenant_id=t_id_val)
+        eff_mode = (workspace_mode or "google").strip().lower() or "google"
+        eff_site = (website_url or (f"https://{domain}" if domain else "")).strip()
+        eff_phone = (phone_number or "N/A").strip() or "N/A"
+
+        # Automatically map lead to matching available mailbox for this user & mode
+        mb = self.rotator.get_next_available_mailbox(
+            operator_id=operator_id, owner_username=owner, tenant_id=t_id_val, workspace_mode=eff_mode
+        )
         mailbox_assigned = mb["email_address"] if mb else None
 
         with self.db.get_connection() as conn:
@@ -286,12 +296,14 @@ class HumanApprovalGate:
                 INSERT INTO outreach_queue (
                     id, lead_id, channel, recipient, company_name, subject, message_body,
                     status, target_country, target_timezone, scheduled_for, operator_id,
-                    owner_username, tracking_id, mailbox_used, industry_niche, tenant_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    owner_username, tracking_id, mailbox_used, industry_niche, tenant_id,
+                    workspace_mode, website_url, phone_number
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 queue_id, lead_id, channel, recipient, company_name, subject, body,
                 country, tz_info["timezone_code"], scheduled_for, operator_id,
-                owner, tracking_id, mailbox_assigned, niche, t_id_val
+                owner, tracking_id, mailbox_assigned, niche, t_id_val,
+                eff_mode, eff_site, eff_phone
             ))
             conn.commit()
 
@@ -307,6 +319,9 @@ class HumanApprovalGate:
                     "channel": channel,
                     "recipient": recipient,
                     "company_name": company_name,
+                    "website_url": eff_site,
+                    "phone_number": eff_phone,
+                    "workspace_mode": eff_mode,
                     "subject": subject,
                     "message_body": body,
                     "status": "PENDING_APPROVAL",
@@ -907,15 +922,38 @@ class HumanApprovalGate:
                     """, (row["mailbox_used"], row["mailbox_used"])).fetchone()
 
             if not mb_record:
-                mb_dyn = self.rotator.get_next_available_mailbox(operator_id=target_op, owner_username=target_owner)
+                mb_dyn = self.rotator.get_next_available_mailbox(
+                    operator_id=target_op,
+                    owner_username=target_owner,
+                    tenant_id=effective_tid,
+                    workspace_mode=row.get("workspace_mode"),
+                )
                 if mb_dyn:
                     mb_record = conn.execute("""
                         SELECT id, email_address, display_name, domain, daily_limit, sent_today,
                                operator_id, owner_username, smtp_host, smtp_port, smtp_username, smtp_password,
-                               COALESCE(webhook_url, '') as webhook_url
+                               COALESCE(webhook_url, '') as webhook_url, COALESCE(provider, '') as provider
                         FROM mailbox_rotator
                         WHERE id = ? AND is_active = 1 AND sent_today < daily_limit
                     """, (mb_dyn["id"],)).fetchone()
+                    if not mb_record and mb_dyn.get("email_address"):
+                        mb_record = mb_dyn
+
+            # Enforce user-level daily Send Quota (FIX-QUOTA) before dispatch
+            quota_uid = target_op or target_owner
+            if quota_uid:
+                try:
+                    from auth.user_manager import get_user_manager
+                    get_user_manager().check_and_consume_quota(quota_uid, quota_type="send", amount=1, consume=False)
+                except PermissionError as q_err:
+                    return {
+                        "success": False,
+                        "reason": "DAILY_QUOTA_EXCEEDED",
+                        "message": str(q_err),
+                        "recipient": recip_clean,
+                    }
+                except Exception:
+                    pass
 
             if not mb_record:
                 if target_owner or target_op:
@@ -950,15 +988,15 @@ class HumanApprovalGate:
             smtp_pwd = re.sub(r'\s+', '', raw_pwd)
             display_name = (mb.get("display_name") or "").strip()
 
-            # Anti-Spam Link-Free Plain-Text Sanitization:
-            # Strips tracking URLs, tracking pixels, and HTML to guarantee high inbox deliverability
-            raw_body = row["message_body"] or ""
+            # Anti-Spam Spintax + Link-Free Plain-Text Sanitization (FIX-SPAM):
+            raw_subj = self.template_manager.resolve_spintax(row["subject"] or "", seed=queue_id)
+            raw_body = self.template_manager.resolve_spintax(row["message_body"] or "", seed=queue_id)
             msg_body = strip_links_and_html(raw_body)
             opt_out_footer = '\n\n---\nIf you prefer not to receive future emails, please reply "STOP" to opt out.'
             if 'reply "stop"' not in msg_body.lower() and "reply 'stop'" not in msg_body.lower():
                 msg_body = msg_body.rstrip() + opt_out_footer
 
-            clean_subject = self.template_manager.sanitize_content(row["subject"] or "", msg_body)["subject"]
+            clean_subject = self.template_manager.sanitize_content(raw_subj, msg_body)["subject"]
             recip_actual = recip_clean
 
             # Build MIME Message with clean standard deliverability headers
@@ -1062,22 +1100,66 @@ class HumanApprovalGate:
                     }
 
                 try:
-                    logger.info(f"[SMTP DISPATCH] Connecting securely to {smtp_host}:{smtp_port} for {sender_email} -> {row['recipient']}...")
-                    if smtp_port == 465:
-                        server = smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=25.0)
-                        server.ehlo()
-                    else:
-                        server = smtplib.SMTP(smtp_host, smtp_port, timeout=25.0)
-                        server.ehlo()
-                        server.starttls()
-                        server.ehlo()
+                    from .inbox_rotator import build_smtp_candidates
+                    smtp_cands = build_smtp_candidates(
+                        sender_email,
+                        provider=mb.get("provider"),
+                        primary_host=smtp_host,
+                        primary_port=smtp_port,
+                    )
+                    last_smtp_ex: Optional[Exception] = None
+                    sent_ok = False
+                    for cand_host, cand_port in smtp_cands:
+                        server = None
+                        try:
+                            logger.info(f"[SMTP DISPATCH] Trying {cand_host}:{cand_port} for {sender_email} -> {row['recipient']}...")
+                            if cand_port == 465:
+                                server = smtplib.SMTP_SSL(cand_host, cand_port, timeout=12.0)
+                                server.ehlo()
+                            else:
+                                server = smtplib.SMTP(cand_host, cand_port, timeout=12.0)
+                                server.ehlo()
+                                server.starttls()
+                                server.ehlo()
 
-                    server.login(smtp_user, smtp_pwd)
-                    send_errs = server.sendmail(sender_email, [recip_actual], msg.as_string())
-                    server.quit()
+                            server.login(smtp_user, smtp_pwd)
+                            send_errs = server.sendmail(sender_email, [recip_actual], msg.as_string())
+                            server.quit()
+                            if send_errs:
+                                raise smtplib.SMTPException(f"Recipients refused by server: {send_errs}")
 
-                    if send_errs:
-                        raise smtplib.SMTPException(f"Recipients refused by server: {send_errs}")
+                            # Persist working fallback host/port if different from configured primary
+                            if (cand_host, cand_port) != (smtp_host, smtp_port):
+                                try:
+                                    conn.execute(
+                                        "UPDATE mailbox_rotator SET smtp_host = ?, smtp_port = ? WHERE id = ?",
+                                        (cand_host, cand_port, mb["id"]),
+                                    )
+                                    from database.mongo_engine import get_mongo_engine
+                                    _mx_u = get_mongo_engine()
+                                    if _mx_u and _mx_u.db is not None:
+                                        _mx_u.db.mailboxes.update_one(
+                                            {"$or": [{"id": mb["id"]}, {"mailbox_id": mb["id"]}]},
+                                            {"$set": {"smtp_host": cand_host, "smtp_port": cand_port}},
+                                        )
+                                except Exception:
+                                    pass
+                            sent_ok = True
+                            break
+                        except Exception as cand_ex:
+                            last_smtp_ex = cand_ex
+                            try:
+                                if server:
+                                    server.close()
+                            except Exception:
+                                pass
+                            # Only retry alternate ports/hosts on network/timeout/connection failures
+                            if isinstance(cand_ex, (TimeoutError, ConnectionRefusedError, OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)):
+                                continue
+                            raise
+
+                    if not sent_ok:
+                        raise last_smtp_ex or smtplib.SMTPException("All SMTP fallback routes failed.")
 
                     dispatched_successfully = True
                     dispatch_method = "SMTP"
@@ -1150,6 +1232,12 @@ class HumanApprovalGate:
                 conn=conn,
                 tenant_id=effective_tid,
             )
+            if quota_uid:
+                try:
+                    from auth.user_manager import get_user_manager
+                    get_user_manager().check_and_consume_quota(quota_uid, quota_type="send", amount=1, consume=True)
+                except Exception:
+                    pass
             new_sent_today = updated_mb["sent_today"] if updated_mb else (mb["sent_today"] + 1)
             remaining_quota = max(0, mb["daily_limit"] - new_sent_today)
 
@@ -1236,7 +1324,8 @@ class HumanApprovalGate:
         bypass_window: bool = False,
         operator_id: Optional[str] = None,
         limit: Optional[int] = None,
-        owner_username: Optional[str] = None
+        owner_username: Optional[str] = None,
+        workspace_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Dispatches all approved or scheduled outreach leads whose target local window
@@ -1264,6 +1353,11 @@ class HumanApprovalGate:
                     if op_id:
                         _mc_clauses.append({"operator_id": op_id})
                     _mq["$or"] = _mc_clauses
+                if workspace_mode:
+                    from database.mongo_engine import build_mode_filter
+                    _mf_drq = build_mode_filter(workspace_mode)
+                    if _mf_drq:
+                        _mq = {"$and": [_mq, _mf_drq]}
                 _cursor = _mdrq.db.outreach.find(
                     _mq,
                     {"id": 1, "lead_id": 1, "target_country": 1, "recipient": 1,
@@ -1417,6 +1511,11 @@ class HumanApprovalGate:
             )
 
             if tz_eval["is_in_send_window"]:
+                # Human-like jitter pacing between consecutive dispatches (FIX-SPAM; skipped in test runs)
+                is_test_env = bool(os.getenv("PYTEST_CURRENT_TEST") or os.getenv("NEXUS_TEST_MODE") or os.getenv("TESTING"))
+                if idx > 0 and not is_test_env:
+                    import random
+                    time.sleep(random.uniform(0.35, 0.85))
                 # Attempt dispatch with forwarded bypass_window flag
                 try:
                     res = self.dispatch_approved_outreach(
@@ -1488,6 +1587,7 @@ class HumanApprovalGate:
         tenant_id: Optional[str] = None,
         is_admin: bool = False,
         current_user: Optional[Dict[str, Any]] = None,
+        workspace_mode: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Lists items held in the approval gate, reading live from MongoDB Atlas and merging with SQLite."""
         op_id = (operator_id or "").strip()
@@ -1508,7 +1608,8 @@ class HumanApprovalGate:
                 mongo_items = mongo.find_outreach_items(
                     current_user=user_ctx,
                     operator_id=None,
-                    status="PENDING_APPROVAL"
+                    status="PENDING_APPROVAL",
+                    workspace_mode=workspace_mode,
                 )
                 if mongo.is_live_mongo():
                     return mongo_items
@@ -1523,7 +1624,10 @@ class HumanApprovalGate:
                            scheduled_for, operator_id, owner_username, created_at,
                            COALESCE(industry_niche, 'Commercial Construction') as industry_niche,
                            COALESCE(industry_niche, 'Commercial Construction') as niche,
-                           COALESCE(tenant_id, operator_id) as tenant_id
+                           COALESCE(tenant_id, operator_id) as tenant_id,
+                           COALESCE(workspace_mode, 'google') as workspace_mode,
+                           COALESCE(website_url, '') as website_url,
+                           COALESCE(phone_number, 'N/A') as phone_number
                     FROM outreach_queue
                     WHERE status = 'PENDING_APPROVAL' AND (
                         tenant_id IN (?, 'admin', 'global', '') OR tenant_id IS NULL OR
@@ -1539,7 +1643,10 @@ class HumanApprovalGate:
                            scheduled_for, operator_id, owner_username, created_at,
                            COALESCE(industry_niche, 'Commercial Construction') as industry_niche,
                            COALESCE(industry_niche, 'Commercial Construction') as niche,
-                           COALESCE(tenant_id, operator_id) as tenant_id
+                           COALESCE(tenant_id, operator_id) as tenant_id,
+                           COALESCE(workspace_mode, 'google') as workspace_mode,
+                           COALESCE(website_url, '') as website_url,
+                           COALESCE(phone_number, 'N/A') as phone_number
                     FROM outreach_queue
                     WHERE status = 'PENDING_APPROVAL' AND (tenant_id = ? OR lower(owner_username) = ? OR operator_id = ?)
                     ORDER BY created_at DESC
@@ -1551,7 +1658,10 @@ class HumanApprovalGate:
                            scheduled_for, operator_id, owner_username, created_at,
                            COALESCE(industry_niche, 'Commercial Construction') as industry_niche,
                            COALESCE(industry_niche, 'Commercial Construction') as niche,
-                           COALESCE(tenant_id, operator_id) as tenant_id
+                           COALESCE(tenant_id, operator_id) as tenant_id,
+                           COALESCE(workspace_mode, 'google') as workspace_mode,
+                           COALESCE(website_url, '') as website_url,
+                           COALESCE(phone_number, 'N/A') as phone_number
                     FROM outreach_queue
                     WHERE status = 'PENDING_APPROVAL' AND (lower(owner_username) = ? OR operator_id = ?)
                     ORDER BY created_at DESC
@@ -1563,7 +1673,10 @@ class HumanApprovalGate:
                            scheduled_for, operator_id, owner_username, created_at,
                            COALESCE(industry_niche, 'Commercial Construction') as industry_niche,
                            COALESCE(industry_niche, 'Commercial Construction') as niche,
-                           COALESCE(tenant_id, operator_id) as tenant_id
+                           COALESCE(tenant_id, operator_id) as tenant_id,
+                           COALESCE(workspace_mode, 'google') as workspace_mode,
+                           COALESCE(website_url, '') as website_url,
+                           COALESCE(phone_number, 'N/A') as phone_number
                     FROM outreach_queue
                     WHERE status = 'PENDING_APPROVAL'
                     ORDER BY created_at DESC
@@ -1617,7 +1730,12 @@ class HumanApprovalGate:
             if s_id not in items_by_id:
                 items_by_id[s_id] = si
 
-        return list(items_by_id.values())
+        result = list(items_by_id.values())
+        if workspace_mode:
+            from database.mongo_engine import normalize_workspace_mode
+            target_mode = normalize_workspace_mode(workspace_mode)
+            result = [it for it in result if normalize_workspace_mode(it.get("workspace_mode")) == target_mode]
+        return result
 
     def get_all_queue_items(
         self,
@@ -1626,6 +1744,7 @@ class HumanApprovalGate:
         tenant_id: Optional[str] = None,
         is_admin: bool = False,
         current_user: Optional[Dict[str, Any]] = None,
+        workspace_mode: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Returns full queue items, reading live from MongoDB Atlas and merging with SQLite."""
         op_id = (operator_id or "").strip()
@@ -1645,7 +1764,8 @@ class HumanApprovalGate:
                 }
                 mongo_items = mongo.find_outreach_items(
                     current_user=user_ctx,
-                    operator_id=None
+                    operator_id=None,
+                    workspace_mode=workspace_mode,
                 )
                 if mongo.is_live_mongo():
                     return mongo_items
@@ -1661,7 +1781,10 @@ class HumanApprovalGate:
                            opened_at, bounced_at, bounce_reason, created_at,
                            COALESCE(industry_niche, 'Commercial Construction') as industry_niche,
                            COALESCE(industry_niche, 'Commercial Construction') as niche,
-                           COALESCE(tenant_id, operator_id) as tenant_id
+                           COALESCE(tenant_id, operator_id) as tenant_id,
+                           COALESCE(workspace_mode, 'google') as workspace_mode,
+                           COALESCE(website_url, '') as website_url,
+                           COALESCE(phone_number, 'N/A') as phone_number
                     FROM outreach_queue
                     WHERE (
                         tenant_id IN (?, 'admin', 'global', '') OR tenant_id IS NULL OR
@@ -1678,7 +1801,10 @@ class HumanApprovalGate:
                            opened_at, bounced_at, bounce_reason, created_at,
                            COALESCE(industry_niche, 'Commercial Construction') as industry_niche,
                            COALESCE(industry_niche, 'Commercial Construction') as niche,
-                           COALESCE(tenant_id, operator_id) as tenant_id
+                           COALESCE(tenant_id, operator_id) as tenant_id,
+                           COALESCE(workspace_mode, 'google') as workspace_mode,
+                           COALESCE(website_url, '') as website_url,
+                           COALESCE(phone_number, 'N/A') as phone_number
                     FROM outreach_queue
                     WHERE (tenant_id = ? OR lower(owner_username) = ? OR operator_id = ?)
                     ORDER BY created_at DESC
@@ -1691,7 +1817,10 @@ class HumanApprovalGate:
                            opened_at, bounced_at, bounce_reason, created_at,
                            COALESCE(industry_niche, 'Commercial Construction') as industry_niche,
                            COALESCE(industry_niche, 'Commercial Construction') as niche,
-                           COALESCE(tenant_id, operator_id) as tenant_id
+                           COALESCE(tenant_id, operator_id) as tenant_id,
+                           COALESCE(workspace_mode, 'google') as workspace_mode,
+                           COALESCE(website_url, '') as website_url,
+                           COALESCE(phone_number, 'N/A') as phone_number
                     FROM outreach_queue
                     WHERE (lower(owner_username) = ? OR operator_id = ?)
                     ORDER BY created_at DESC
@@ -1704,7 +1833,10 @@ class HumanApprovalGate:
                            opened_at, bounced_at, bounce_reason, created_at,
                            COALESCE(industry_niche, 'Commercial Construction') as industry_niche,
                            COALESCE(industry_niche, 'Commercial Construction') as niche,
-                           COALESCE(tenant_id, operator_id) as tenant_id
+                           COALESCE(tenant_id, operator_id) as tenant_id,
+                           COALESCE(workspace_mode, 'google') as workspace_mode,
+                           COALESCE(website_url, '') as website_url,
+                           COALESCE(phone_number, 'N/A') as phone_number
                     FROM outreach_queue
                     ORDER BY created_at DESC
                 """).fetchall()
@@ -1721,7 +1853,12 @@ class HumanApprovalGate:
             if s_id not in items_by_id:
                 items_by_id[s_id] = si
 
-        return list(items_by_id.values())
+        result = list(items_by_id.values())
+        if workspace_mode:
+            from database.mongo_engine import normalize_workspace_mode
+            target_mode = normalize_workspace_mode(workspace_mode)
+            result = [it for it in result if normalize_workspace_mode(it.get("workspace_mode")) == target_mode]
+        return result
 
     def unblock_lead(
         self,

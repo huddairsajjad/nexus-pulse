@@ -397,30 +397,18 @@ const normalizeLeadStatus = (rawStatus) => {
 
 function NexusPulseApp() {
   // ---------------------------------------------------------------------------
-  // AUTH & AUDIO STATE
+  // AUTH & AUDIO STATE (100% Live MongoDB Auth — Zero App State in localStorage)
   // ---------------------------------------------------------------------------
-  const [user, setUser] = useState(() => {
-    const saved = localStorage.getItem("nexus_user");
-    return saved ? JSON.parse(saved) : null;
-  });
+  const [user, setUser] = useState(null);
   const [token, setToken] = useState(() => localStorage.getItem("nexus_token") || "");
   const canManageGate = Boolean(
     user && (user.role === "admin" || (user.role === "operator" && user.is_active !== 0 && !user.is_expired))
   );
 
   // ---------------------------------------------------------------------------
-  // THEME ENGINE (Per-Operator Theme Persistence)
+  // THEME ENGINE (Per-Operator Theme UI Preference)
   // ---------------------------------------------------------------------------
-  const [activeTheme, setActiveTheme] = useState(() => {
-    let uName = null;
-    try {
-      const savedUser = localStorage.getItem("nexus_user");
-      if (savedUser) {
-        uName = JSON.parse(savedUser)?.username;
-      }
-    } catch (e) {}
-    return getSavedThemeForUser(uName);
-  });
+  const [activeTheme, setActiveTheme] = useState(() => getSavedThemeForUser(null));
   const [isThemeMenuOpen, setIsThemeMenuOpen] = useState(false);
 
   // When operator identity loads or switches, restore their specific saved theme
@@ -514,6 +502,9 @@ function NexusPulseApp() {
   const [mailboxes, setMailboxes] = useState([]);
   const [timezones, setTimezones] = useState({});
   const [activeTab, setActiveTab] = useState("kanban");
+  const [workspaceMode, setWorkspaceMode] = useState("google"); // 'google' | 'bluebook' | 'linkedin'
+  const workspaceModeRef = useRef("google");
+  workspaceModeRef.current = workspaceMode;
   const [alertBanner, setAlertBanner] = useState(null);
 
   // Auto-dismiss banners cleanly (8s for info/success, 12s for warnings/errors)
@@ -525,22 +516,13 @@ function NexusPulseApp() {
     return () => clearTimeout(timer);
   }, [alertBanner]);
 
-  // Workflow state machine tracking for Replied -> Hot Lead advancement
-  const [promotedToHotLeadIds, setPromotedToHotLeadIds] = useState(() => {
-    try {
-      return new Set(JSON.parse(localStorage.getItem("nexus_promoted_hot_leads") || "[]"));
-    } catch (e) {
-      return new Set();
-    }
-  });
+  // Workflow state machine tracking for Replied -> Hot Lead advancement (in-memory only, backed by MongoDB)
+  const [promotedToHotLeadIds, setPromotedToHotLeadIds] = useState(() => new Set());
 
   const handleAdvanceToHotLead = async (leadId) => {
     setPromotedToHotLeadIds(prev => {
       const next = new Set(prev);
       next.add(leadId);
-      try {
-        localStorage.setItem("nexus_promoted_hot_leads", JSON.stringify(Array.from(next)));
-      } catch (e) {}
       return next;
     });
     try {
@@ -610,6 +592,7 @@ function NexusPulseApp() {
   const [expandedOperatorId, setExpandedOperatorId] = useState(null);
   const [inlineScrapeQuota, setInlineScrapeQuota] = useState("200");
   const [inlineSendQuota, setInlineSendQuota] = useState("50");
+  const [inlineExpiryDate, setInlineExpiryDate] = useState("");
 
   // Modals
   const [isCreateOperatorOpen, setIsCreateOperatorOpen] = useState(false);
@@ -651,9 +634,15 @@ function NexusPulseApp() {
   const [isBackingUp, setIsBackingUp] = useState(false);
 
   // ---------------------------------------------------------------------------
-  // GLOBAL LEAD ENGINE PIPELINE MODAL (3-Tier Cascading)
+  // GLOBAL LEAD ENGINE PIPELINE MODAL (2-Step Source Selection -> Mode Form)
   // ---------------------------------------------------------------------------
   const [isHuntModalOpen, setIsHuntModalOpen] = useState(false);
+  const [huntSourceStep, setHuntSourceStep] = useState(1); // 1 = 3 Source Cards, 2 = Mode Form
+  const [huntSelectedSource, setHuntSelectedSource] = useState("google");
+  const [huntStateUS, setHuntStateUS] = useState("Texas");
+  const [huntLinkedInType, setHuntLinkedInType] = useState("company");
+  const [huntJobTitle, setHuntJobTitle] = useState("");
+  const [huntLocation, setHuntLocation] = useState("United States");
   const [huntRegion, setHuntRegion] = useState("Europe");
   const [huntCountry, setHuntCountry] = useState("UK");
   const [huntCity, setHuntCity] = useState("London");
@@ -714,26 +703,40 @@ function NexusPulseApp() {
   const [hotLeadReplyBody, setHotLeadReplyBody] = useState("");
   const [incomingInquiryText, setIncomingInquiryText] = useState("");
 
-  // Mailbox management modals
+  // Mailbox management modals (Multi-Provider: Google/Gmail, Microsoft 365, Custom SMTP)
   const [isAddMailboxOpen, setIsAddMailboxOpen] = useState(false);
+  const [newMbProvider, setNewMbProvider] = useState("gmail"); // 'gmail' | 'microsoft365' | 'custom_smtp'
+  const [newMbWorkspaceMode, setNewMbWorkspaceMode] = useState("google");
   const [newMbDisplayName, setNewMbDisplayName] = useState("");
   const [newMbEmail, setNewMbEmail] = useState("");
-  const [newMbHost, setNewMbHost] = useState("");
+  const [newMbHost, setNewMbHost] = useState("smtp.gmail.com");
   const [newMbPort, setNewMbPort] = useState("587");
   const [newMbUsername, setNewMbUsername] = useState("");
   const [newMbPassword, setNewMbPassword] = useState("");
+  const [newMbImapHost, setNewMbImapHost] = useState("imap.gmail.com");
+  const [newMbImapPort, setNewMbImapPort] = useState("993");
+  const [newMbImapUsername, setNewMbImapUsername] = useState("");
+  const [newMbImapPassword, setNewMbImapPassword] = useState("");
   const [newMbDailyLimit, setNewMbDailyLimit] = useState("45");
   const [newMbWebhookUrl, setNewMbWebhookUrl] = useState("");
+  const [showNewMbAdvanced, setShowNewMbAdvanced] = useState(false);
 
   const [selectedMailboxForEdit, setSelectedMailboxForEdit] = useState(null);
+  const [editMbProvider, setEditMbProvider] = useState("gmail");
+  const [editMbWorkspaceMode, setEditMbWorkspaceMode] = useState("google");
   const [editMbDisplayName, setEditMbDisplayName] = useState("");
   const [editMbEmail, setEditMbEmail] = useState("");
   const [editMbHost, setEditMbHost] = useState("");
   const [editMbPort, setEditMbPort] = useState("587");
   const [editMbUsername, setEditMbUsername] = useState("");
   const [editMbPassword, setEditMbPassword] = useState("");
+  const [editMbImapHost, setEditMbImapHost] = useState("");
+  const [editMbImapPort, setEditMbImapPort] = useState("993");
+  const [editMbImapUsername, setEditMbImapUsername] = useState("");
+  const [editMbImapPassword, setEditMbImapPassword] = useState("");
   const [editMbDailyLimit, setEditMbDailyLimit] = useState("45");
   const [editMbWebhookUrl, setEditMbWebhookUrl] = useState("");
+  const [showEditMbAdvanced, setShowEditMbAdvanced] = useState(false);
   const [testingMailboxId, setTestingMailboxId] = useState(null);
   const [isBypassDispatching, setIsBypassDispatching] = useState(false);
 
@@ -778,21 +781,84 @@ function NexusPulseApp() {
   const [isApplyingBilling, setIsApplyingBilling] = useState(false);
 
   // ---------------------------------------------------------------------------
-  // FETCH CORE DATA (4-Second Periodic Polling)
+  // 3-MODE WORKSPACE SWITCHER WITH FULL ANTI-MIXUP RESET
   // ---------------------------------------------------------------------------
-  const fetchData = async () => {
+  const isModeAllowedForUser = (modeName, usr = user) => {
+    if (!usr || usr.role === "admin") return true;
+    if (modeName === "bluebook") return Boolean(usr.bluebook_access);
+    if (modeName === "linkedin") return Boolean(usr.linkedin_access);
+    return true;
+  };
+
+  const handleSwitchWorkspaceMode = (nextMode, { closeHuntModal = true } = {}) => {
+    const cleanMode = ["google", "bluebook", "linkedin"].includes(nextMode) ? nextMode : "google";
+    if (!isModeAllowedForUser(cleanMode)) {
+      const label = cleanMode === "bluebook" ? "The Bluebook" : "LinkedIn";
+      setAlertBanner({
+        type: "warning",
+        message: `🔒 ${label} mode is locked for your account. Request Admin to unlock ${label} Access.`
+      });
+      return false;
+    }
+    if (cleanMode === workspaceModeRef.current) {
+      return true;
+    }
+    workspaceModeRef.current = cleanMode;
+    setWorkspaceMode(cleanMode);
+
+    // Full anti-mixup UI reset when changing workspace mode
+    setKanbanItems([]);
+    setPendingApprovals([]);
+    setHotLeads([]);
+    setPromotedToHotLeadIds(new Set());
+    setSelectedApproval(null);
+    setSelectedHotLead(null);
+    setApprovalModalError("");
+    setAuditSearch("");
+    setExpandedOperatorId(null);
+    setIsAddMailboxOpen(false);
+    setSelectedMailboxForEdit(null);
+    setIsTemplateModalOpen(false);
+    setIsBackupModalOpen(false);
+    setHuntProgress(null);
+    if (closeHuntModal && !isHuntingRef.current) {
+      setIsHuntModalOpen(false);
+      setHuntSourceStep(1);
+    }
+    setHuntSelectedSource(cleanMode);
+    if (cleanMode === "bluebook") {
+      setHuntRegion("North America");
+      setHuntCountry("United States");
+      setHuntCity("Houston");
+    }
+    fetchData(cleanMode);
+    return true;
+  };
+
+  // ---------------------------------------------------------------------------
+  // FETCH CORE DATA (4-Second Periodic Polling — Scoped by Active workspaceMode)
+  // ---------------------------------------------------------------------------
+  const fetchData = async (overrideMode = null) => {
+    if (!token) return;
+    const activeMode = overrideMode || workspaceModeRef.current || "google";
+    const modeQs = `?workspace_mode=${encodeURIComponent(activeMode)}`;
     try {
-      const headers = token ? { Authorization: `Bearer ${token}` } : {};
+      const headers = { Authorization: `Bearer ${token}` };
 
       const [healthRes, kanbanRes, approvalsRes, hotLeadsRes, mailboxesRes, tzRes, dispRes] = await Promise.all([
         fetch(`${API_BASE}/api/health`, { headers }).then(r => r.json()).catch(() => null),
-        fetch(`${API_BASE}/api/kanban/leads`, { headers }).then(r => r.json()).catch(() => []),
-        fetch(`${API_BASE}/api/outreach/pending`, { headers }).then(r => r.json()).catch(() => []),
-        fetch(`${API_BASE}/api/outreach/hot-leads`, { headers }).then(r => r.json()).catch(() => []),
-        fetch(`${API_BASE}/api/outreach/mailboxes`, { headers }).then(r => r.json()).catch(() => []),
+        fetch(`${API_BASE}/api/kanban/leads${modeQs}`, { headers }).then(r => r.json()).catch(() => []),
+        fetch(`${API_BASE}/api/outreach/pending${modeQs}`, { headers }).then(r => r.json()).catch(() => []),
+        fetch(`${API_BASE}/api/outreach/hot-leads${modeQs}`, { headers }).then(r => r.json()).catch(() => []),
+        fetch(`${API_BASE}/api/outreach/mailboxes${modeQs}`, { headers }).then(r => r.json()).catch(() => []),
         fetch(`${API_BASE}/api/scheduler/timezones`, { headers }).then(r => r.json()).catch(() => ({})),
         fetch(`${API_BASE}/api/dispatcher/status`, { headers }).then(r => r.json()).catch(() => null)
       ]);
+
+      // Guard against stale async fetch response after quick mode toggle
+      if (activeMode !== (workspaceModeRef.current || "google")) {
+        return;
+      }
 
       if (healthRes) setSystemHealth(healthRes);
       if (Array.isArray(kanbanRes)) setKanbanItems(kanbanRes);
@@ -809,8 +875,6 @@ function NexusPulseApp() {
           setPulseState("HUNTING");
         } else if (dispRes && dispRes.status === "RUNNING") {
           setPulseState("RUNNING");
-        } else if (approvalsRes && approvalsRes.length > 0) {
-          setPulseState("RUNNING");
         } else {
           setPulseState("RUNNING");
         }
@@ -820,20 +884,38 @@ function NexusPulseApp() {
       if (Array.isArray(mailboxesRes)) setMailboxes(mailboxesRes);
       if (tzRes) setTimezones(tzRes);
 
-      // Fetch templates & deliverability analytics for all roles
-      fetch(`${API_BASE}/api/templates`, { headers }).then(r => r.json()).then(data => {
-        if (Array.isArray(data)) setTemplatesList(data);
+      // Fetch templates & deliverability analytics strictly scoped by active workspaceMode
+      fetch(`${API_BASE}/api/templates${modeQs}`, { headers }).then(r => r.json()).then(data => {
+        if (Array.isArray(data) && activeMode === (workspaceModeRef.current || "google")) setTemplatesList(data);
       }).catch(() => {});
 
-      fetch(`${API_BASE}/api/analytics/deliverability`, { headers }).then(r => r.json()).then(data => {
-        if (data && typeof data.total_sent === "number") setDeliverabilityStats(data);
+      fetch(`${API_BASE}/api/analytics/deliverability${modeQs}`, { headers }).then(r => r.json()).then(data => {
+        if (data && typeof data.total_sent === "number" && activeMode === (workspaceModeRef.current || "google")) setDeliverabilityStats(data);
       }).catch(() => {});
 
-      // Sync user profile state (trial & subscription statuses)
-      fetch(`${API_BASE}/api/auth/me`, { headers }).then(r => r.json()).then(data => {
+      // Live MongoDB sync of user profile, trial/plan expiry, mode locks, and daily quotas
+      fetch(`${API_BASE}/api/auth/me`, { headers }).then(async r => {
+        if (r.status === 401 || r.status === 403) {
+          const errData = await r.json().catch(() => ({}));
+          if (r.status === 401 || String(errData?.detail || "").includes("ACCOUNT_REVOKED")) {
+            localStorage.removeItem("nexus_token");
+            setToken("");
+            setUser(null);
+          }
+          return null;
+        }
+        return r.json();
+      }).then(data => {
         if (data && data.id) {
           setUser(prev => ({ ...(prev || {}), ...data }));
-          localStorage.setItem("nexus_user", JSON.stringify(data));
+          if (data.role === "operator") {
+            const curM = workspaceModeRef.current || "google";
+            if ((curM === "bluebook" && !data.bluebook_access) || (curM === "linkedin" && !data.linkedin_access)) {
+              const fallbackMode = data.default_mode || "google";
+              workspaceModeRef.current = fallbackMode;
+              setWorkspaceMode(fallbackMode);
+            }
+          }
         }
       }).catch(() => {});
 
@@ -888,13 +970,43 @@ function NexusPulseApp() {
     }
   }, [user, activeTab]);
 
+  // Hydrate authenticated user directly from live MongoDB on token load (zero localStorage user cache)
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    fetch(`${API_BASE}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${token}` }
+    })
+      .then(async r => {
+        if (r.status === 401 || r.status === 403) {
+          localStorage.removeItem("nexus_token");
+          if (!cancelled) {
+            setToken("");
+            setUser(null);
+          }
+          return null;
+        }
+        return r.json();
+      })
+      .then(data => {
+        if (!cancelled && data && data.id) {
+          setUser(data);
+          const defMode = data.default_mode || "google";
+          workspaceModeRef.current = defMode;
+          setWorkspaceMode(defMode);
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [token]);
+
   useEffect(() => {
     if (user && token) {
       fetchData();
-      const interval = setInterval(fetchData, 4000);
+      const interval = setInterval(() => fetchData(), 4000);
       return () => clearInterval(interval);
     }
-  }, [user, token]);
+  }, [user?.id, token, workspaceMode]);
 
   // Check if system is in fresh production state requiring Master Admin setup
   useEffect(() => {
@@ -906,7 +1018,6 @@ function NexusPulseApp() {
           if (data && data.initialized === false) {
             setSetupRequired(true);
             localStorage.removeItem("nexus_token");
-            localStorage.removeItem("nexus_user");
             setUser(null);
             setToken("");
             setLoginUsername("");
@@ -971,7 +1082,6 @@ function NexusPulseApp() {
         setToken(data.token);
         setUser(data.user);
         localStorage.setItem("nexus_token", data.token);
-        localStorage.setItem("nexus_user", JSON.stringify(data.user));
         setSetupRequired(false);
         setAlertBanner({
           type: "success",
@@ -1019,8 +1129,10 @@ function NexusPulseApp() {
           setTimeout(() => {
             setToken(data.token);
             setUser(data.user);
+            const initMode = data.user?.default_mode || "google";
+            workspaceModeRef.current = initMode;
+            setWorkspaceMode(initMode);
             localStorage.setItem("nexus_token", data.token);
-            localStorage.setItem("nexus_user", JSON.stringify(data.user));
             setIsScanning(false);
           }, 350);
         } else {
@@ -1066,8 +1178,10 @@ function NexusPulseApp() {
         setTimeout(() => {
           setToken(data.token);
           setUser(data.user);
+          const initMode = data.user?.default_mode || "google";
+          workspaceModeRef.current = initMode;
+          setWorkspaceMode(initMode);
           localStorage.setItem("nexus_token", data.token);
-          localStorage.setItem("nexus_user", JSON.stringify(data.user));
           setIsScanning(false);
           setAlertBanner({
             type: "success",
@@ -1089,9 +1203,16 @@ function NexusPulseApp() {
       SoundEffects.lowTone();
     } catch (e) {}
     localStorage.removeItem("nexus_token");
-    localStorage.removeItem("nexus_user");
     setUser(null);
     setToken("");
+    workspaceModeRef.current = "google";
+    setWorkspaceMode("google");
+    setKanbanItems([]);
+    setPendingApprovals([]);
+    setHotLeads([]);
+    setMailboxes([]);
+    setTemplatesList([]);
+    setPromotedToHotLeadIds(new Set());
     // Reset all auth form fields to blank on sign-out — no pre-filled credentials
     setLoginUsername("");
     setLoginPassword("");
@@ -1173,8 +1294,10 @@ function NexusPulseApp() {
         };
         setToken(userToken);
         setUser(userData);
+        const initMode = userData?.default_mode || "google";
+        workspaceModeRef.current = initMode;
+        setWorkspaceMode(initMode);
         localStorage.setItem("nexus_token", userToken);
-        localStorage.setItem("nexus_user", JSON.stringify(userData));
         setAlertBanner({
           type: "success",
           message: `Welcome ${userData.full_name || userData.username}! Your operator account is created. Activate your 2-Day Free Trial to begin.`
@@ -1205,11 +1328,12 @@ function NexusPulseApp() {
           ...user,
           trial_active: 1,
           trial_status: "active",
+          is_expired: false,
+          has_active_plan: true,
           trial_expires_at: data.trial_expires_at,
           expiry_date: data.expiry_date
         };
         setUser(updatedUser);
-        localStorage.setItem("nexus_user", JSON.stringify(updatedUser));
         setAlertBanner({
           type: "success",
           message: "🚀 2-Day Free Trial successfully activated! 48 hours of full platform access unlocked."
@@ -1265,18 +1389,20 @@ function NexusPulseApp() {
   };
 
   const handleSyncReplies = async () => {
+    const activeMode = workspaceModeRef.current || "google";
     setIsSyncingReplies(true);
     setAlertBanner({
       type: "info",
-      message: "🔄 Connecting to IMAP mailboxes on Port 993 (SSL/TLS)... Scanning recent replies..."
+      message: `🔄 Connecting to ${activeMode.toUpperCase()} mailboxes on Port 993 (SSL/TLS)... Scanning recent replies...`
     });
     try {
-      const resp = await fetch(`${API_BASE}/api/outreach/sync-replies`, {
+      const resp = await fetch(`${API_BASE}/api/outreach/sync-replies?workspace_mode=${encodeURIComponent(activeMode)}`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`
-        }
+        },
+        body: JSON.stringify({ workspace_mode: activeMode })
       });
       const data = await resp.json();
       if (resp.ok) {
@@ -1403,21 +1529,26 @@ function doPost(e) {
   // ---------------------------------------------------------------------------
   // MULTI-FORMAT DATA BACKUP EXPORT
   // ---------------------------------------------------------------------------
-  const handleDownloadBackup = async (format = "json") => {
+  const handleDownloadBackup = async (format = "xlsx") => {
+    const activeMode = workspaceModeRef.current || "google";
     setIsBackingUp(true);
     setAlertBanner({
       type: "info",
-      message: `Generating snapshot backup in ${format.toUpperCase()} format...`
+      message: `Exporting ${activeMode.toUpperCase()} leads workbook in ${format.toUpperCase()} format...`
     });
 
     try {
-      const resp = await fetch(`${API_BASE}/api/backup/download?format=${format}`, {
-        method: "GET",
-        headers: token ? { Authorization: `Bearer ${token}` } : {}
-      });
+      const resp = await fetch(
+        `${API_BASE}/api/leads/export?format=${encodeURIComponent(format)}&workspace_mode=${encodeURIComponent(activeMode)}`,
+        {
+          method: "GET",
+          headers: token ? { Authorization: `Bearer ${token}` } : {}
+        }
+      );
 
       if (!resp.ok) {
-        throw new Error(`Server returned status ${resp.status}`);
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.detail || `Server returned status ${resp.status}`);
       }
 
       const blob = await resp.blob();
@@ -1497,18 +1628,30 @@ function doPost(e) {
     if (e) e.preventDefault();
     if (isHuntingRef.current) return;
 
+    const targetMode = huntSelectedSource || workspaceModeRef.current || "google";
+    if (!isModeAllowedForUser(targetMode)) {
+      const mLabel = targetMode === "bluebook" ? "The Bluebook" : "LinkedIn";
+      setAlertBanner({ type: "danger", message: `🔒 ${mLabel} mode is locked for your account.` });
+      return;
+    }
+
     isHuntingRef.current = true;
     setIsHunting(true);
     setPulseState("HUNTING");
     setHuntProgress(null);
 
-    const effectiveCity = isCustomCity ? (huntCustomCity.trim() || huntCity) : huntCity;
+    const effectiveCity = targetMode === "google"
+      ? (isCustomCity ? (huntCustomCity.trim() || huntCity) : huntCity)
+      : (targetMode === "bluebook" ? (huntCustomCity.trim() || huntCity || "Houston") : (huntLocation.trim() || "United States"));
+    const effectiveCountry = targetMode === "bluebook" ? "United States" : (targetMode === "linkedin" ? (huntLocation.trim() || "United States") : huntCountry);
+    const effectiveRegion = targetMode === "bluebook" ? "North America" : huntRegion;
+
     const controller = new AbortController();
     scrapeAbortControllerRef.current = controller;
 
     setAlertBanner({
       type: "info",
-      message: `Deploying Deep Scraper for '${huntNiche}' in ${effectiveCity}, ${huntCountry} (${huntRegion}) [Limit: ${huntMaxResults} leads]...`
+      message: `Deploying [${targetMode.toUpperCase()}] Lead Engine for '${huntNiche}' in ${effectiveCity}, ${effectiveCountry} [Limit: ${huntMaxResults} leads]...`
     });
 
     try {
@@ -1520,11 +1663,15 @@ function doPost(e) {
           ...(token ? { Authorization: `Bearer ${token}` } : {})
         },
         body: JSON.stringify({
-          region: huntRegion,
-          country: huntCountry,
+          region: effectiveRegion,
+          country: effectiveCountry,
           city: effectiveCity,
           niche: huntNiche,
-          max_results: parseInt(huntMaxResults, 10) || 20,
+          max_results: Math.max(1, Math.min(100, parseInt(huntMaxResults, 10) || 20)),
+          workspace_mode: targetMode,
+          state: targetMode === "bluebook" ? huntStateUS.trim() : "",
+          linkedin_target_type: targetMode === "linkedin" ? huntLinkedInType : "company",
+          job_title: targetMode === "linkedin" ? huntJobTitle.trim() : "",
           target_urls: huntTargetUrls.trim() ? huntTargetUrls.split("\n").map(u => u.trim()).filter(Boolean) : undefined
         })
       });
@@ -1929,7 +2076,8 @@ function doPost(e) {
         },
         body: JSON.stringify({
           bypass_window: bypassWindow,
-          queue_id: specificQueueId
+          queue_id: specificQueueId,
+          workspace_mode: workspaceModeRef.current || "google"
         })
       });
       try {
@@ -2083,9 +2231,6 @@ function doPost(e) {
         if (replyId) next.delete(replyId);
         if (selectedHotLead?.id) next.delete(selectedHotLead.id);
         if (targetLeadId) next.delete(targetLeadId);
-        try {
-          localStorage.setItem("nexus_promoted_hot_leads", JSON.stringify(Array.from(next)));
-        } catch (e) {}
         return next;
       });
       setHotLeads(prev => prev.filter(h =>
@@ -2106,8 +2251,46 @@ function doPost(e) {
   };
 
   // ---------------------------------------------------------------------------
-  // INBOX ROTATOR HANDLERS
+  // INBOX ROTATOR HANDLERS (Google / Microsoft 365 / Custom SMTP)
   // ---------------------------------------------------------------------------
+  const handleSelectNewMailboxProvider = (prov) => {
+    setNewMbProvider(prov);
+    if (prov === "gmail") {
+      setNewMbHost("smtp.gmail.com");
+      setNewMbPort("587");
+      setNewMbImapHost("imap.gmail.com");
+      setNewMbImapPort("993");
+    } else if (prov === "microsoft365") {
+      setNewMbHost("smtp.office365.com");
+      setNewMbPort("587");
+      setNewMbImapHost("outlook.office365.com");
+      setNewMbImapPort("993");
+      setNewMbWebhookUrl("");
+    } else {
+      // custom_smtp: Email + Password only by default (backend auto-detects + fallbacks)
+      setNewMbHost("");
+      setNewMbPort("587");
+      setNewMbImapHost("");
+      setNewMbImapPort("993");
+      setNewMbWebhookUrl("");
+    }
+  };
+
+  const handleSelectEditMailboxProvider = (prov) => {
+    setEditMbProvider(prov);
+    if (prov === "gmail") {
+      setEditMbHost("smtp.gmail.com");
+      setEditMbPort("587");
+      setEditMbImapHost("imap.gmail.com");
+      setEditMbImapPort("993");
+    } else if (prov === "microsoft365") {
+      setEditMbHost("smtp.office365.com");
+      setEditMbPort("587");
+      setEditMbImapHost("outlook.office365.com");
+      setEditMbImapPort("993");
+    }
+  };
+
   const handleAddMailbox = async (e) => {
     if (e) e.preventDefault();
     try {
@@ -2120,26 +2303,42 @@ function doPost(e) {
         body: JSON.stringify({
           display_name: newMbDisplayName,
           email_address: newMbEmail,
+          provider: newMbProvider,
+          workspace_mode: newMbWorkspaceMode || workspaceModeRef.current || "google",
           smtp_host: newMbHost,
           smtp_port: parseInt(newMbPort, 10) || 587,
-          smtp_username: newMbUsername,
+          smtp_username: newMbUsername || newMbEmail,
           smtp_password: newMbPassword,
+          imap_host: newMbImapHost,
+          imap_port: parseInt(newMbImapPort, 10) || 993,
+          imap_username: newMbImapUsername || newMbUsername || newMbEmail,
+          imap_password: newMbImapPassword || newMbPassword,
           daily_limit: parseInt(newMbDailyLimit, 10) || 45,
-          webhook_url: newMbWebhookUrl || ""
+          webhook_url: newMbProvider === "gmail" ? (newMbWebhookUrl || "") : ""
         })
       });
       const data = await resp.json();
       if (resp.ok) {
+        if (data && data.id) {
+          setMailboxes(prev => [data, ...prev.filter(m => m.id !== data.id)]);
+        }
         setIsAddMailboxOpen(false);
+        setNewMbProvider("gmail");
+        setNewMbWorkspaceMode(workspaceModeRef.current || "google");
         setNewMbDisplayName("");
         setNewMbEmail("");
-        setNewMbHost("");
+        setNewMbHost("smtp.gmail.com");
         setNewMbPort("587");
         setNewMbUsername("");
         setNewMbPassword("");
+        setNewMbImapHost("imap.gmail.com");
+        setNewMbImapPort("993");
+        setNewMbImapUsername("");
+        setNewMbImapPassword("");
         setNewMbDailyLimit("45");
         setNewMbWebhookUrl("");
-        setAlertBanner({ type: "success", message: `Mailbox '${data.email_address}' enrolled into rotator!` });
+        setShowNewMbAdvanced(false);
+        setAlertBanner({ type: "success", message: `Mailbox '${data.email_address}' (${data.provider || newMbProvider}) enrolled into rotator!` });
         fetchData();
       } else {
         alert(data.detail || "Failed to add mailbox.");
@@ -2151,14 +2350,21 @@ function doPost(e) {
 
   const handleOpenEditMailbox = (mb) => {
     setSelectedMailboxForEdit(mb);
+    setEditMbProvider(mb.provider || "gmail");
+    setEditMbWorkspaceMode(mb.workspace_mode || workspaceModeRef.current || "google");
     setEditMbDisplayName(mb.display_name || "");
     setEditMbEmail(mb.email_address || "");
     setEditMbHost(mb.smtp_host || "");
     setEditMbPort(String(mb.smtp_port || 587));
     setEditMbUsername(mb.smtp_username || "");
     setEditMbPassword("");
+    setEditMbImapHost(mb.imap_host || "");
+    setEditMbImapPort(String(mb.imap_port || 993));
+    setEditMbImapUsername(mb.imap_username || "");
+    setEditMbImapPassword("");
     setEditMbDailyLimit(String(mb.daily_limit || 45));
     setEditMbWebhookUrl(mb.webhook_url || "");
+    setShowEditMbAdvanced(false);
   };
 
   const handleUpdateMailbox = async (e) => {
@@ -2166,6 +2372,7 @@ function doPost(e) {
     if (!selectedMailboxForEdit) return;
     try {
       const cleanPwd = (editMbPassword || "").trim();
+      const cleanImapPwd = (editMbImapPassword || "").trim();
       const resp = await fetch(`${API_BASE}/api/mailboxes/${selectedMailboxForEdit.id}`, {
         method: "PUT",
         headers: {
@@ -2175,10 +2382,16 @@ function doPost(e) {
         body: JSON.stringify({
           display_name: editMbDisplayName,
           email_address: editMbEmail,
+          provider: editMbProvider,
+          workspace_mode: editMbWorkspaceMode,
           smtp_host: editMbHost,
           smtp_port: parseInt(editMbPort, 10) || 587,
           smtp_username: editMbUsername,
           smtp_password: (cleanPwd && cleanPwd !== "[REDACTED]") ? cleanPwd : undefined,
+          imap_host: editMbImapHost,
+          imap_port: parseInt(editMbImapPort, 10) || 993,
+          imap_username: editMbImapUsername || undefined,
+          imap_password: (cleanImapPwd && cleanImapPwd !== "[REDACTED]") ? cleanImapPwd : undefined,
           daily_limit: parseInt(editMbDailyLimit, 10) || 45,
           webhook_url: editMbWebhookUrl !== undefined ? editMbWebhookUrl : undefined
         })
@@ -2206,11 +2419,14 @@ function doPost(e) {
       const data = await resp.json().catch(() => ({}));
       if (resp.ok) {
         const wh = data.webhook?.configured ? (data.webhook.ok ? "Webhook OK" : `Webhook ERR (${data.webhook.detail})`) : "Webhook unset";
-        const im = data.imap?.ok ? "IMAP OK" : `IMAP ERR (${data.imap?.detail || "failed"})`;
-        const sm = data.smtp?.ok ? "SMTP OK" : `SMTP blocked/err`;
+        const im = data.imap?.ok ? `IMAP OK (${data.imap?.host || ""})` : `IMAP ERR (${data.imap?.detail || "failed"})`;
+        const sm = data.smtp?.ok ? `SMTP OK (${data.smtp?.host || ""}:${data.smtp?.port || ""})` : `SMTP blocked/err`;
+        const dnsStr = data.dns_health
+          ? ` | DNS [${data.dns_health.grade || "?"}: SPF=${data.dns_health.spf ? "✓" : "✗"} DMARC=${data.dns_health.dmarc ? "✓" : "✗"} DKIM=${data.dns_health.dkim ? "✓" : "?"}]`
+          : "";
         setAlertBanner({
           type: data.success ? "success" : "danger",
-          message: `Connection test (${mb.email_address}): ${wh} | ${im} | ${sm}`
+          message: `Connection test (${mb.email_address}): ${wh} | ${im} | ${sm}${dnsStr}`
         });
       } else {
         setAlertBanner({ type: "danger", message: data.detail || "Connection test failed." });
@@ -2465,6 +2681,33 @@ function doPost(e) {
     }
   };
 
+  const handleToggleOperatorModeAccess = async (op, mode) => {
+    const field = mode === "bluebook" ? "bluebook_access" : "linkedin_access";
+    const nextVal = !Boolean(op[field]);
+    setOperatorsList(prev => prev.map(item => (item.id === op.id ? { ...item, [field]: nextVal } : item)));
+    try {
+      const resp = await fetch(`${API_BASE}/api/operators/${op.id}/toggle-mode`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ mode, enabled: nextVal })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.success) {
+        setAlertBanner({
+          type: "success",
+          message: data.message || `${mode.toUpperCase()} access ${nextVal ? "unlocked" : "locked"} for ${op.username}.`
+        });
+        fetchData();
+      } else {
+        fetchData();
+        setAlertBanner({ type: "danger", message: data.detail || `Failed to update ${mode} access.` });
+      }
+    } catch (err) {
+      fetchData();
+      setAlertBanner({ type: "danger", message: `Network error toggling ${mode} access.` });
+    }
+  };
+
   const handleToggleInlineAdjust = (op) => {
     if (expandedOperatorId === op.id) {
       setExpandedOperatorId(null);
@@ -2472,6 +2715,8 @@ function doPost(e) {
       setExpandedOperatorId(op.id);
       setInlineScrapeQuota(String(op.daily_scrape_quota || 200));
       setInlineSendQuota(String(op.daily_send_quota || 50));
+      const rawExp = String(op.expiry_date || op.subscription_expires_at || "").split("T")[0].split(" ")[0];
+      setInlineExpiryDate(/^\d{4}-\d{2}-\d{2}$/.test(rawExp) ? rawExp : "");
     }
   };
 
@@ -2489,14 +2734,18 @@ function doPost(e) {
       return op;
     }));
     try {
+      const payload = {
+        extend_days: extendDays,
+        daily_scrape_quota: parseInt(inlineScrapeQuota, 10) || 200,
+        daily_send_quota: parseInt(inlineSendQuota, 10) || 50
+      };
+      if (extendDays == null && inlineExpiryDate && /^\d{4}-\d{2}-\d{2}$/.test(inlineExpiryDate)) {
+        payload.expiry_date = inlineExpiryDate;
+      }
       const resp = await fetch(`${API_BASE}/api/operators/${operatorId}/quotas`, {
         method: "PUT",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-          extend_days: extendDays,
-          daily_scrape_quota: parseInt(inlineScrapeQuota, 10) || 200,
-          daily_send_quota: parseInt(inlineSendQuota, 10) || 50
-        })
+        body: JSON.stringify(payload)
       });
       let data = {};
       try { data = await resp.json(); } catch (_) { /* non-JSON 502 guard */ }
@@ -2570,7 +2819,8 @@ function doPost(e) {
             niche: tplNiche,
             subject_template: tplSubject,
             body_template: tplBody,
-            is_default: tplIsDefault
+            is_default: tplIsDefault,
+            workspace_mode: editingTemplate.workspace_mode || workspaceModeRef.current || "google"
           })
         });
         if (resp.ok) {
@@ -2590,7 +2840,8 @@ function doPost(e) {
             niche: tplNiche,
             subject_template: tplSubject,
             body_template: tplBody,
-            is_default: tplIsDefault
+            is_default: tplIsDefault,
+            workspace_mode: workspaceModeRef.current || "google"
           })
         });
         if (resp.ok) {
@@ -3754,7 +4005,14 @@ function doPost(e) {
           {/* Quick Primary Actions */}
           <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1.5">
             <button
-              onClick={() => { setIsHuntModalOpen(true); if (!isHuntingRef.current) setHuntProgress(null); }}
+              onClick={() => {
+                if (!isHuntingRef.current) {
+                  setHuntProgress(null);
+                  setHuntSourceStep(1);
+                  setHuntSelectedSource(workspaceModeRef.current || "google");
+                }
+                setIsHuntModalOpen(true);
+              }}
               className="btn btn-primary btn-sm w-full justify-center shadow-sm"
               title="Launch Targeted Lead Hunt"
             >
@@ -3927,6 +4185,37 @@ function doPost(e) {
             </div>
           </div>
 
+          {/* 3-Mode Workspace Switcher */}
+          <div className="flex items-center gap-1 bg-elevated p-1 rounded-md border-theme">
+            {[
+              { id: "google", label: "Google Web", icon: "🌐" },
+              { id: "bluebook", label: "The Bluebook", icon: "📘" },
+              { id: "linkedin", label: "LinkedIn", icon: "💼" }
+            ].map((m) => {
+              const allowed = isModeAllowedForUser(m.id);
+              const isAct = workspaceMode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => handleSwitchWorkspaceMode(m.id)}
+                  className={`px-2 py-1 rounded text-[11px] font-medium flex items-center gap-1 transition-all ${
+                    isAct
+                      ? "bg-[var(--accent)] text-white shadow-sm font-semibold"
+                      : allowed
+                      ? "text-theme-secondary hover:text-theme-primary hover:bg-hover"
+                      : "text-theme-muted opacity-70 cursor-not-allowed"
+                  }`}
+                  title={allowed ? `Switch to ${m.label} isolated workspace` : `${m.label} is locked by Admin`}
+                >
+                  <span>{m.icon}</span>
+                  <span className="hidden sm:inline">{m.label}</span>
+                  {!allowed && <span className="text-[10px]">🔒</span>}
+                </button>
+              );
+            })}
+          </div>
+
           {/* Center: Live Office Hours Clocks */}
           <div className="hidden md:flex items-center gap-3 text-xs font-mono bg-elevated px-3 py-1 rounded-md border-theme">
             <div className="flex items-center gap-1.5">
@@ -3981,7 +4270,20 @@ function doPost(e) {
                 </p>
               </div>
 
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="badge badge-accent text-[10px] font-mono uppercase">
+                  {workspaceMode === "bluebook" ? "📘 Bluebook" : workspaceMode === "linkedin" ? "💼 LinkedIn" : "🌐 Google Web"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadBackup("xlsx")}
+                  disabled={isBackingUp}
+                  className="btn btn-primary btn-xs flex items-center gap-1 text-xs"
+                  title="Download active mode leads as Excel .xlsx"
+                >
+                  <span>📥</span>
+                  <span>{isBackingUp ? "Exporting..." : "Export .xlsx"}</span>
+                </button>
                 <button
                   type="button"
                   onClick={handleSyncReplies}
@@ -4050,9 +4352,30 @@ function doPost(e) {
                                 </span>
                               </div>
 
-                              <p className="text-[11px] font-mono text-theme-accent truncate mb-2">
+                              <p className="text-[11px] font-mono text-theme-accent truncate mb-1" title={lead.primary_email || lead.recipient}>
                                 {lead.primary_email || lead.recipient}
                               </p>
+
+                              {/* Website URL & Phone Number (4-Field Lead Transparency) */}
+                              <div className="text-[10px] font-mono text-theme-secondary space-y-0.5 mb-2">
+                                <div className="truncate" title={lead.website_url || "N/A"}>
+                                  🌐 {lead.website_url && lead.website_url !== "N/A" ? (
+                                    <a
+                                      href={lead.website_url.startsWith("http") ? lead.website_url : `https://${lead.website_url}`}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="hover:text-theme-accent underline"
+                                    >
+                                      {lead.website_url}
+                                    </a>
+                                  ) : (
+                                    <span>N/A</span>
+                                  )}
+                                </div>
+                                <div className="truncate" title={lead.phone_number || "N/A"}>
+                                  📞 {lead.phone_number || "N/A"}
+                                </div>
+                              </div>
 
                               {/* Clean Deduplicated Badges */}
                               <div className="flex flex-wrap gap-1 mb-2">
@@ -4508,7 +4831,11 @@ function doPost(e) {
                   <span>📘 Setup Guide & Webhook Script</span>
                 </button>
                 <button
-                  onClick={() => setIsAddMailboxOpen(true)}
+                  onClick={() => {
+                    handleSelectNewMailboxProvider("gmail");
+                    setNewMbWorkspaceMode(workspaceModeRef.current || "google");
+                    setIsAddMailboxOpen(true);
+                  }}
                   className="btn btn-primary btn-sm"
                 >
                   + Enroll Mailbox
@@ -4523,10 +4850,14 @@ function doPost(e) {
                 </div>
                 <h3 className="font-semibold text-sm text-theme-primary">No Data Available: Zero Mailboxes Enrolled</h3>
                 <p className="text-xs text-theme-secondary mt-1.5 max-w-md mx-auto leading-relaxed">
-                  Enroll an active SMTP inbox into the rotation pool to enable automated outreach and deliverability monitoring.
+                  Enroll a Google / Gmail, Microsoft 365, or Custom Domain SMTP inbox into the rotation pool for automated outreach and IMAP reply sync.
                 </p>
                 <button
-                  onClick={() => setIsAddMailboxOpen(true)}
+                  onClick={() => {
+                    handleSelectNewMailboxProvider("gmail");
+                    setNewMbWorkspaceMode(workspaceModeRef.current || "google");
+                    setIsAddMailboxOpen(true);
+                  }}
                   className="btn btn-primary btn-sm mt-4 shadow-md"
                 >
                   + Enroll First Mailbox
@@ -4536,15 +4867,20 @@ function doPost(e) {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {mailboxes.map((mb) => {
                   const percent = Math.min(100, Math.round((mb.sent_today / mb.daily_limit) * 100));
+                  const provLabel = mb.provider === "microsoft365" ? "Microsoft 365" : (mb.provider === "custom_smtp" ? "Custom SMTP" : "Google / Gmail");
                   return (
                     <div key={mb.id} className="np-card p-4 space-y-3">
-                      <div className="flex items-start justify-between">
-                        <div>
-                          <h3 className="font-semibold text-sm text-theme-primary">{mb.display_name}</h3>
-                          <p className="text-xs font-mono text-theme-accent">{mb.email_address}</p>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <h3 className="font-semibold text-sm text-theme-primary truncate">{mb.display_name}</h3>
+                            <span className="badge badge-accent text-[9px] py-0 px-1.5">{provLabel}</span>
+                            <span className="badge badge-muted text-[9px] py-0 px-1.5 uppercase">{mb.workspace_mode || "google"}</span>
+                          </div>
+                          <p className="text-xs font-mono text-theme-accent truncate">{mb.email_address}</p>
                           <p className="text-[10px] text-theme-muted font-mono mt-0.5">Domain: {mb.domain}</p>
                         </div>
-                        <span className="badge badge-success">HEALTHY</span>
+                        <span className="badge badge-success shrink-0">HEALTHY</span>
                       </div>
 
                       <div>
@@ -5048,6 +5384,7 @@ function doPost(e) {
                       <th style={{ minWidth: "180px" }}>Operator Identity</th>
                       <th style={{ minWidth: "80px" }}>Role</th>
                       <th style={{ minWidth: "130px" }}>Access Status</th>
+                      <th style={{ minWidth: "170px" }}>Mode Access</th>
                       <th style={{ minWidth: "160px" }}>Device Lock</th>
                       <th style={{ minWidth: "130px" }}>Daily Quotas</th>
                       <th style={{ minWidth: "160px" }}>Subscription Expiry</th>
@@ -5083,6 +5420,31 @@ function doPost(e) {
                                 <span className={`w-1.5 h-1.5 rounded-full ${op.is_active === 1 ? 'bg-[var(--success)]' : 'bg-[var(--danger)]'}`} />
                                 <span>{op.is_active === 1 ? 'ACTIVE' : 'REVOKED'}</span>
                               </button>
+                            )}
+                          </td>
+
+                          <td className="np-table-nowrap">
+                            {op.role === "admin" ? (
+                              <span className="badge badge-gold text-[10px]">ALL MODES</span>
+                            ) : (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleOperatorModeAccess(op, "bluebook")}
+                                  className={`btn btn-xs ${op.bluebook_access ? "btn-success" : "btn-secondary opacity-75"}`}
+                                  title="Toggle The Bluebook mode access"
+                                >
+                                  📘 BB: {op.bluebook_access ? "ON" : "OFF"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleOperatorModeAccess(op, "linkedin")}
+                                  className={`btn btn-xs ${op.linkedin_access ? "btn-success" : "btn-secondary opacity-75"}`}
+                                  title="Toggle LinkedIn mode access"
+                                >
+                                  💼 LI: {op.linkedin_access ? "ON" : "OFF"}
+                                </button>
+                              </div>
                             )}
                           </td>
 
@@ -5159,20 +5521,20 @@ function doPost(e) {
                         {/* Streamlined Inline Action Bar */}
                         {expandedOperatorId === op.id && (
                           <tr>
-                            <td colSpan={8} className="np-expand-cell border-b-theme">
+                            <td colSpan={9} className="np-expand-cell border-b-theme">
                               <div className="p-4 sm:p-5 space-y-3 bg-elevated">
                                 <div className="flex items-center justify-between pb-2 border-b-theme">
                                   <span className="text-xs font-semibold text-theme-primary">
                                     Inline Quota & Subscription Controls: {op.username}
                                   </span>
                                   <span className="text-xs font-mono text-theme-muted">
-                                    Current Expiry: {op.expiry_date || "Perpetual"}
+                                    Current Expiry: {op.expiry_date || op.subscription_expires_at || "Perpetual"}
                                   </span>
                                 </div>
 
                                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                                  {/* Quick Extension Presets */}
-                                  <div>
+                                  {/* Quick Extension Presets & Direct Date */}
+                                  <div className="space-y-2">
                                     <label className="np-label">Extend Subscription</label>
                                     <div className="grid grid-cols-4 gap-1.5">
                                       <button
@@ -5203,6 +5565,15 @@ function doPost(e) {
                                       >
                                         +1y
                                       </button>
+                                    </div>
+                                    <div>
+                                      <label className="text-[10px] text-theme-muted font-mono block mb-0.5">Set Exact Expiry Date</label>
+                                      <input
+                                        type="date"
+                                        value={inlineExpiryDate}
+                                        onChange={(e) => setInlineExpiryDate(e.target.value)}
+                                        className="np-input font-mono text-xs py-1"
+                                      />
                                     </div>
                                   </div>
 
@@ -5931,12 +6302,16 @@ function doPost(e) {
             <div className="np-modal-body space-y-4">
               <div className="bg-elevated p-3 rounded border-theme text-xs font-mono space-y-1">
                 <div className="flex justify-between text-theme-secondary">
+                  <span>Active Workspace Mode:</span>
+                  <span className="font-bold text-theme-accent uppercase">{workspaceMode}</span>
+                </div>
+                <div className="flex justify-between text-theme-secondary">
                   <span>Available Leads:</span>
                   <span className="font-bold text-theme-accent">{kanbanItems.length} Leads</span>
                 </div>
                 <div className="flex justify-between text-theme-secondary">
-                  <span>Server Backup Path:</span>
-                  <span className="text-theme-primary truncate max-w-[240px]">Desktop/rabbi/vault/backups/</span>
+                  <span>Data Source:</span>
+                  <span className="text-theme-primary truncate max-w-[240px]">Live MongoDB Atlas ({workspaceMode})</span>
                 </div>
                 <div className="flex justify-between text-theme-secondary">
                   <span>Payload Encryption:</span>
@@ -6010,10 +6385,14 @@ function doPost(e) {
             <div className="np-modal-header">
               <div>
                 <h3 className="font-bold text-sm text-theme-primary">
-                  Hunt & Verify: Targeted Lead Pipeline
+                  {huntSourceStep === 1
+                    ? "Hunt & Verify: Choose Lead Source"
+                    : `Hunt & Verify: ${huntSelectedSource === "bluebook" ? "The Bluebook" : huntSelectedSource === "linkedin" ? "LinkedIn" : "Google Web"}`}
                 </h3>
                 <p className="text-xs text-theme-secondary mt-0.5">
-                  Deep Scraper + Zero-Bounce 3-Stage Hygiene Engine
+                  {huntSourceStep === 1
+                    ? "Select an isolated prospecting engine to configure target parameters."
+                    : "Deep Scraper + Zero-Bounce 3-Stage Hygiene Engine"}
                 </p>
               </div>
               <button
@@ -6024,8 +6403,171 @@ function doPost(e) {
               </button>
             </div>
 
+            {huntSourceStep === 1 && !isHunting ? (
+              <div className="np-modal-body space-y-3">
+                <div className="grid grid-cols-1 gap-3">
+                  {[
+                    { id: "google", icon: "🌐", name: "Google Web", desc: "Global websites, Places API & company teams" },
+                    { id: "bluebook", icon: "📘", name: "The Bluebook", desc: "US commercial construction trades & contractors" },
+                    { id: "linkedin", icon: "💼", name: "LinkedIn", desc: "B2B companies, decision-makers & contacts" }
+                  ].map((src) => {
+                    const allowed = isModeAllowedForUser(src.id);
+                    return (
+                      <button
+                        key={src.id}
+                        type="button"
+                        onClick={() => {
+                          if (!allowed) {
+                            setAlertBanner({ type: "warning", message: `🔒 ${src.name} is locked by Admin for your account.` });
+                            return;
+                          }
+                          handleSwitchWorkspaceMode(src.id, { closeHuntModal: false });
+                          setHuntSelectedSource(src.id);
+                          setHuntSourceStep(2);
+                        }}
+                        className={`np-card p-4 text-left flex items-center justify-between border transition-all ${
+                          allowed
+                            ? "hover:border-[var(--accent)] cursor-pointer"
+                            : "opacity-60 cursor-not-allowed"
+                        } ${huntSelectedSource === src.id && allowed ? "border-[var(--accent)] bg-elevated" : "border-theme"}`}
+                      >
+                        <div className="flex items-center gap-3">
+                          <span className="text-2xl">{src.icon}</span>
+                          <div>
+                            <div className="font-semibold text-sm text-theme-primary flex items-center gap-2">
+                              <span>{src.name}</span>
+                              {!allowed && <span className="badge badge-warning text-[10px]">🔒 Locked</span>}
+                            </div>
+                            <div className="text-xs text-theme-secondary mt-0.5">{src.desc}</div>
+                          </div>
+                        </div>
+                        <span className="text-xs font-mono text-theme-accent">{allowed ? "Select ➔" : "🔒"}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
             <form onSubmit={handleLaunchScrapePipeline}>
               <div className="np-modal-body space-y-4">
+                {!isHunting && (
+                  <div className="flex items-center justify-between">
+                    <button
+                      type="button"
+                      onClick={() => setHuntSourceStep(1)}
+                      className="text-xs text-theme-accent hover:underline font-medium"
+                    >
+                      ← Back to Sources
+                    </button>
+                    <span className="badge badge-accent text-[10px] font-mono uppercase">
+                      {huntSelectedSource}
+                    </span>
+                  </div>
+                )}
+
+                {huntSelectedSource === "bluebook" ? (
+                  <div className="space-y-3 p-3.5 bg-elevated rounded border-theme">
+                    <div className="text-xs font-semibold uppercase tracking-wider text-theme-secondary">
+                      The Bluebook US Construction Directory
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="np-label">1. US State</label>
+                        <input
+                          type="text"
+                          value={huntStateUS}
+                          onChange={(e) => setHuntStateUS(e.target.value)}
+                          placeholder="e.g. Texas, Florida, California"
+                          className="np-input text-xs"
+                          disabled={isHunting}
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label className="np-label">2. US City</label>
+                        <input
+                          type="text"
+                          value={huntCustomCity || huntCity}
+                          onChange={(e) => setHuntCustomCity(e.target.value)}
+                          placeholder="e.g. Houston, Dallas, Miami"
+                          className="np-input text-xs"
+                          disabled={isHunting}
+                          required
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="np-label">3. Construction Trade / Niche</label>
+                      <input
+                        type="text"
+                        value={huntNiche}
+                        onChange={(e) => setHuntNiche(e.target.value)}
+                        placeholder="e.g. Electrical Contractor, Commercial HVAC, General Contractor"
+                        className="np-input"
+                        required
+                        disabled={isHunting}
+                      />
+                    </div>
+                  </div>
+                ) : huntSelectedSource === "linkedin" ? (
+                  <div className="space-y-3 p-3.5 bg-elevated rounded border-theme">
+                    <div className="text-xs font-semibold uppercase tracking-wider text-theme-secondary">
+                      LinkedIn B2B Lead Discovery
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="np-label">1. Target Type</label>
+                        <select
+                          value={huntLinkedInType}
+                          onChange={(e) => setHuntLinkedInType(e.target.value)}
+                          className="np-select"
+                          disabled={isHunting}
+                        >
+                          <option value="company">Company Pages</option>
+                          <option value="people">People / Decision Makers</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="np-label">2. Job Title / Role</label>
+                        <input
+                          type="text"
+                          value={huntJobTitle}
+                          onChange={(e) => setHuntJobTitle(e.target.value)}
+                          placeholder="e.g. Estimator, Project Manager, CEO"
+                          className="np-input text-xs"
+                          disabled={isHunting}
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="np-label">3. Industry / Keyword</label>
+                        <input
+                          type="text"
+                          value={huntNiche}
+                          onChange={(e) => setHuntNiche(e.target.value)}
+                          placeholder="e.g. Commercial Construction"
+                          className="np-input"
+                          required
+                          disabled={isHunting}
+                        />
+                      </div>
+                      <div>
+                        <label className="np-label">4. Location</label>
+                        <input
+                          type="text"
+                          value={huntLocation}
+                          onChange={(e) => setHuntLocation(e.target.value)}
+                          placeholder="e.g. Texas, United States"
+                          className="np-input text-xs"
+                          disabled={isHunting}
+                          required
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                <>
                 <div className="space-y-3 p-3.5 bg-elevated rounded border-theme">
                   <div className="text-xs font-semibold uppercase tracking-wider text-theme-secondary">
                     Target Geographic Location
@@ -6141,6 +6683,8 @@ function doPost(e) {
                     disabled={isHunting}
                   />
                 </div>
+                </>
+                )}
 
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
@@ -6248,6 +6792,7 @@ function doPost(e) {
                 </button>
               </div>
             </form>
+            )}
           </div>
         </div>
       )}
@@ -6546,7 +7091,7 @@ function doPost(e) {
                   Enroll New Mailbox into Rotator Pool
                 </h3>
                 <p className="text-xs text-theme-secondary mt-0.5">
-                  Connect via custom SMTP with strict reputation safeguard send-caps.
+                  Connect Google / Gmail, Microsoft 365, or any Custom Domain SMTP inbox.
                 </p>
               </div>
               <button
@@ -6561,7 +7106,7 @@ function doPost(e) {
               <div className="np-modal-body space-y-3">
                 <div className="bg-elevated p-2.5 rounded border border-[var(--border-subtle)] flex items-center justify-between">
                   <div className="text-xs text-theme-secondary">
-                    Need Gmail App Password or Webhook relay script?
+                    Need Gmail App Password, Microsoft 365, or Custom SMTP guide?
                   </div>
                   <button
                     type="button"
@@ -6571,6 +7116,25 @@ function doPost(e) {
                     📘 View Setup Guide
                   </button>
                 </div>
+
+                {/* Provider Selector + Workspace Mode Pool */}
+                <div className="grid grid-cols-3 gap-1.5">
+                  {[
+                    { id: "gmail", label: "Google / Gmail" },
+                    { id: "microsoft365", label: "Microsoft 365" },
+                    { id: "custom_smtp", label: "Custom SMTP" }
+                  ].map(p => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => handleSelectNewMailboxProvider(p.id)}
+                      className={`btn btn-xs justify-center ${newMbProvider === p.id ? "btn-primary" : "btn-secondary"}`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="np-label">Sender Display Name</label>
@@ -6578,7 +7142,7 @@ function doPost(e) {
                       type="text"
                       value={newMbDisplayName}
                       onChange={(e) => setNewMbDisplayName(e.target.value)}
-                      placeholder="e.g. H. Huddair Estimating"
+                      placeholder="e.g. Jason Estimating"
                       className="np-input"
                       required
                     />
@@ -6589,7 +7153,7 @@ function doPost(e) {
                       type="email"
                       value={newMbEmail}
                       onChange={(e) => setNewMbEmail(e.target.value)}
-                      placeholder="tenders@domain.de"
+                      placeholder={newMbProvider === "custom_smtp" ? "jason@company.com" : newMbProvider === "microsoft365" ? "name@company.com" : "sender@gmail.com"}
                       className="np-input font-mono"
                       required
                     />
@@ -6598,48 +7162,82 @@ function doPost(e) {
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="np-label">SMTP Server Host</label>
-                    <input
-                      type="text"
-                      value={newMbHost}
-                      onChange={(e) => setNewMbHost(e.target.value)}
-                      placeholder="smtp.domain.de"
-                      className="np-input font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="np-label">Port</label>
-                    <input
-                      type="number"
-                      value={newMbPort}
-                      onChange={(e) => setNewMbPort(e.target.value)}
-                      className="np-input font-mono"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="np-label">SMTP Username</label>
-                    <input
-                      type="text"
-                      value={newMbUsername}
-                      onChange={(e) => setNewMbUsername(e.target.value)}
-                      placeholder="Optional (defaults to email)"
-                      className="np-input font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="np-label">App Password / Secret</label>
+                    <label className="np-label">{newMbProvider === "gmail" ? "Gmail App Password" : "Mailbox Password"}</label>
                     <input
                       type="password"
                       value={newMbPassword}
                       onChange={(e) => setNewMbPassword(e.target.value)}
                       placeholder="••••••••••••"
                       className="np-input font-mono"
+                      required={!newMbWebhookUrl}
                     />
                   </div>
+                  <div>
+                    <label className="np-label">Target Workspace Pool</label>
+                    <select
+                      value={newMbWorkspaceMode}
+                      onChange={(e) => setNewMbWorkspaceMode(e.target.value)}
+                      className="np-select text-xs"
+                    >
+                      <option value="google">Google Web</option>
+                      {isModeAllowedForUser("bluebook") && <option value="bluebook">The Bluebook</option>}
+                      {isModeAllowedForUser("linkedin") && <option value="linkedin">LinkedIn</option>}
+                      <option value="all">Shared (All Unlocked)</option>
+                    </select>
+                  </div>
                 </div>
+
+                {newMbProvider === "custom_smtp" && !showNewMbAdvanced && (
+                  <div className="bg-elevated p-2 rounded border-theme text-[11px] font-mono text-theme-secondary flex items-center justify-between">
+                    <span>Auto-detecting SMTP/IMAP hosts & ports from email domain (SSL/STARTTLS fallbacks active).</span>
+                    <button type="button" onClick={() => setShowNewMbAdvanced(true)} className="text-theme-accent hover:underline ml-2 shrink-0">
+                      Advanced
+                    </button>
+                  </div>
+                )}
+
+                {(newMbProvider !== "custom_smtp" || showNewMbAdvanced) && (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="np-label">SMTP Server Host</label>
+                      <input
+                        type="text"
+                        value={newMbHost}
+                        onChange={(e) => setNewMbHost(e.target.value)}
+                        placeholder={newMbProvider === "microsoft365" ? "smtp.office365.com" : "Auto-detected or smtp.domain.com"}
+                        className="np-input font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="np-label">SMTP Port</label>
+                      <input
+                        type="number"
+                        value={newMbPort}
+                        onChange={(e) => setNewMbPort(e.target.value)}
+                        className="np-input font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="np-label">IMAP Host</label>
+                      <input
+                        type="text"
+                        value={newMbImapHost}
+                        onChange={(e) => setNewMbImapHost(e.target.value)}
+                        placeholder={newMbProvider === "microsoft365" ? "outlook.office365.com" : "Auto-detected or mail.domain.com"}
+                        className="np-input font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="np-label">IMAP Port</label>
+                      <input
+                        type="number"
+                        value={newMbImapPort}
+                        onChange={(e) => setNewMbImapPort(e.target.value)}
+                        className="np-input font-mono"
+                      />
+                    </div>
+                  </div>
+                )}
 
                 <div>
                   <label className="np-label">Daily Send Cap (Max 50 recommended)</label>
@@ -6654,19 +7252,18 @@ function doPost(e) {
                   />
                 </div>
 
-                <div>
-                  <label className="np-label">Google Apps Script Webhook URL <span className="text-theme-muted font-normal">(Recommended on Cloud Hosts — Bypasses SMTP Port Block)</span></label>
-                  <input
-                    type="url"
-                    value={newMbWebhookUrl}
-                    onChange={(e) => setNewMbWebhookUrl(e.target.value)}
-                    placeholder="https://script.google.com/macros/s/.../exec"
-                    className="np-input font-mono"
-                  />
-                  <span className="text-[10px] text-theme-muted mt-0.5 block">
-                    Optional: If set, outbound emails for this mailbox are relayed via HTTPS Webhook, completely bypassing cloud host / Railway SMTP port blocks.
-                  </span>
-                </div>
+                {newMbProvider === "gmail" && (
+                  <div>
+                    <label className="np-label">Google Apps Script Webhook URL <span className="text-theme-muted font-normal">(Optional Relay for Gmail)</span></label>
+                    <input
+                      type="url"
+                      value={newMbWebhookUrl}
+                      onChange={(e) => setNewMbWebhookUrl(e.target.value)}
+                      placeholder="https://script.google.com/macros/s/.../exec"
+                      className="np-input font-mono"
+                    />
+                  </div>
+                )}
               </div>
 
               <div className="np-modal-footer">
@@ -6693,10 +7290,10 @@ function doPost(e) {
             <div className="np-modal-header">
               <div>
                 <h3 className="font-bold text-sm text-theme-primary">
-                  Configure SMTP: {selectedMailboxForEdit.display_name}
+                  Configure Mailbox: {selectedMailboxForEdit.display_name}
                 </h3>
                 <p className="text-xs text-theme-secondary mt-0.5">
-                  Update credentials, port, and daily limit caps.
+                  Update provider, credentials, host/port, mode pool, and daily limits.
                 </p>
               </div>
               <button
@@ -6709,18 +7306,23 @@ function doPost(e) {
 
             <form onSubmit={handleUpdateMailbox}>
               <div className="np-modal-body space-y-3">
-                <div className="bg-elevated p-2.5 rounded border border-[var(--border-subtle)] flex items-center justify-between">
-                  <div className="text-xs text-theme-secondary">
-                    Need Gmail App Password or Webhook relay script?
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setIsSetupGuideOpen(true)}
-                    className="btn btn-secondary btn-xs text-theme-accent font-semibold"
-                  >
-                    📘 View Setup Guide
-                  </button>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {[
+                    { id: "gmail", label: "Google / Gmail" },
+                    { id: "microsoft365", label: "Microsoft 365" },
+                    { id: "custom_smtp", label: "Custom SMTP" }
+                  ].map(p => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => handleSelectEditMailboxProvider(p.id)}
+                      className={`btn btn-xs justify-center ${editMbProvider === p.id ? "btn-primary" : "btn-secondary"}`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
                 </div>
+
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="np-label">Display Name</label>
@@ -6746,6 +7348,32 @@ function doPost(e) {
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
+                    <label className="np-label">Password (blank to keep)</label>
+                    <input
+                      type="password"
+                      value={editMbPassword}
+                      onChange={(e) => setEditMbPassword(e.target.value)}
+                      placeholder={selectedMailboxForEdit?.has_smtp_password ? "Saved — leave blank to keep" : "••••••••••••"}
+                      className="np-input font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="np-label">Target Workspace Pool</label>
+                    <select
+                      value={editMbWorkspaceMode}
+                      onChange={(e) => setEditMbWorkspaceMode(e.target.value)}
+                      className="np-select text-xs"
+                    >
+                      <option value="google">Google Web</option>
+                      {isModeAllowedForUser("bluebook") && <option value="bluebook">The Bluebook</option>}
+                      {isModeAllowedForUser("linkedin") && <option value="linkedin">LinkedIn</option>}
+                      <option value="all">Shared (All Unlocked)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
                     <label className="np-label">SMTP Host</label>
                     <input
                       type="text"
@@ -6755,7 +7383,7 @@ function doPost(e) {
                     />
                   </div>
                   <div>
-                    <label className="np-label">Port</label>
+                    <label className="np-label">SMTP Port</label>
                     <input
                       type="number"
                       value={editMbPort}
@@ -6763,25 +7391,21 @@ function doPost(e) {
                       className="np-input font-mono"
                     />
                   </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="np-label">Username</label>
+                    <label className="np-label">IMAP Host</label>
                     <input
                       type="text"
-                      value={editMbUsername}
-                      onChange={(e) => setEditMbUsername(e.target.value)}
+                      value={editMbImapHost}
+                      onChange={(e) => setEditMbImapHost(e.target.value)}
                       className="np-input font-mono"
                     />
                   </div>
                   <div>
-                    <label className="np-label">Password (blank to keep)</label>
+                    <label className="np-label">IMAP Port</label>
                     <input
-                      type="password"
-                      value={editMbPassword}
-                      onChange={(e) => setEditMbPassword(e.target.value)}
-                      placeholder={selectedMailboxForEdit?.has_smtp_password ? "Saved — leave blank to keep" : "••••••••••••"}
+                      type="number"
+                      value={editMbImapPort}
+                      onChange={(e) => setEditMbImapPort(e.target.value)}
                       className="np-input font-mono"
                     />
                   </div>
@@ -6800,19 +7424,18 @@ function doPost(e) {
                   />
                 </div>
 
-                <div>
-                  <label className="np-label">Google Apps Script Webhook URL <span className="text-theme-muted font-normal">(Recommended on Cloud Hosts — Bypasses SMTP Port Block)</span></label>
-                  <input
-                    type="url"
-                    value={editMbWebhookUrl}
-                    onChange={(e) => setEditMbWebhookUrl(e.target.value)}
-                    placeholder="https://script.google.com/macros/s/.../exec"
-                    className="np-input font-mono"
-                  />
-                  <span className="text-[10px] text-theme-muted mt-0.5 block">
-                    Optional: If set, outbound emails for this mailbox are relayed via HTTPS Webhook, completely bypassing cloud host / Railway SMTP port blocks.
-                  </span>
-                </div>
+                {editMbProvider === "gmail" && (
+                  <div>
+                    <label className="np-label">Google Apps Script Webhook URL <span className="text-theme-muted font-normal">(Optional Relay for Gmail)</span></label>
+                    <input
+                      type="url"
+                      value={editMbWebhookUrl}
+                      onChange={(e) => setEditMbWebhookUrl(e.target.value)}
+                      placeholder="https://script.google.com/macros/s/.../exec"
+                      className="np-input font-mono"
+                    />
+                  </div>
+                )}
               </div>
 
               <div className="np-modal-footer">
@@ -6989,7 +7612,7 @@ function doPost(e) {
             <form onSubmit={handleResetOperatorPassword}>
               <div className="np-modal-body space-y-3">
                 <p className="text-xs text-theme-secondary">
-                  Enter new passphrase. It will be salted and encrypted using Bcrypt (cost 12) before persisting to SQLite.
+                  Enter new passphrase. It will be salted and encrypted using Bcrypt (cost 12) before persisting to MongoDB.
                 </p>
 
                 <div>
@@ -7222,11 +7845,37 @@ function doPost(e) {
                       : "border-transparent text-theme-secondary hover:text-theme-primary"
                   }`}
                 >
-                  2. Google Apps Script Webhook Relay
+                  2. Gmail Webhook Relay
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSetupGuideTab("microsoft365_smtp")}
+                  className={`pb-2 text-xs font-semibold border-b-2 transition-colors ${
+                    setupGuideTab === "microsoft365_smtp"
+                      ? "border-[var(--accent)] text-theme-primary font-bold"
+                      : "border-transparent text-theme-secondary hover:text-theme-primary"
+                  }`}
+                >
+                  3. Microsoft 365 & Custom SMTP
                 </button>
               </div>
 
-              {setupGuideTab === "gmail_smtp" ? (
+              {setupGuideTab === "microsoft365_smtp" ? (
+                <div className="space-y-3 text-xs leading-relaxed text-theme-secondary">
+                  <div className="bg-elevated p-3 rounded border border-[var(--border-subtle)] space-y-1 font-mono text-[11px]">
+                    <div className="font-bold text-theme-primary pb-1 border-b border-[var(--border-subtle)]">
+                      Microsoft 365 / Office 365 Settings (Auto-Filled):
+                    </div>
+                    <div className="flex justify-between"><span>SMTP Server:</span><strong className="text-theme-primary">smtp.office365.com (Port 587 STARTTLS)</strong></div>
+                    <div className="flex justify-between"><span>IMAP Server:</span><strong className="text-theme-primary">outlook.office365.com (Port 993 SSL/TLS)</strong></div>
+                  </div>
+                  <ol className="list-decimal list-inside space-y-1.5 font-mono text-[11px]">
+                    <li>In Microsoft 365 Admin Center, open <strong>Users → Active Users → Mail → Manage email apps</strong> and enable <strong>Authenticated SMTP</strong> & <strong>IMAP</strong>.</li>
+                    <li>If MFA is enabled, generate an <strong>App Password</strong> at <strong>mysignins.microsoft.com/security-info</strong> and paste it into Mailbox Password.</li>
+                    <li>For Custom Domain SMTP (cPanel, GoDaddy, Zoho, Hostinger, Titan): choose <strong>Custom SMTP</strong>, enter only your Email + Password — Nexus-Pulse automatically discovers & tests SMTP/IMAP hosts and ports.</li>
+                  </ol>
+                </div>
+              ) : setupGuideTab === "gmail_smtp" ? (
                 <div className="space-y-3 text-xs leading-relaxed text-theme-secondary">
                   <div className="bg-elevated p-3 rounded border border-[var(--border-subtle)]">
                     <h4 className="font-semibold text-theme-primary mb-1">Why an App Password?</h4>
@@ -7389,7 +8038,7 @@ function doPost(e) {
       )}
 
       {/* MODAL: POST-TRIAL SUBSCRIPTION PAYWALL (NON-DISMISSIBLE FOR EXPIRED OPERATORS) */}
-      {user && user.role === "operator" && user.subscription_status !== "active" && (user.is_expired || user.trial_status === "expired" || isTrialExpired(user.trial_expires_at)) && (
+      {user && user.role === "operator" && user.subscription_status !== "active" && !user.has_active_plan && (user.is_expired || user.trial_status === "expired" || isTrialExpired(user.trial_expires_at)) && (
         <div className="np-modal-backdrop">
           <div className="np-modal max-w-xl p-6 space-y-4">
             <div className="text-center">

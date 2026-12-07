@@ -18,6 +18,73 @@ from security.license_validator import generate_license_key
 from .jwt_handler import hash_password, verify_password, create_access_token
 
 
+def _parse_utc_naive(val: Any) -> Optional[datetime]:
+    """Parses ISO/SQLite timestamp strings into timezone-naive UTC datetime safely."""
+    if not val:
+        return None
+    try:
+        s = str(val).strip().replace("Z", "+00:00").replace(" ", "T")
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
+    except Exception:
+        return None
+
+
+def evaluate_user_access_state(user_data: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Computes live plan/trial validity, mode locks ('google', 'bluebook', 'linkedin'),
+    and expiry state for Admin and Operator accounts.
+    """
+    role = (user_data.get("role") or "operator").strip().lower()
+    if role == "admin":
+        return {
+            "is_expired": False,
+            "trial_status": "permanent",
+            "trial_active": 0,
+            "has_active_plan": True,
+            "bluebook_access": True,
+            "linkedin_access": True,
+            "default_mode": "google",
+        }
+
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    sub_status = (user_data.get("subscription_status") or "none").strip().lower()
+    trial_status = (user_data.get("trial_status") or "pending").strip().lower()
+    trial_active = int(user_data.get("trial_active") or 0)
+    sub_exp_dt = _parse_utc_naive(user_data.get("subscription_expires_at") or user_data.get("expiry_date"))
+    trial_exp_dt = _parse_utc_naive(user_data.get("trial_expires_at"))
+    exp_dt = _parse_utc_naive(user_data.get("expiry_date"))
+
+    has_active_plan = bool(sub_status == "active" and (sub_exp_dt is None or now_naive <= sub_exp_dt))
+    is_expired = False
+
+    if not has_active_plan:
+        if sub_status == "active" and sub_exp_dt is not None and now_naive > sub_exp_dt:
+            is_expired = True
+            trial_status = "expired"
+        elif trial_active == 1 and trial_exp_dt is not None:
+            if now_naive > trial_exp_dt:
+                is_expired = True
+                trial_status = "expired"
+        elif trial_status == "expired":
+            is_expired = True
+        elif exp_dt is not None and now_naive > exp_dt:
+            is_expired = True
+            trial_status = "expired"
+
+    return {
+        "is_expired": is_expired,
+        "trial_status": trial_status,
+        "trial_active": trial_active,
+        "has_active_plan": has_active_plan,
+        "bluebook_access": bool(user_data.get("bluebook_access", False)),
+        "linkedin_access": bool(user_data.get("linkedin_access", False)),
+        "default_mode": (user_data.get("default_mode") or "google").strip().lower() or "google",
+    }
+
+
 class UserManager:
     """Enterprise User, Security & License Management Controller."""
 
@@ -134,11 +201,14 @@ class UserManager:
                     "auth_provider": "local",
                     "trial_status": "active",
                     "trial_active": 0,
-                    "subscription_status": "active",
-                    "subscription_plan": "enterprise",
-                    "created_at": datetime.now(timezone.utc).isoformat()
-                }
-                mongo.upsert_user(mongo_admin_doc)
+                "subscription_status": "active",
+                "subscription_plan": "enterprise",
+                "bluebook_access": True,
+                "linkedin_access": True,
+                "default_mode": "google",
+                "created_at": datetime.now(timezone.utc).isoformat()
+            }
+            mongo.upsert_user(mongo_admin_doc)
         except Exception as mex:
             # Re-raise if fatal live MongoDB connection issue
             if not os.getenv("PYTEST_CURRENT_TEST"):
@@ -206,7 +276,7 @@ class UserManager:
         role: str = "operator",
         email: Optional[str] = None
     ) -> Dict[str, Any]:
-        """Registers a new user (admin on fresh install or operator)."""
+        """Registers a new user (admin on fresh install or operator with default 2-day trial & Google Web mode)."""
         if role == "admin" and not self.has_admin():
             return self.initialize_admin(username, password, full_name, email)
         return self.create_operator_account(
@@ -214,9 +284,12 @@ class UserManager:
             password=password,
             full_name=full_name,
             email=email or f"{username.strip().lower()}@nexus-pulse.io",
-            trial_active=0,
-            trial_status="pending",
-            subscription_status="none"
+            expiry_days=2,
+            trial_active=1,
+            trial_status="active",
+            subscription_status="none",
+            bluebook_access=False,
+            linkedin_access=False,
         )
 
     def purge_all_data(self) -> Dict[str, int]:
@@ -323,32 +396,44 @@ class UserManager:
             final_price = gross_price
 
         now_utc = datetime.now(timezone.utc)
+        user_data = None
+        mongo_user = None
+        try:
+            from database.mongo_engine import get_mongo_engine
+            m_eng = get_mongo_engine()
+            if m_eng and m_eng.db is not None:
+                mongo_user = m_eng.find_user({"$or": [{"id": clean_op_id}, {"username": clean_op_id.lower()}]})
+        except Exception:
+            mongo_user = None
+
         with self.db.get_connection() as conn:
-            user = conn.execute("SELECT id, username, expiry_date FROM users WHERE id = ?", (clean_op_id,)).fetchone()
-            if not user:
+            user = conn.execute("SELECT id, username, expiry_date, subscription_expires_at FROM users WHERE id = ? OR lower(username) = lower(?)", (clean_op_id, clean_op_id)).fetchone()
+            if user:
+                user_data = dict(user)
+            elif mongo_user:
+                user_data = dict(mongo_user)
+            if not user_data:
                 raise ValueError("Target operator not found.")
+            clean_op_id = user_data["id"]
 
             # Calculate new expiration
-            current_expiry_str = user["expiry_date"]
+            current_expiry_str = user_data.get("subscription_expires_at") or user_data.get("expiry_date")
             start_date = now_utc
             if current_expiry_str:
-                try:
-                    parsed = datetime.fromisoformat(current_expiry_str.replace(" ", "T"))
-                    if parsed.tzinfo is None:
-                        parsed = parsed.replace(tzinfo=timezone.utc)
-                    if parsed > now_utc:
-                        start_date = parsed
-                except Exception:
-                    start_date = now_utc
+                parsed = _parse_utc_naive(current_expiry_str)
+                if parsed and parsed > now_utc.replace(tzinfo=None):
+                    start_date = parsed.replace(tzinfo=timezone.utc)
 
             new_expiry_dt = start_date + timedelta(days=duration_days)
             new_expiry_str = new_expiry_dt.strftime("%Y-%m-%d %H:%M:%S")
 
-            conn.execute("""
-                UPDATE users
-                SET expiry_date = ?, is_active = 1, subscription_status = 'active', subscription_expires_at = ?
-                WHERE id = ?
-            """, (new_expiry_str, new_expiry_str, clean_op_id))
+            if user:
+                conn.execute("""
+                    UPDATE users
+                    SET expiry_date = ?, is_active = 1, subscription_status = 'active',
+                        subscription_expires_at = ?, trial_status = 'active'
+                    WHERE id = ?
+                """, (new_expiry_str, new_expiry_str, clean_op_id))
 
             billing_id = str(uuid.uuid4())
             conn.execute("""
@@ -367,7 +452,7 @@ class UserManager:
                     INSERT INTO operator_sessions (user_id, username, action, detail)
                     VALUES (?, ?, 'BILLING_EXTENSION', ?)
                 """, (
-                    clean_op_id, user["username"],
+                    clean_op_id, user_data["username"],
                     f"Plan extended +{duration_days}d for ${final_price} (Expiry: {new_expiry_str})"
                 ))
             except Exception:
@@ -375,11 +460,40 @@ class UserManager:
 
             conn.commit()
 
+        # Persist billing & subscription expiry directly to MongoDB Atlas
+        try:
+            from database.mongo_engine import get_mongo_engine
+            m_eng = get_mongo_engine()
+            if m_eng and m_eng.db is not None:
+                m_eng.update_user(clean_op_id, {
+                    "expiry_date": new_expiry_str,
+                    "subscription_expires_at": new_expiry_str,
+                    "subscription_status": "active",
+                    "trial_status": "active",
+                    "is_active": 1,
+                })
+                m_eng.db.billing_history.insert_one({
+                    "id": billing_id,
+                    "operator_id": clean_op_id,
+                    "username": user_data.get("username", ""),
+                    "base_price": base_price,
+                    "duration_days": duration_days,
+                    "discount_percent": discount_percent,
+                    "discount_amount": discount_amount,
+                    "final_price": final_price,
+                    "extended_until": new_expiry_str,
+                    "notes": notes or f"+{duration_days}d plan extension",
+                    "created_by": created_by,
+                    "created_at": now_utc.isoformat(),
+                })
+        except Exception:
+            pass
+
         return {
             "success": True,
             "billing_id": billing_id,
             "operator_id": clean_op_id,
-            "username": user["username"],
+            "username": user_data["username"],
             "base_price": base_price,
             "subtotal": gross_price,
             "duration_days": duration_days,
@@ -392,6 +506,20 @@ class UserManager:
 
     def get_operator_billing_history(self, operator_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Returns billing transactions for an operator or across all operators for admin."""
+        try:
+            from database.mongo_engine import get_mongo_engine
+            m_eng = get_mongo_engine()
+            if m_eng and m_eng.is_live_mongo():
+                q = {"operator_id": operator_id} if operator_id else {}
+                docs = list(m_eng.db.billing_history.find(q).sort("created_at", -1))
+                out = []
+                for d in docs:
+                    item = dict(d)
+                    item.pop("_id", None)
+                    out.append(item)
+                return out
+        except Exception:
+            pass
         with self.db.get_connection() as conn:
             if operator_id:
                 rows = conn.execute("""
@@ -539,14 +667,35 @@ class UserManager:
                 m_scrape = int(mongo_user.get("daily_scrape_quota", 5000 if m_role == "admin" else 200))
                 m_send = int(mongo_user.get("daily_send_quota", 1000 if m_role == "admin" else 50))
                 m_lic = mongo_user.get("license_key", "")
+                m_bb = 1 if (m_role == "admin" or mongo_user.get("bluebook_access")) else 0
+                m_li = 1 if (m_role == "admin" or mongo_user.get("linkedin_access")) else 0
+                m_dm = mongo_user.get("default_mode") or "google"
                 try:
                     conn.execute("""
                         INSERT OR REPLACE INTO users (
                             id, tenant_id, username, password_hash, role, full_name, email,
                             is_active, device_lock_id, device_lock_enabled, expiry_date,
-                            daily_scrape_quota, daily_send_quota, license_key
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-                    """, (m_id, m_tenant, clean_user, m_pass, m_role, m_name, m_email, m_active, m_dev, m_exp, m_scrape, m_send, m_lic))
+                            daily_scrape_quota, daily_send_quota, license_key,
+                            trial_status, trial_started_at, trial_active, trial_expires_at,
+                            subscription_status, subscription_plan, subscription_expires_at,
+                            bluebook_access, linkedin_access, default_mode,
+                            daily_scrapes_today, daily_sends_today, usage_reset_date
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        m_id, m_tenant, clean_user, m_pass, m_role, m_name, m_email, m_active, m_dev, m_exp,
+                        m_scrape, m_send, m_lic,
+                        mongo_user.get("trial_status", "permanent" if m_role == "admin" else "active"),
+                        mongo_user.get("trial_started_at"),
+                        int(mongo_user.get("trial_active", 0)),
+                        mongo_user.get("trial_expires_at"),
+                        mongo_user.get("subscription_status", "active" if m_role == "admin" else "none"),
+                        mongo_user.get("subscription_plan", ""),
+                        mongo_user.get("subscription_expires_at"),
+                        m_bb, m_li, m_dm,
+                        int(mongo_user.get("daily_scrapes_today", 0)),
+                        int(mongo_user.get("daily_sends_today", 0)),
+                        mongo_user.get("usage_reset_date", ""),
+                    ))
                     conn.commit()
                     row = conn.execute("SELECT * FROM users WHERE lower(username) = ?", (clean_user,)).fetchone()
                 except Exception:
@@ -556,7 +705,9 @@ class UserManager:
             if not row and not mongo_user:
                 return None
 
-            user_data = dict(row) if row else dict(mongo_user)
+            user_data = dict(mongo_user) if mongo_user else dict(row)
+            if row and not user_data.get("password_hash"):
+                user_data["password_hash"] = dict(row).get("password_hash")
             stored_hash = user_data.get("password_hash")
 
             # 1. Verify Password with Bcrypt
@@ -567,47 +718,25 @@ class UserManager:
             if int(user_data.get("is_active", 1)) != 1:
                 raise PermissionError("ACCOUNT_REVOKED: Your account access has been revoked by H.Huddair.")
 
-            # 3. Check Account Expiry & Paywall Status
-            is_expired = False
-            now_utc = datetime.now(timezone.utc)
-            trial_status = user_data.get("trial_status", "active")
+            # 3. Check Account Expiry, Trial & Mode Access Status
+            acc_state = evaluate_user_access_state(user_data)
+            is_expired = acc_state["is_expired"]
+            trial_status = acc_state["trial_status"]
 
-            # Admin accounts are 100% exempt from expiry and trial restrictions
-            if user_data.get("role") != "admin":
-                if user_data.get("subscription_status") == "active" and user_data.get("subscription_expires_at"):
-                    try:
-                        sub_exp_dt = datetime.fromisoformat(str(user_data["subscription_expires_at"]).replace(" ", "T"))
-                        if now_utc.replace(tzinfo=None) > sub_exp_dt:
-                            is_expired = True
-                    except ValueError:
-                        pass
-
-                if int(user_data.get("trial_active", 0)) == 1 and user_data.get("trial_expires_at"):
-                    try:
-                        trial_exp_dt = datetime.fromisoformat(str(user_data["trial_expires_at"]).replace(" ", "T"))
-                        if now_utc.replace(tzinfo=None) > trial_exp_dt:
-                            trial_status = "expired"
-                            if user_data.get("subscription_status") != "active":
-                                is_expired = True
-                    except ValueError:
-                        pass
-
-                if user_data.get("expiry_date"):
-                    try:
-                        exp_dt = datetime.fromisoformat(str(user_data["expiry_date"]).replace(" ", "T"))
-                        if now_utc.replace(tzinfo=None) > exp_dt:
-                            if user_data.get("subscription_status") != "active":
-                                is_expired = True
-                                trial_status = "expired"
-                    except ValueError:
-                        pass
-
-                if is_expired and row:
-                    try:
-                        conn.execute("UPDATE users SET trial_status = 'expired' WHERE id = ?", (user_data["id"],))
-                        conn.commit()
-                    except Exception:
-                        pass
+            if is_expired and row:
+                try:
+                    conn.execute("UPDATE users SET trial_status = 'expired' WHERE id = ?", (user_data["id"],))
+                    conn.commit()
+                except Exception:
+                    pass
+            if is_expired:
+                try:
+                    from database.mongo_engine import get_mongo_engine
+                    _mx = get_mongo_engine()
+                    if _mx and _mx.db is not None:
+                        _mx.update_user(user_data["id"], {"trial_status": "expired"})
+                except Exception:
+                    pass
 
             # 4. Enforce Device Lock (MongoDB-Backed Unique Per-Laptop Lock)
             # Admin accounts are 100% exempt from device lock and remain accessible across all devices
@@ -712,6 +841,12 @@ class UserManager:
                     "subscription_plan": user_data.get("subscription_plan", ""),
                     "subscription_expires_at": user_data.get("subscription_expires_at"),
                     "is_expired": is_expired,
+                    "has_active_plan": acc_state["has_active_plan"],
+                    "bluebook_access": acc_state["bluebook_access"],
+                    "linkedin_access": acc_state["linkedin_access"],
+                    "default_mode": acc_state["default_mode"],
+                    "daily_scrapes_today": int(user_data.get("daily_scrapes_today", 0)),
+                    "daily_sends_today": int(user_data.get("daily_sends_today", 0)),
                     "auth_provider": user_data.get("auth_provider", "local")
                 }
             }
@@ -930,48 +1065,60 @@ class UserManager:
     # REQUIREMENT 1: Dynamic Admin Profile Control
     # -------------------------------------------------------------
     def get_user_profile(self, user_id: str) -> Optional[Dict[str, Any]]:
-        """Fetches sanitized user profile."""
-        with self.db.get_connection() as conn:
-            row = conn.execute("""
-                SELECT id, username, role, full_name, email, is_active,
-                       device_lock_id, device_lock_enabled, expiry_date,
-                       daily_scrape_quota, daily_send_quota, license_key,
-                       created_at, last_login, last_login_device,
-                       COALESCE(trial_status, 'active') as trial_status,
-                       trial_started_at,
-                       COALESCE(trial_active, 0) as trial_active,
-                       trial_expires_at,
-                       COALESCE(subscription_status, 'none') as subscription_status,
-                       COALESCE(subscription_plan, '') as subscription_plan,
-                       subscription_expires_at,
-                       COALESCE(auth_provider, 'local') as auth_provider
-                FROM users WHERE id = ?
-            """, (user_id,)).fetchone()
-            if not row:
-                return None
-            res = dict(row)
-            is_expired = False
-            now_utc = datetime.now(timezone.utc)
-            if res["role"] != "admin":
-                if res["subscription_status"] != "active":
-                    if res["trial_active"] == 1 and res["trial_expires_at"]:
-                        try:
-                            trial_exp = datetime.fromisoformat(res["trial_expires_at"].replace(" ", "T"))
-                            if now_utc.replace(tzinfo=None) > trial_exp:
-                                is_expired = True
-                                res["trial_status"] = "expired"
-                        except ValueError:
-                            pass
-                    elif res["expiry_date"]:
-                        try:
-                            exp_dt = datetime.fromisoformat(res["expiry_date"].replace(" ", "T"))
-                            if now_utc.replace(tzinfo=None) > exp_dt:
-                                is_expired = True
-                                res["trial_status"] = "expired"
-                        except ValueError:
-                            pass
-            res["is_expired"] = is_expired
-            return res
+        """Fetches sanitized user profile from MongoDB Atlas first, with SQLite fallback."""
+        res = None
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                mdoc = mongo.find_user({"$or": [{"id": user_id}, {"username": str(user_id).strip().lower()}]})
+                if mdoc:
+                    res = dict(mdoc)
+                    res.pop("_id", None)
+                    res.pop("password_hash", None)
+        except Exception:
+            res = None
+
+        if res is None:
+            with self.db.get_connection() as conn:
+                row = conn.execute("""
+                    SELECT id, username, role, full_name, email, is_active,
+                           device_lock_id, device_lock_enabled, expiry_date,
+                           daily_scrape_quota, daily_send_quota, license_key,
+                           created_at, last_login, last_login_device,
+                           COALESCE(trial_status, 'active') as trial_status,
+                           trial_started_at,
+                           COALESCE(trial_active, 0) as trial_active,
+                           trial_expires_at,
+                           COALESCE(subscription_status, 'none') as subscription_status,
+                           COALESCE(subscription_plan, '') as subscription_plan,
+                           subscription_expires_at,
+                           COALESCE(bluebook_access, 0) as bluebook_access,
+                           COALESCE(linkedin_access, 0) as linkedin_access,
+                           COALESCE(default_mode, 'google') as default_mode,
+                           COALESCE(daily_scrapes_today, 0) as daily_scrapes_today,
+                           COALESCE(daily_sends_today, 0) as daily_sends_today,
+                           COALESCE(usage_reset_date, '') as usage_reset_date,
+                           COALESCE(auth_provider, 'local') as auth_provider
+                    FROM users WHERE id = ? OR lower(username) = lower(?)
+                """, (user_id, user_id)).fetchone()
+                if not row:
+                    return None
+                res = dict(row)
+
+        acc = evaluate_user_access_state(res)
+        res["is_expired"] = acc["is_expired"]
+        res["trial_status"] = acc["trial_status"]
+        res["trial_active"] = acc["trial_active"]
+        res["has_active_plan"] = acc["has_active_plan"]
+        res["bluebook_access"] = acc["bluebook_access"]
+        res["linkedin_access"] = acc["linkedin_access"]
+        res["default_mode"] = acc["default_mode"]
+        res.setdefault("daily_scrape_quota", int(res.get("daily_scrape_quota", 5000 if res.get("role") == "admin" else 200)))
+        res.setdefault("daily_send_quota", int(res.get("daily_send_quota", 1000 if res.get("role") == "admin" else 50)))
+        res.setdefault("daily_scrapes_today", int(res.get("daily_scrapes_today", 0)))
+        res.setdefault("daily_sends_today", int(res.get("daily_sends_today", 0)))
+        return res
 
     def update_admin_profile(
         self,
@@ -1090,11 +1237,30 @@ class UserManager:
                        device_lock_id, device_lock_enabled, expiry_date,
                        daily_scrape_quota, daily_send_quota, license_key,
                        created_at, last_login, last_login_device,
+                       COALESCE(bluebook_access, 0) as bluebook_access,
+                       COALESCE(linkedin_access, 0) as linkedin_access,
+                       COALESCE(default_mode, 'google') as default_mode,
+                       COALESCE(trial_active, 0) as trial_active,
+                       COALESCE(trial_status, 'pending') as trial_status,
+                       trial_expires_at,
+                       COALESCE(subscription_status, 'none') as subscription_status,
+                       subscription_expires_at,
+                       COALESCE(daily_scrapes_today, 0) as daily_scrapes_today,
+                       COALESCE(daily_sends_today, 0) as daily_sends_today,
                        COALESCE(tenant_id, id) as tenant_id
                 FROM users
                 ORDER BY role ASC, created_at DESC
             """).fetchall()
-            sql_users = [dict(r) for r in rows]
+            sql_users = []
+            for r in rows:
+                sd = dict(r)
+                acc = evaluate_user_access_state(sd)
+                sd["bluebook_access"] = acc["bluebook_access"]
+                sd["linkedin_access"] = acc["linkedin_access"]
+                sd["default_mode"] = acc["default_mode"]
+                sd["is_expired"] = acc["is_expired"]
+                sd["has_active_plan"] = acc["has_active_plan"]
+                sql_users.append(sd)
 
             # Sync any MongoDB users into SQLite if not present
             for mu in mongo_users:
@@ -1153,13 +1319,17 @@ class UserManager:
         expiry_days: int = 90,
         daily_scrape_quota: int = 200,
         daily_send_quota: int = 50,
-        trial_active: int = 0,
-        trial_status: str = "pending",
-        subscription_status: str = "none"
+        trial_active: int = 1,
+        trial_status: str = "active",
+        subscription_status: str = "none",
+        bluebook_access: bool = False,
+        linkedin_access: bool = False,
+        default_mode: str = "google",
     ) -> Dict[str, Any]:
         """
-        Creates new Operator account with custom device locking, quotas,
-        and cryptographically signed license key.
+        Creates new Operator account defaulting to Google Web mode + 2-day trial
+        (unless an explicit active plan is assigned), with strict mode access controls
+        and cryptographically signed license key persisted to MongoDB + SQLite.
         """
         clean_user = username.strip()
         clean_email = email.strip().lower() if email else ""
@@ -1168,12 +1338,15 @@ class UserManager:
         if not clean_email:
             raise ValueError("Email address is required.")
 
-        # --- Unique email check: MongoDB first, then SQLite ---
+        # --- Unique username & email check: MongoDB first, then SQLite ---
         try:
             from database.mongo_engine import get_mongo_engine
             _m = get_mongo_engine()
             if _m and _m.db is not None:
                 import re as _re
+                _u_match = _m.db.users.find_one({"username": clean_user.lower()})
+                if _u_match:
+                    raise ValueError(f"Username '{clean_user}' already exists.")
                 _email_match = _m.db.users.find_one({"email": {"$regex": f"^{_re.escape(clean_email)}$", "$options": "i"}})
                 if _email_match:
                     raise ValueError("An account with this email address already exists.")
@@ -1192,7 +1365,11 @@ class UserManager:
 
             user_id = str(uuid.uuid4())
             pass_hash = hash_password(password)  # BCRYPT
-            exp_date = (datetime.now(timezone.utc) + timedelta(days=expiry_days)).strftime("%Y-%m-%d %H:%M:%S")
+            now_utc = datetime.now(timezone.utc)
+            exp_date = (now_utc + timedelta(days=expiry_days)).strftime("%Y-%m-%d %H:%M:%S")
+            trial_started_str = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+            trial_expires_str = (now_utc + timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S") if int(trial_active) == 1 else None
+            sub_exp_str = exp_date if subscription_status == "active" else None
 
             clean_dev = str(device_lock_id).strip() if (device_lock_id and str(device_lock_id).strip()) else None
             target_device = clean_dev
@@ -1208,13 +1385,17 @@ class UserManager:
                     id, tenant_id, username, password_hash, role, full_name, email,
                     is_active, device_lock_id, device_lock_enabled, expiry_date,
                     daily_scrape_quota, daily_send_quota, license_key,
-                    trial_active, trial_status, subscription_status
-                ) VALUES (?, ?, ?, ?, 'operator', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    trial_active, trial_status, trial_started_at, trial_expires_at,
+                    subscription_status, subscription_expires_at,
+                    bluebook_access, linkedin_access, default_mode
+                ) VALUES (?, ?, ?, ?, 'operator', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 user_id, user_id, clean_user, pass_hash, full_name.strip(), clean_email,
                 target_device, 1 if device_lock_enabled else 0, exp_date,
                 daily_scrape_quota, daily_send_quota, license_token,
-                trial_active, trial_status, subscription_status
+                int(trial_active), trial_status, trial_started_str, trial_expires_str,
+                subscription_status, sub_exp_str,
+                1 if bluebook_access else 0, 1 if linkedin_access else 0, (default_mode or "google").strip().lower()
             ))
             conn.commit()
 
@@ -1238,11 +1419,20 @@ class UserManager:
                     "daily_scrape_quota": daily_scrape_quota,
                     "daily_send_quota": daily_send_quota,
                     "license_key": license_token,
-                    "trial_active": trial_active,
+                    "trial_active": int(trial_active),
                     "trial_status": trial_status,
+                    "trial_started_at": trial_started_str,
+                    "trial_expires_at": trial_expires_str,
                     "subscription_status": subscription_status,
+                    "subscription_expires_at": sub_exp_str,
+                    "bluebook_access": bool(bluebook_access),
+                    "linkedin_access": bool(linkedin_access),
+                    "default_mode": (default_mode or "google").strip().lower(),
+                    "daily_scrapes_today": 0,
+                    "daily_sends_today": 0,
+                    "usage_reset_date": now_utc.strftime("%Y-%m-%d"),
                     "auth_provider": "local",
-                    "created_at": datetime.now(timezone.utc).isoformat()
+                    "created_at": now_utc.isoformat()
                 })
         except Exception:
             pass
@@ -1255,9 +1445,13 @@ class UserManager:
             "device_lock_id": target_device,
             "expiry_date": exp_date,
             "license_key": license_token,
-            "trial_active": trial_active,
+            "trial_active": int(trial_active),
             "trial_status": trial_status,
-            "subscription_status": subscription_status
+            "trial_expires_at": trial_expires_str,
+            "subscription_status": subscription_status,
+            "bluebook_access": bool(bluebook_access),
+            "linkedin_access": bool(linkedin_access),
+            "default_mode": (default_mode or "google").strip().lower(),
         }
 
     def toggle_user_active_status(self, user_id: str) -> Dict[str, Any]:
@@ -1445,82 +1639,312 @@ class UserManager:
         daily_scrape_quota: Optional[int] = None,
         daily_send_quota: Optional[int] = None,
         device_lock_id: Optional[str] = None,
-        device_lock_enabled: Optional[bool] = None
+        device_lock_enabled: Optional[bool] = None,
+        bluebook_access: Optional[bool] = None,
+        linkedin_access: Optional[bool] = None,
+        subscription_status: Optional[str] = None,
+        expiry_date: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Admin issues, modifies, or extends subscription expiry dates
-        and daily scraping/sending quotas. Works with either user UUID or username.
+        Admin issues, modifies, or extends subscription expiry dates, daily quotas,
+        and per-mode access flags in BOTH MongoDB Atlas and SQLite.
         """
+        mongo_user = None
+        m_eng = None
+        try:
+            from database.mongo_engine import get_mongo_engine
+            m_eng = get_mongo_engine()
+            if m_eng and m_eng.db is not None:
+                mongo_user = m_eng.find_user({"$or": [{"id": user_id}, {"username": str(user_id).strip().lower()}]})
+        except Exception:
+            m_eng = None
+
         with self.db.get_connection() as conn:
             row = conn.execute("""
                 SELECT id, username, full_name, expiry_date, daily_scrape_quota,
-                       daily_send_quota, device_lock_id
-                FROM users WHERE id = ? OR username = ?
+                       daily_send_quota, device_lock_id, bluebook_access, linkedin_access,
+                       subscription_status, subscription_expires_at
+                FROM users WHERE id = ? OR lower(username) = lower(?)
             """, (user_id, user_id)).fetchone()
 
-            if not row:
+            user_data = dict(row) if row else (dict(mongo_user) if mongo_user else None)
+            if not user_data:
                 raise ValueError(f"User '{user_id}' not found.")
+            target_uid = user_data["id"]
 
             updates = []
             params = []
+            mongo_updates: Dict[str, Any] = {}
 
-            # Extend Expiry
-            new_exp_str = row["expiry_date"]
-            if extend_days is not None and extend_days > 0:
+            # Extend or set Expiry
+            new_exp_str = user_data.get("subscription_expires_at") or user_data.get("expiry_date")
+            if expiry_date:
+                parsed_explicit = _parse_utc_naive(expiry_date)
+                if not parsed_explicit:
+                    raise ValueError("Invalid expiry_date format.")
+                new_exp_str = parsed_explicit.strftime("%Y-%m-%d %H:%M:%S")
+                updates.extend(["expiry_date = ?", "subscription_expires_at = ?", "subscription_status = 'active'", "trial_status = 'active'", "is_active = 1"])
+                params.extend([new_exp_str, new_exp_str])
+                mongo_updates.update({
+                    "expiry_date": new_exp_str,
+                    "subscription_expires_at": new_exp_str,
+                    "subscription_status": "active",
+                    "trial_status": "active",
+                    "is_active": 1,
+                })
+            elif extend_days is not None and extend_days > 0:
                 current_exp = datetime.now(timezone.utc)
-                if row["expiry_date"]:
-                    try:
-                        parsed = datetime.fromisoformat(row["expiry_date"].replace(" ", "T")).replace(tzinfo=timezone.utc)
-                        if parsed > current_exp:
-                            current_exp = parsed
-                    except Exception:
-                        pass
+                parsed_cur = _parse_utc_naive(new_exp_str)
+                if parsed_cur and parsed_cur > current_exp.replace(tzinfo=None):
+                    current_exp = parsed_cur.replace(tzinfo=timezone.utc)
                 new_exp = current_exp + timedelta(days=extend_days)
                 new_exp_str = new_exp.strftime("%Y-%m-%d %H:%M:%S")
-                updates.append("expiry_date = ?")
-                params.append(new_exp_str)
+                updates.extend(["expiry_date = ?", "subscription_expires_at = ?", "subscription_status = 'active'", "trial_status = 'active'", "is_active = 1"])
+                params.extend([new_exp_str, new_exp_str])
+                mongo_updates.update({
+                    "expiry_date": new_exp_str,
+                    "subscription_expires_at": new_exp_str,
+                    "subscription_status": "active",
+                    "trial_status": "active",
+                    "is_active": 1,
+                })
 
                 # Re-issue cryptographic license token
-                target_mid = row["device_lock_id"] or generate_machine_fingerprint()["machine_id"]
+                target_mid = user_data.get("device_lock_id") or generate_machine_fingerprint()["machine_id"]
                 new_license = generate_license_key(
                     machine_id=target_mid,
-                    client_name=f"Subscriber: {row['full_name']}",
+                    client_name=f"Subscriber: {user_data.get('full_name', user_data.get('username'))}",
                     tier="Level-2-Enterprise",
                     days_valid=extend_days
                 )
                 updates.append("license_key = ?")
                 params.append(new_license)
+                mongo_updates["license_key"] = new_license
+
+            if subscription_status is not None:
+                clean_sub = subscription_status.strip().lower()
+                updates.append("subscription_status = ?")
+                params.append(clean_sub)
+                mongo_updates["subscription_status"] = clean_sub
 
             if daily_scrape_quota is not None:
+                q_s = max(0, int(daily_scrape_quota))
                 updates.append("daily_scrape_quota = ?")
-                params.append(int(daily_scrape_quota))
+                params.append(q_s)
+                mongo_updates["daily_scrape_quota"] = q_s
 
             if daily_send_quota is not None:
+                q_send = max(0, int(daily_send_quota))
                 updates.append("daily_send_quota = ?")
-                params.append(int(daily_send_quota))
+                params.append(q_send)
+                mongo_updates["daily_send_quota"] = q_send
 
             if device_lock_id is not None:
                 updates.append("device_lock_id = ?")
                 params.append(device_lock_id.strip())
+                mongo_updates["device_lock_id"] = device_lock_id.strip()
 
             if device_lock_enabled is not None:
                 updates.append("device_lock_enabled = ?")
                 params.append(1 if device_lock_enabled else 0)
+                mongo_updates["device_lock_enabled"] = 1 if device_lock_enabled else 0
 
-            if updates:
-                params.append(row["id"])
+            if bluebook_access is not None:
+                updates.append("bluebook_access = ?")
+                params.append(1 if bluebook_access else 0)
+                mongo_updates["bluebook_access"] = bool(bluebook_access)
+
+            if linkedin_access is not None:
+                updates.append("linkedin_access = ?")
+                params.append(1 if linkedin_access else 0)
+                mongo_updates["linkedin_access"] = bool(linkedin_access)
+
+            if updates and row:
+                params.append(target_uid)
                 conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE id = ?", params)
                 conn.commit()
 
-            return {
-                "success": True,
-                "user_id": row["id"],
-                "username": row["username"],
-                "new_expiry_date": new_exp_str,
-                "daily_scrape_quota": int(daily_scrape_quota) if daily_scrape_quota is not None else row["daily_scrape_quota"],
-                "daily_send_quota": int(daily_send_quota) if daily_send_quota is not None else row["daily_send_quota"],
-                "message": "License & Quotas successfully updated."
-            }
+        if mongo_updates and m_eng and m_eng.db is not None:
+            try:
+                m_eng.update_user(target_uid, mongo_updates)
+                m_eng.log_audit_event(
+                    action="QUOTA_PLAN_ADJUSTED",
+                    operator_id=target_uid,
+                    owner_username=user_data.get("username"),
+                    detail=f"Updated operator quotas/plan/modes: {list(mongo_updates.keys())}",
+                )
+            except Exception:
+                pass
+
+        return {
+            "success": True,
+            "user_id": target_uid,
+            "username": user_data["username"],
+            "new_expiry_date": new_exp_str,
+            "daily_scrape_quota": int(daily_scrape_quota) if daily_scrape_quota is not None else int(user_data.get("daily_scrape_quota") or 200),
+            "daily_send_quota": int(daily_send_quota) if daily_send_quota is not None else int(user_data.get("daily_send_quota") or 50),
+            "bluebook_access": bool(bluebook_access) if bluebook_access is not None else bool(user_data.get("bluebook_access", False)),
+            "linkedin_access": bool(linkedin_access) if linkedin_access is not None else bool(user_data.get("linkedin_access", False)),
+            "message": "License, Quotas & Access Controls successfully updated in MongoDB.",
+        }
+
+    def toggle_operator_mode_access(
+        self,
+        user_id: str,
+        mode: str,
+        enabled: Optional[bool] = None,
+        admin_username: str = "admin",
+    ) -> Dict[str, Any]:
+        """Toggles or explicitly sets 'bluebook' or 'linkedin' access for an operator in MongoDB + SQLite."""
+        clean_mode = (mode or "").strip().lower()
+        if clean_mode not in ("bluebook", "linkedin"):
+            raise ValueError("Mode must be 'bluebook' or 'linkedin'.")
+        field_name = "bluebook_access" if clean_mode == "bluebook" else "linkedin_access"
+
+        m_eng = None
+        mongo_user = None
+        try:
+            from database.mongo_engine import get_mongo_engine
+            m_eng = get_mongo_engine()
+            if m_eng and m_eng.db is not None:
+                mongo_user = m_eng.find_user({"$or": [{"id": user_id}, {"username": str(user_id).strip().lower()}]})
+        except Exception:
+            m_eng = None
+
+        with self.db.get_connection() as conn:
+            row = conn.execute(
+                "SELECT id, username, role, bluebook_access, linkedin_access FROM users WHERE id = ? OR lower(username) = lower(?)",
+                (user_id, user_id),
+            ).fetchone()
+            user_data = dict(mongo_user) if mongo_user else (dict(row) if row else None)
+            if not user_data:
+                raise ValueError(f"Operator '{user_id}' not found.")
+            target_uid = user_data["id"]
+            if user_data.get("role") == "admin":
+                return {
+                    "success": True,
+                    "user_id": target_uid,
+                    "mode": clean_mode,
+                    "enabled": True,
+                    "bluebook_access": True,
+                    "linkedin_access": True,
+                    "message": "Master Admin always has full mode access.",
+                }
+            current_val = bool(user_data.get(field_name, False))
+            new_val = (not current_val) if enabled is None else bool(enabled)
+            if row:
+                conn.execute(f"UPDATE users SET {field_name} = ? WHERE id = ?", (1 if new_val else 0, target_uid))
+                conn.commit()
+
+        if m_eng and m_eng.db is not None:
+            try:
+                m_eng.update_user(target_uid, {field_name: bool(new_val)})
+                m_eng.log_audit_event(
+                    action="MODE_ACCESS_UPDATED",
+                    operator_id=target_uid,
+                    owner_username=user_data.get("username"),
+                    detail=f"{admin_username} set {field_name}={new_val} for {user_data.get('username')}",
+                )
+            except Exception:
+                pass
+
+        bb_val = new_val if clean_mode == "bluebook" else bool(user_data.get("bluebook_access", False))
+        li_val = new_val if clean_mode == "linkedin" else bool(user_data.get("linkedin_access", False))
+        return {
+            "success": True,
+            "user_id": target_uid,
+            "username": user_data.get("username"),
+            "mode": clean_mode,
+            "enabled": new_val,
+            "bluebook_access": bb_val,
+            "linkedin_access": li_val,
+            "message": f"{'Unlocked' if new_val else 'Locked'} {clean_mode.title()} access for {user_data.get('username')}.",
+        }
+
+    def check_and_consume_quota(
+        self,
+        user_id: str,
+        quota_type: str = "scrape",
+        amount: int = 1,
+        consume: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Enforces persisted daily scrape/send quotas (FIX-QUOTA) for both Admin and Operators.
+        Resets daily counters automatically on UTC date rollover and persists in MongoDB + SQLite.
+        """
+        q_type = (quota_type or "scrape").strip().lower()
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        m_eng = None
+        mongo_user = None
+        try:
+            from database.mongo_engine import get_mongo_engine
+            m_eng = get_mongo_engine()
+            if m_eng and m_eng.db is not None:
+                mongo_user = m_eng.find_user({"$or": [{"id": user_id}, {"username": str(user_id).strip().lower()}]})
+        except Exception:
+            m_eng = None
+
+        with self.db.get_connection() as conn:
+            row = conn.execute(
+                """SELECT id, username, role, daily_scrape_quota, daily_send_quota,
+                          COALESCE(daily_scrapes_today, 0) as daily_scrapes_today,
+                          COALESCE(daily_sends_today, 0) as daily_sends_today,
+                          COALESCE(usage_reset_date, '') as usage_reset_date
+                   FROM users WHERE id = ? OR lower(username) = lower(?)""",
+                (user_id, user_id),
+            ).fetchone()
+            user_data = dict(mongo_user) if mongo_user else (dict(row) if row else None)
+            if not user_data:
+                return {"allowed": True, "limit": 999999, "used": 0, "remaining": 999999}
+            target_uid = user_data["id"]
+
+            stored_date = str(user_data.get("usage_reset_date") or "")
+            scrapes_today = int(user_data.get("daily_scrapes_today") or 0)
+            sends_today = int(user_data.get("daily_sends_today") or 0)
+            if stored_date != today_str:
+                scrapes_today = 0
+                sends_today = 0
+
+            default_lim = (5000 if q_type == "scrape" else 1000) if user_data.get("role") == "admin" else (200 if q_type == "scrape" else 50)
+            lim_field = "daily_scrape_quota" if q_type == "scrape" else "daily_send_quota"
+            daily_limit = int(user_data.get(lim_field) if user_data.get(lim_field) is not None else default_lim)
+            used = scrapes_today if q_type == "scrape" else sends_today
+            remaining = max(0, daily_limit - used)
+
+            if daily_limit <= 0 or (used + int(amount)) > daily_limit:
+                raise PermissionError(
+                    f"DAILY_QUOTA_EXCEEDED: Daily {q_type} limit reached ({used}/{daily_limit}). "
+                    f"Contact Admin to adjust daily {q_type} quota."
+                )
+
+            if consume and amount > 0:
+                if q_type == "scrape":
+                    scrapes_today += int(amount)
+                else:
+                    sends_today += int(amount)
+                if row:
+                    conn.execute(
+                        "UPDATE users SET daily_scrapes_today = ?, daily_sends_today = ?, usage_reset_date = ? WHERE id = ?",
+                        (scrapes_today, sends_today, today_str, target_uid),
+                    )
+                    conn.commit()
+                if m_eng and m_eng.db is not None:
+                    try:
+                        m_eng.update_user(target_uid, {
+                            "daily_scrapes_today": scrapes_today,
+                            "daily_sends_today": sends_today,
+                            "usage_reset_date": today_str,
+                        })
+                    except Exception:
+                        pass
+
+        new_used = scrapes_today if q_type == "scrape" else sends_today
+        return {
+            "allowed": True,
+            "limit": daily_limit,
+            "used": new_used,
+            "remaining": max(0, daily_limit - new_used),
+        }
 
     def modify_operator_quota_and_expiry(
         self,
@@ -1555,11 +1979,22 @@ class UserManager:
         exp_date_str = trial_expiry_dt.strftime("%Y-%m-%d %H:%M:%S")
         started_str = now_utc.strftime("%Y-%m-%d %H:%M:%S")
 
+        m_eng = None
+        mongo_user = None
+        try:
+            from database.mongo_engine import get_mongo_engine
+            m_eng = get_mongo_engine()
+            if m_eng and m_eng.db is not None:
+                mongo_user = m_eng.find_user({"id": user_id})
+        except Exception:
+            m_eng = None
+
         with self.db.get_connection() as conn:
             user = conn.execute("SELECT id, username, role, trial_active FROM users WHERE id = ?", (user_id,)).fetchone()
-            if not user:
+            user_data = dict(mongo_user) if mongo_user else (dict(user) if user else None)
+            if not user_data:
                 raise ValueError("User not found.")
-            if user["role"] == "admin":
+            if user_data.get("role") == "admin":
                 return {
                     "success": True,
                     "message": "Admin account is permanent and exempt from trial restrictions.",
@@ -1568,23 +2003,42 @@ class UserManager:
                     "trial_expires_at": "2099-12-31 23:59:59"
                 }
 
-            conn.execute("""
-                UPDATE users
-                SET trial_active = 1,
-                    trial_status = 'active',
-                    trial_started_at = ?,
-                    trial_expires_at = ?,
-                    expiry_date = ?
-                WHERE id = ?
-            """, (started_str, exp_date_str, exp_date_str, user_id))
-            conn.commit()
+            if user:
+                conn.execute("""
+                    UPDATE users
+                    SET trial_active = 1,
+                        trial_status = 'active',
+                        trial_started_at = ?,
+                        trial_expires_at = ?,
+                        expiry_date = ?
+                    WHERE id = ?
+                """, (started_str, exp_date_str, exp_date_str, user_id))
+                conn.commit()
 
             try:
                 conn.execute("""
                     INSERT INTO operator_sessions (user_id, username, action, detail)
                     VALUES (?, ?, 'TRIAL_ACTIVATED', 'Activated 2-Day Free Trial')
-                """, (user_id, user["username"]))
+                """, (user_id, user_data["username"]))
                 conn.commit()
+            except Exception:
+                pass
+
+        if m_eng and m_eng.db is not None:
+            try:
+                m_eng.update_user(user_id, {
+                    "trial_active": 1,
+                    "trial_status": "active",
+                    "trial_started_at": started_str,
+                    "trial_expires_at": exp_date_str,
+                    "expiry_date": exp_date_str,
+                })
+                m_eng.log_audit_event(
+                    action="TRIAL_ACTIVATED",
+                    operator_id=user_id,
+                    owner_username=user_data.get("username"),
+                    detail="Activated 2-Day Free Trial (MongoDB persisted)",
+                )
             except Exception:
                 pass
 
@@ -1608,19 +2062,31 @@ class UserManager:
         payment_method: str = "MANUAL_INVOICE",
         notes: Optional[str] = None
     ) -> Dict[str, Any]:
-        """Submits a subscription plan request when an operator hits paywall."""
+        """Submits a subscription plan request when an operator hits paywall, persisted to MongoDB + SQLite."""
+        m_eng = None
+        mongo_user = None
+        try:
+            from database.mongo_engine import get_mongo_engine
+            m_eng = get_mongo_engine()
+            if m_eng and m_eng.db is not None:
+                mongo_user = m_eng.find_user({"$or": [{"id": user_id}, {"username": str(user_id).lower()}]})
+        except Exception:
+            m_eng = None
+
         with self.db.get_connection() as conn:
-            user = conn.execute("SELECT id, username, role FROM users WHERE id = ?", (user_id,)).fetchone()
-            if not user:
+            user = conn.execute("SELECT id, username, full_name, email, role FROM users WHERE id = ?", (user_id,)).fetchone()
+            user_data = dict(mongo_user) if mongo_user else (dict(user) if user else None)
+            if not user_data:
                 raise ValueError("User not found.")
 
             req_id = str(uuid.uuid4())
+            now_iso = datetime.now(timezone.utc).isoformat()
             conn.execute("""
                 INSERT INTO subscription_requests (
                     id, user_id, plan_name, duration_days, price, payment_method, notes, status
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING')
             """, (
-                req_id, user_id, plan_name, int(duration_days), float(price), payment_method, notes or ""
+                req_id, user_data["id"], plan_name, int(duration_days), float(price), payment_method, notes or ""
             ))
             conn.commit()
 
@@ -1628,8 +2094,27 @@ class UserManager:
                 conn.execute("""
                     INSERT INTO operator_sessions (user_id, username, action, detail)
                     VALUES (?, ?, 'PLAN_REQUESTED', ?)
-                """, (user_id, user["username"], f"Requested {plan_name} ({duration_days}d @ ${price})"))
+                """, (user_data["id"], user_data["username"], f"Requested {plan_name} ({duration_days}d @ ${price})"))
                 conn.commit()
+            except Exception:
+                pass
+
+        if m_eng and m_eng.db is not None:
+            try:
+                m_eng.db.subscription_requests.insert_one({
+                    "id": req_id,
+                    "user_id": user_data["id"],
+                    "username": user_data.get("username", ""),
+                    "full_name": user_data.get("full_name", ""),
+                    "email": user_data.get("email", ""),
+                    "plan_name": plan_name,
+                    "duration_days": int(duration_days),
+                    "price": float(price),
+                    "payment_method": payment_method,
+                    "notes": notes or "",
+                    "status": "PENDING",
+                    "created_at": now_iso,
+                })
             except Exception:
                 pass
 
@@ -1645,6 +2130,19 @@ class UserManager:
 
     def get_pending_plan_requests(self) -> List[Dict[str, Any]]:
         """Returns all pending subscription requests for admin manual billing."""
+        try:
+            from database.mongo_engine import get_mongo_engine
+            m_eng = get_mongo_engine()
+            if m_eng and m_eng.is_live_mongo():
+                docs = list(m_eng.db.subscription_requests.find({"status": "PENDING"}).sort("created_at", -1))
+                out = []
+                for d in docs:
+                    item = dict(d)
+                    item.pop("_id", None)
+                    out.append(item)
+                return out
+        except Exception:
+            pass
         with self.db.get_connection() as conn:
             rows = conn.execute("""
                 SELECT sr.*, u.username, u.full_name, u.email
@@ -1656,20 +2154,30 @@ class UserManager:
             return [dict(r) for r in rows]
 
     def approve_plan_request(self, request_id: str, approved_by: str = "admin") -> Dict[str, Any]:
-        """Super Admin approves plan request and extends operator account."""
+        """Super Admin approves plan request and extends operator account in MongoDB + SQLite."""
+        m_eng = None
+        m_req = None
+        try:
+            from database.mongo_engine import get_mongo_engine
+            m_eng = get_mongo_engine()
+            if m_eng and m_eng.db is not None:
+                m_req = m_eng.db.subscription_requests.find_one({"id": request_id})
+        except Exception:
+            m_eng = None
+
         with self.db.get_connection() as conn:
-            req = conn.execute("SELECT * FROM subscription_requests WHERE id = ?", (request_id,)).fetchone()
+            row = conn.execute("SELECT * FROM subscription_requests WHERE id = ?", (request_id,)).fetchone()
+            req = dict(m_req) if m_req else (dict(row) if row else None)
             if not req:
                 raise ValueError("Subscription request not found.")
             if req["status"] != "PENDING":
                 raise ValueError(f"Subscription request is already {req['status']}.")
 
             user_id = req["user_id"]
-            duration_days = req["duration_days"]
-            price = req["price"]
+            duration_days = int(req["duration_days"])
+            price = float(req["price"])
             plan_name = req["plan_name"]
 
-            # Extend operator license using billing method
             billing_res = self.apply_operator_billing(
                 operator_id=user_id,
                 base_price=price,
@@ -1679,23 +2187,39 @@ class UserManager:
             )
             new_exp = billing_res.get("new_expiry_date")
 
-            # Update subscription request
-            conn.execute("""
-                UPDATE subscription_requests
-                SET status = 'APPROVED', resolved_at = CURRENT_TIMESTAMP, resolved_by = ?
-                WHERE id = ?
-            """, (approved_by, request_id))
+            if row:
+                conn.execute("""
+                    UPDATE subscription_requests
+                    SET status = 'APPROVED', resolved_at = CURRENT_TIMESTAMP, resolved_by = ?
+                    WHERE id = ?
+                """, (approved_by, request_id))
+                conn.execute("""
+                    UPDATE users
+                    SET subscription_status = 'active',
+                        subscription_plan = ?,
+                        subscription_expires_at = ?,
+                        trial_status = 'active',
+                        is_active = 1
+                    WHERE id = ?
+                """, (plan_name, new_exp, user_id))
+                conn.commit()
 
-            # Update user subscription status
-            conn.execute("""
-                UPDATE users
-                SET subscription_status = 'active',
-                    subscription_plan = ?,
-                    subscription_expires_at = ?,
-                    is_active = 1
-                WHERE id = ?
-            """, (plan_name, new_exp, user_id))
-            conn.commit()
+        if m_eng and m_eng.db is not None:
+            try:
+                m_eng.db.subscription_requests.update_one(
+                    {"id": request_id},
+                    {"$set": {"status": "APPROVED", "resolved_at": datetime.now(timezone.utc).isoformat(), "resolved_by": approved_by}},
+                )
+                m_eng.update_user(user_id, {
+                    "subscription_status": "active",
+                    "subscription_plan": plan_name,
+                    "subscription_expires_at": new_exp,
+                    "expiry_date": new_exp,
+                    "trial_status": "active",
+                    "is_active": 1,
+                })
+            except Exception:
+                pass
 
         return {
             "success": True,
@@ -1708,20 +2232,41 @@ class UserManager:
         }
 
     def reject_plan_request(self, request_id: str, rejected_by: str = "admin") -> Dict[str, Any]:
-        """Super Admin rejects a subscription request."""
+        """Super Admin rejects a subscription request in MongoDB + SQLite."""
+        m_eng = None
+        m_req = None
+        try:
+            from database.mongo_engine import get_mongo_engine
+            m_eng = get_mongo_engine()
+            if m_eng and m_eng.db is not None:
+                m_req = m_eng.db.subscription_requests.find_one({"id": request_id})
+        except Exception:
+            m_eng = None
+
         with self.db.get_connection() as conn:
-            req = conn.execute("SELECT * FROM subscription_requests WHERE id = ?", (request_id,)).fetchone()
+            row = conn.execute("SELECT * FROM subscription_requests WHERE id = ?", (request_id,)).fetchone()
+            req = dict(m_req) if m_req else (dict(row) if row else None)
             if not req:
                 raise ValueError("Subscription request not found.")
             if req["status"] != "PENDING":
                 raise ValueError(f"Subscription request is already {req['status']}.")
 
-            conn.execute("""
-                UPDATE subscription_requests
-                SET status = 'REJECTED', resolved_at = CURRENT_TIMESTAMP, resolved_by = ?
-                WHERE id = ?
-            """, (rejected_by, request_id))
-            conn.commit()
+            if row:
+                conn.execute("""
+                    UPDATE subscription_requests
+                    SET status = 'REJECTED', resolved_at = CURRENT_TIMESTAMP, resolved_by = ?
+                    WHERE id = ?
+                """, (rejected_by, request_id))
+                conn.commit()
+
+        if m_eng and m_eng.db is not None:
+            try:
+                m_eng.db.subscription_requests.update_one(
+                    {"id": request_id},
+                    {"$set": {"status": "REJECTED", "resolved_at": datetime.now(timezone.utc).isoformat(), "resolved_by": rejected_by}},
+                )
+            except Exception:
+                pass
 
         return {
             "success": True,
