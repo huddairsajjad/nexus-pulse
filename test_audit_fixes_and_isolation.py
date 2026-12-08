@@ -1050,6 +1050,152 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
         self.assertTrue(agent._free_tier_fallback_active)
         self.assertEqual(seen_q[-1], "Plumbing Mechanical contractors Houston contact email")
 
+    def test_08_cfemail_snippet_recovery_credit_safe_caps_and_mongo_persistence(self):
+        import asyncio
+        import re
+        from urllib.parse import urlparse
+        from core.agents.scraper_agent import DeepScraperAgent, SearchDiscoveryAgent
+        from core.hygiene.zero_bounce_shield import ZeroBounceHygieneShield
+        from core.models import HygieneReport, HygieneStatus
+        from api.routes import (
+            _run_scrape_job, ScrapeRequest, _scrape_jobs,
+            _register_job, _update_job, _get_job, _is_job_cancelled,
+        )
+
+        # 1. Decode Cloudflare data-cfemail + obfuscated [at]/[dot] emails
+        target_em = "bids@cfcontractor.com"
+        cf_key = 0x42
+        cf_hex = f"{cf_key:02x}" + "".join(f"{ord(ch) ^ cf_key:02x}" for ch in target_em)
+        scraper = DeepScraperAgent()
+        html_cf = f"""
+        <html><title>CF Contractor LLC</title><body>
+          <p>Commercial Builders &amp; Electrical</p>
+          <a href="/cdn-cgi/l/email-protection#{cf_hex}">Email</a>
+          <p>Backup: estimating (at) cfcontractor [dot] com.</p>
+        </body></html>
+        """
+        lead_cf = scraper.parse_html_content(html_cf, "https://cfcontractor.com", country="United States", city="Houston", niche="Electrical")
+        self.assertIsNotNone(lead_cf)
+        extracted_set = {e.email.lower() for e in lead_cf.all_emails}
+        self.assertIn("bids@cfcontractor.com", extracted_set)
+        self.assertIn("estimating@cfcontractor.com", extracted_set)
+
+        # 2. Serper snippet fallback when site blocks with HTTP 403
+        class _Resp:
+            def __init__(self, url, code, html):
+                self.url = url
+                self.status_code = code
+                self.text = html
+                self.headers = {"content-type": "text/html"}
+
+        async def _run_snippet_fb():
+            with patch("httpx.AsyncClient.get", return_value=_Resp("https://jsblocked-elec.com", 403, "<html>403</html>")):
+                return await scraper.scrape_url(
+                    url="https://jsblocked-elec.com",
+                    country="United States",
+                    city="Dallas",
+                    niche="Electrical",
+                    known_metadata={"title": "JS Blocked Electric", "snippet": "Call (214) 555-0188 or email office@jsblocked-elec.com"},
+                )
+
+        fb_lead = asyncio.run(_run_snippet_fb())
+        self.assertIsNotNone(fb_lead)
+        self.assertEqual(fb_lead.primary_email, "office@jsblocked-elec.com")
+        self.assertEqual(fb_lead.phone_numbers, ["(214) 555-0188"])
+
+        # 3. Credit-safe discovery caps & exact arbitrary counts (limit=5 and limit=17 across Admin & Operator)
+        tag = uuid.uuid4().hex[:6]
+        adm_id = f"adm_cap_{tag}"
+        adm_user = f"admcap_{tag}"
+        op_id = f"op_cap_{tag}"
+        op_user = f"opcap_{tag}"
+
+        async def _fake_get_cap(client_self, url, *args, **kwargs):
+            u = str(url).lower()
+            if "thebluebook.com" in u:
+                return _Resp(url, 403, "<html><title>403</title></html>")
+            p = urlparse(str(url))
+            dom = p.netloc.replace("www.", "")
+            return _Resp(url, 200, f"<html><title>Cap Builder</title><body><a href='mailto:estimating@{dom}'>Email</a></body></html>")
+
+        async def _fake_search_cap(search_self, query, country, page, client, num=20, is_cancelled=None):
+            ql = query.lower()
+            if "official website" in ql or "email contact" in ql:
+                digs = [w for w in ql.split() if w.isdigit()]
+                if digs:
+                    n = int(digs[0])
+                    dom = f"cap-{tag}-{n:04d}.com"
+                    return [{"link": f"https://{dom}", "title": f"Cap Builder {n}", "snippet": f"estimating@{dom}"}]
+                return []
+            start = (page - 1) * 10 + 1
+            if "thebluebook.com" in ql or "thebluebook" in ql:
+                return [{"link": f"https://www.thebluebook.com/iProView/{70000+i}", "title": f"Cap Builder {i} | The Blue Book", "snippet": ""} for i in range(start, start + 10)]
+            return [{"link": f"https://cap-{tag}-{i:04d}.com", "title": f"Cap Builder {i}", "snippet": ""} for i in range(start, start + 10)]
+
+        async def _run_caps():
+            with patch.object(SearchDiscoveryAgent, "check_api_key", return_value="test_k"), \
+                 patch.object(SearchDiscoveryAgent, "query_serper_places", return_value=[]), \
+                 patch.object(SearchDiscoveryAgent, "query_serper_search", new=_fake_search_cap), \
+                 patch("httpx.AsyncClient.get", new=_fake_get_cap), \
+                 patch("api.routes.verify_mx_record", return_value={"has_mx": True, "deliverable": True}), \
+                 patch("core.hygiene.zero_bounce_shield.ZeroBounceHygieneShield.verify_stage_2_mx", return_value=(True, ["mx.test.com"], "OK")), \
+                 patch("core.hygiene.zero_bounce_shield.ZeroBounceHygieneShield.verify_stage_3_smtp_ping", return_value=(None, None, "Blocked")):
+
+                # Small limit=5 must NOT discover 60-100+ domains
+                jid5 = f"cap5_{tag}"
+                _register_job(jid5, adm_id)
+                req5 = ScrapeRequest(max_results=5, workspace_mode="google", country="United States", city="Houston", region="North America", niche="Electrical")
+                await _run_scrape_job(jid5, req5, op_id=adm_id, owner_username=adm_user, tenant_id=adm_id)
+                res5 = _scrape_jobs[jid5]["result"]
+                self.assertEqual(res5["verified_count"], 5)
+                self.assertLessEqual(res5["scraped_count"], 15)
+
+                # Arbitrary limit=17 for Operator in Bluebook mode
+                jid17 = f"cap17_{tag}"
+                _register_job(jid17, op_id)
+                req17 = ScrapeRequest(max_results=17, workspace_mode="bluebook", country="United States", state="Texas", city="Houston", region="North America", niche="Electrical")
+                await _run_scrape_job(jid17, req17, op_id=op_id, owner_username=op_user, tenant_id=op_id)
+                res17 = _scrape_jobs[jid17]["result"]
+                self.assertEqual(res17["verified_count"], 17)
+                self.assertLessEqual(res17["scraped_count"], 51)
+                return jid5, jid17
+
+        jid5, jid17 = asyncio.run(_run_caps())
+        try:
+            # 4. MongoDB scrape_jobs & hygiene_logs persistence survives local dict eviction
+            if self.mongo and self.mongo.db is not None:
+                _scrape_jobs.pop(jid17, None)
+                restored_job = _get_job(jid17)
+                self.assertEqual(restored_job.get("status"), "COMPLETED")
+                _register_job(f"cxl_{tag}", op_id)
+                _update_job(f"cxl_{tag}", cancelled=True, status="CANCELLED")
+                _scrape_jobs.pop(f"cxl_{tag}", None)
+                with patch.object(self.mongo, "is_live_mongo", return_value=True):
+                    self.assertTrue(_is_job_cancelled(f"cxl_{tag}"))
+
+                shield = ZeroBounceHygieneShield(log_to_db=False)
+                shield._record_audit(HygieneReport(
+                    email=f"audit_{tag}@cfcontractor.com",
+                    status=HygieneStatus.VERIFIED,
+                    stage_1_syntax_valid=True,
+                    stage_2_mx_valid=True,
+                ))
+                h_doc = self.mongo.db["hygiene_logs"].find_one({"email": f"audit_{tag}@cfcontractor.com"})
+                self.assertIsNotNone(h_doc)
+        finally:
+            _scrape_jobs.pop(jid5, None)
+            _scrape_jobs.pop(jid17, None)
+            with self.db.get_connection() as conn:
+                for tbl in ("outreach_queue", "vault_leads"):
+                    conn.execute(f"DELETE FROM {tbl} WHERE operator_id IN (?, ?)", (adm_id, op_id))
+                conn.execute("DELETE FROM dedup_registry WHERE owner_username IN (?, ?)", (adm_user, op_user))
+                conn.commit()
+            if self.mongo and self.mongo.db is not None:
+                for coll in ("outreach", "leads"):
+                    self.mongo.db[coll].delete_many({"operator_id": {"$in": [adm_id, op_id]}})
+                self.mongo.db["scrape_jobs"].delete_many({"job_id": {"$in": [jid5, jid17, f"cxl_{tag}"]}})
+                self.mongo.db["hygiene_logs"].delete_many({"email": f"audit_{tag}@cfcontractor.com"})
+
 
 if __name__ == "__main__":
     unittest.main()

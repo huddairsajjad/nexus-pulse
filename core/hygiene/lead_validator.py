@@ -638,6 +638,43 @@ class LeadValidationFilter:
         owner = (owner_username or "").strip().lower()
         op_id = (operator_id or "").strip()
 
+        # 0. Live MongoDB check (authoritative in production)
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None and mongo.is_live_mongo():
+                m_scope = mongo._build_tenant_filter(owner_username=owner, operator_id=op_id)
+                oq: Dict[str, Any] = {"$or": [{"recipient": clean_email}, {"recipient_email": clean_email}]}
+                if m_scope:
+                    oq = {"$and": [oq, m_scope]}
+                hit = mongo.db.outreach.find_one(oq, {"status": 1})
+                if hit:
+                    return True, f"Lead already exists in your outreach queue/history (Status: {hit.get('status')})"
+                dq: Dict[str, Any] = {"normalized_key": clean_email, "status": {"$in": ["CONTACTED", "SENT", "BLACKLISTED"]}}
+                if owner:
+                    dq["owner_username"] = owner
+                d_hit = mongo.db.dedup_registry.find_one(dq, {"status": 1})
+                if d_hit:
+                    return True, f"Email registered as {d_hit.get('status')} in your deduplication shield"
+                for rule in mongo.db.blacklist.find({}, {"pattern": 1, "reason": 1}):
+                    pat = str(rule.get("pattern") or "").lower().strip()
+                    if not pat:
+                        continue
+                    if pat == clean_email or pat == clean_domain or clean_domain.endswith(f".{pat}") or (pat.startswith("*.") and clean_domain.endswith(pat[1:])):
+                        return True, f"Blocked by Blacklist rule: {pat} ({rule.get('reason', '')})"
+                sq: Dict[str, Any] = {"entity": {"$in": [clean_email, clean_domain]}}
+                if m_scope:
+                    sq = {"$and": [sq, {"$or": [m_scope, {"owner_username": ""}, {"owner_username": None}]}]}
+                sup_hit = mongo.db.suppressed.find_one(sq, {"reason": 1})
+                if sup_hit:
+                    return True, f"Entity suppressed due to opt-out or bounce: ({sup_hit.get('reason', '')})"
+                return False, "Lead is fresh and unique"
+        except Exception:
+            pass
+
+        if db_conn is None:
+            return False, "Lead is fresh and unique"
+
         # 1. Check outreach_queue for any record of this email in this user's workspace
         if owner or op_id:
             row = db_conn.execute("""

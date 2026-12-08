@@ -157,6 +157,7 @@ CONTACT_SUBPAGE_KEYWORDS = [
     "contacto", "contatti", "contacts", "direction", "firmensitz", "standort", "imprint",
     "qui-sommes-nous", "chi-siamo", "quienes-somos", "fale-conosco", "faleconosco", "over-ons",
     "equipo", "management", "directors", "inquiries", "enquiries", "location", "sede",
+    "estimating", "estimate", "bids", "bidding", "tenders", "tender", "quote", "get-a-quote", "request-quote", "rfp",
     "privacy", "privacy-policy", "terms", "terms-of-service", "datenschutz", "policy",
 ]
 COMMON_SUBPATHS = [
@@ -990,18 +991,18 @@ class SearchDiscoveryAgent:
         seen_urls_norm: Set[str] = set()
         excluded: Set[str] = {d.strip().lower() for d in (excluded_domains or set()) if d}
 
-        # Dynamic domain quota & pagination scaling for arbitrary counts 1 to 100 (FIX-SCRAPE40)
+        # Dynamic domain quota & pagination scaling (credit-safe for small counts, deep for >50)
         if limit <= 5:
             needed_domains = max(5, limit * 3)
-            max_pages = 3
-        elif limit <= 25:
-            needed_domains = max(limit * 4, 60)
-            max_pages = 6
+            max_pages = 2
+        elif limit <= 20:
+            needed_domains = max(limit * 3, 18)
+            max_pages = 4
         elif limit <= 50:
-            needed_domains = max(limit * 4, 140)
-            max_pages = 8
+            needed_domains = max(limit * 3, 60)
+            max_pages = 7
         else:
-            needed_domains = max(limit * 4, 240)
+            needed_domains = max(limit * 3, 180)
             max_pages = 10
 
         def _register_candidate(raw_url: str, title: str = "", phone: str = "", address: str = "", source: str = "", snippet: str = "") -> bool:
@@ -1075,13 +1076,17 @@ class SearchDiscoveryAgent:
                         f"{niche} services in {city}".strip(),
                         f"{niche} firms in {city}".strip(),
                     ]
-                if needed_domains > 25:
+                if needed_domains > 35:
                     places_queries.extend([
                         f"{niche} specialists in {city}".strip(),
                         f"commercial {niche} in {city}".strip(),
                         f"{niche} suppliers in {city}".strip(),
                         f"best {niche} in {city}".strip(),
                     ])
+                elif limit <= 5:
+                    places_queries = places_queries[:2]
+                elif limit <= 15:
+                    places_queries = places_queries[:3]
 
                 for pq in places_queries:
                     if is_cancelled and is_cancelled():
@@ -1225,6 +1230,51 @@ class DeepScraperAgent:
         clean = re.sub(r'^(?:u003[ec]|\\u003[ec]|&[gl]t;|[<>"\'\s\\])+', '', clean)
         clean = re.sub(r'(?:&[gl]t;|[<>"\'\s\\])+$', '', clean)
         return clean.strip()
+
+    @staticmethod
+    def _decode_cfemail(hex_str: str) -> str:
+        """Decodes Cloudflare /cdn-cgi/l/email-protection hex strings into plaintext email addresses."""
+        try:
+            raw = hex_str.strip()
+            if len(raw) < 4:
+                return ""
+            key = int(raw[:2], 16)
+            return "".join(chr(int(raw[i:i + 2], 16) ^ key) for i in range(2, len(raw), 2))
+        except Exception:
+            return ""
+
+    @classmethod
+    def _extract_valid_emails_from_text(cls, text: str, domain_hint: str = "") -> List[str]:
+        """Extracts and validates clean emails from raw HTML/JSON/snippet text (handling obfuscations and cfemail)."""
+        if not text:
+            return []
+        normalized_blob = html.unescape(text)
+        normalized_blob = normalized_blob.replace("\\u0040", "@").replace("\\u003e", " ").replace("\\u003c", " ")
+        normalized_blob = re.sub(r'\s*[\[\(](?:at|AT)[\]\)]\s*', '@', normalized_blob)
+        normalized_blob = re.sub(r'\s*[\[\(](?:dot|DOT)[\]\)]\s*', '.', normalized_blob)
+        decoded_cfs = [
+            cls._decode_cfemail(cf_hex)
+            for cf_hex in re.findall(r'email-protection#([0-9a-fA-F]{6,})', normalized_blob)
+        ]
+        if decoded_cfs:
+            normalized_blob = normalized_blob + " " + " ".join(d for d in decoded_cfs if d)
+        found: List[str] = []
+        seen_e: Set[str] = set()
+        for match in EMAIL_REGEX.findall(normalized_blob):
+            em = cls._clean_extracted_email(match.replace(" ", "")).rstrip(".,;:")
+            if not em or em in seen_e or cls._is_junk_email(em):
+                continue
+            dom_ctx = domain_hint or (em.split("@")[-1] if "@" in em else "")
+            try:
+                is_valid, clean_mail, _ = LeadValidationFilter.sanitize_and_validate_email(em, dom_ctx)
+                if is_valid and clean_mail:
+                    is_allowed, _ = LeadValidationFilter.check_role_and_domain_blocker(clean_mail, dom_ctx)
+                    if is_allowed and clean_mail not in seen_e:
+                        seen_e.add(clean_mail)
+                        found.append(clean_mail)
+            except Exception:
+                continue
+        return found
 
     @classmethod
     def _is_junk_email(cls, email: str) -> bool:
@@ -1497,11 +1547,18 @@ class DeepScraperAgent:
         emails_found: Set[str] = set()
         context_map: Dict[str, str] = {}
 
-        # mailto: links (highest fidelity)
+        # mailto: links + Cloudflare data-cfemail protection decoding (highest fidelity)
         for a_tag in soup.find_all("a", href=True):
             href = a_tag["href"].strip()
+            cf_hex = a_tag.get("data-cfemail") or ""
+            if not cf_hex and "email-protection#" in href:
+                cf_hex = href.split("email-protection#", 1)[-1].split("?")[0].strip()
+            if cf_hex:
+                decoded_cf = self._decode_cfemail(cf_hex)
+                if decoded_cf:
+                    href = f"mailto:{decoded_cf}"
             if href.lower().startswith("mailto:"):
-                raw_mail = self._clean_extracted_email(href[7:].split("?")[0].strip())
+                raw_mail = self._clean_extracted_email(href[7:].split("?")[0].strip()).rstrip(".,;:")
                 if not raw_mail or self._is_junk_email(raw_mail):
                     logger.info(f"[EMAIL-FILTER] Rejected junk mailto: {raw_mail} on {source_url}")
                     continue
@@ -1521,28 +1578,17 @@ class DeepScraperAgent:
                     else:
                         logger.info(f"[EMAIL-FILTER] Rejected (Layer-2 role block): {clean_mail}")
 
-        # Regex full-text sweep
-        for match in EMAIL_REGEX.findall(raw_text):
-            # Normalise obfuscated [at]/(at)
-            normalised = re.sub(r'\s*[\[\(]at[\]\)]\s*', '@', match, flags=re.IGNORECASE).replace(" ", "")
-            normalised = self._clean_extracted_email(normalised)
-            if not normalised or self._is_junk_email(normalised):
-                logger.info(f"[EMAIL-FILTER] Rejected junk regex match: {normalised}")
-                continue
-            try:
-                is_valid, clean_mail, reason = LeadValidationFilter.sanitize_and_validate_email(normalised, domain)
-            except Exception:
-                is_valid, clean_mail = False, None
-            if is_valid and clean_mail:
-                try:
-                    is_allowed, _ = LeadValidationFilter.check_role_and_domain_blocker(clean_mail, domain)
-                except Exception:
-                    is_allowed = True
-                if is_allowed:
-                    emails_found.add(clean_mail)
-                    logger.info(f"[EMAIL] ✓ Accepted (regex): {clean_mail} on {source_url}")
-                else:
-                    logger.info(f"[EMAIL-FILTER] Rejected (Layer-2 role block): {clean_mail}")
+        for cf_span in soup.find_all(attrs={"data-cfemail": True}):
+            decoded_cf = self._decode_cfemail(cf_span.get("data-cfemail", ""))
+            if decoded_cf:
+                for cl_em in self._extract_valid_emails_from_text(decoded_cf, domain):
+                    emails_found.add(cl_em)
+
+        # Regex & obfuscation sweep across full HTML/JSON text
+        for clean_mail in self._extract_valid_emails_from_text(raw_text, domain):
+            if clean_mail not in emails_found:
+                emails_found.add(clean_mail)
+                logger.info(f"[EMAIL] ✓ Accepted (regex): {clean_mail} on {source_url}")
 
         if not emails_found:
             logger.info(f"[SCRAPER] No valid emails after hygiene pass on {source_url}")
@@ -1613,6 +1659,62 @@ class DeepScraperAgent:
             metadata={"niche_score": niche_score, "niche_summary": score_summary},
         )
 
+    @classmethod
+    def _build_lead_from_metadata_snippet(
+        cls,
+        target_url: str,
+        country: str,
+        city: str,
+        niche: str,
+        known_metadata: Optional[Dict[str, Any]],
+        workspace_mode: str = "google",
+    ) -> Optional[Lead]:
+        """Recovers a verified Lead when live HTML blocks/uses JS but Serper snippet already contains a valid business email."""
+        if not known_metadata:
+            return None
+        parsed = urlparse(target_url)
+        dom = parsed.netloc.replace("www.", "").lower().split(":")[0]
+        if not dom:
+            return None
+        snippet_blob = " ".join(
+            str(known_metadata.get(k) or "") for k in ("email", "snippet", "title")
+        ).strip()
+        emails = cls._extract_valid_emails_from_text(snippet_blob, dom)
+        if not emails:
+            return None
+        ranked = PriorityEmailFinder.rank_emails(emails, page_source=target_url)
+        prim = PriorityEmailFinder.pick_primary_email(ranked) or ranked[0]
+        title_raw = (known_metadata.get("title") or "").strip()
+        company = cls.extract_clean_company_name(None, title_raw, dom)
+        phones: List[str] = []
+        if known_metadata.get("phone"):
+            phones.append(str(known_metadata["phone"]).strip())
+        for pm in re.findall(r'(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3}[\s.-])\d{3,4}[\s.-]\d{4}\b', snippet_blob):
+            phones.append(pm.strip())
+        tier_tag_map = {
+            EmailTier.TIER_1_ESTIMATING: "TIER-1-ESTIMATING",
+            EmailTier.TIER_2_EXECUTIVE: "TIER-2-EXECUTIVE",
+            EmailTier.TIER_3_OPERATIONAL: "TIER-3-OPERATIONAL",
+            EmailTier.TIER_GENERIC: "TIER-GENERIC",
+            EmailTier.UNKNOWN: "TIER-UNRATED",
+        }
+        return Lead(
+            company_name=company,
+            domain=dom,
+            website_url=target_url,
+            target_country=country,
+            target_city=city,
+            industry_niche=niche,
+            primary_email=prim.email,
+            primary_email_tier=prim.tier,
+            priority_score=max(60, prim.priority_score),
+            all_emails=ranked[:4],
+            phone_numbers=_dedupe_phones(phones),
+            workspace_mode=workspace_mode,
+            quality_tag=tier_tag_map.get(prim.tier, "TIER-GENERIC"),
+            metadata={"source": "serper_snippet_fallback"},
+        )
+
     # ------------------------------------------------------------------
     # Main URL scraper (crawls root + up to 2 contact subpages)
     # ------------------------------------------------------------------
@@ -1678,14 +1780,14 @@ class DeepScraperAgent:
                     resp = await client.get(target_url)
                 except Exception as fetch_err:
                     logger.debug(f"[SCRAPER] Fetch failed for {target_url}: {fetch_err}")
-                    return None  # Fast abort for unreachable domains
+                    return self._build_lead_from_metadata_snippet(target_url, country, city, niche, known_metadata)
 
                 if not resp or resp.status_code >= 400:
                     logger.debug(
                         f"[SCRAPER] {target_url} non-success: "
                         f"{resp.status_code if resp else 'NO_RESPONSE'}"
                     )
-                    return None
+                    return self._build_lead_from_metadata_snippet(target_url, country, city, niche, known_metadata)
 
                 base_url = str(resp.url)
                 base_domain = urlparse(base_url).netloc.replace("www.", "").lower()
@@ -1869,6 +1971,11 @@ class DeepScraperAgent:
                     )
                     return lead
 
+                snip_fb = self._build_lead_from_metadata_snippet(base_url, country, city, niche, known_metadata)
+                if snip_fb:
+                    logger.info(f"[SCRAPER] ✅ Recovered snippet email {snip_fb.primary_email} for {target_url}")
+                    return snip_fb
+
                 logger.warning(
                     f"[SCRAPER] ✗ Discarding {target_url}: "
                     f"0 business emails after root + {len(candidate_subpages)} subpages."
@@ -1881,7 +1988,7 @@ class DeepScraperAgent:
                 f"{type(ex).__name__} — {ex}",
                 exc_info=False,
             )
-            return None
+            return self._build_lead_from_metadata_snippet(target_url, country, city, niche, known_metadata)
 
     async def scrape_mode_candidate(
         self,
@@ -1992,33 +2099,38 @@ class DeepScraperAgent:
         except Exception as ex:
             logger.debug(f"[BLUEBOOK] Profile fetch failed for {url}: {ex}")
 
-        # Scan snippet as fallback
-        for m in EMAIL_REGEX.findall(meta_snippet):
-            em = self._clean_extracted_email(m)
-            if em and not self._is_junk_email(em):
-                emails_found.add(em)
+        # Scan snippet as fallback (handles obfuscated [at]/(dot)/cfemail too)
+        for em in self._extract_valid_emails_from_text(meta_snippet, ""):
+            emails_found.add(em)
         for pm in re.findall(r'(?:\+1[\s.-]?)?(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}\b', meta_snippet):
             phones.append(pm.strip())
 
         # Resolve official contractor website via Serper when Bluebook profile blocks scraping or hides link
-        if not ext_website and discovery_agent and meta_title and len(meta_title) >= 3:
+        site_snippets: List[str] = []
+        if not ext_website and discovery_agent and meta_title and len(meta_title) >= 3 and not (is_cancelled and is_cancelled()):
             try:
                 async with httpx.AsyncClient(headers=_rotated_headers(), timeout=8.0, follow_redirects=True, verify=False) as s_client:
-                    q_site = f"{meta_title} {city} official website".strip()
+                    clean_bb_title = " ".join(re.sub(r'[&"\(\)]+', " ", meta_title).split())
+                    q_site = f"{clean_bb_title} {city} official website".strip()
                     res_items = await discovery_agent.query_serper_search(
                         q_site, country or "United States", page=1, client=s_client, num=6, is_cancelled=is_cancelled
                     )
                     fallback_clean = ""
                     for it in res_items:
+                        blob = f"{it.get('title', '')} {it.get('snippet', '')}".strip()
+                        if blob:
+                            site_snippets.append(blob)
+                            for em in self._extract_valid_emails_from_text(blob, ""):
+                                emails_found.add(em)
                         cand_u = SearchDiscoveryAgent.clean_candidate_url(it.get("link", ""), workspace_mode="google")
                         if not cand_u:
                             continue
                         if _domain_matches_company(meta_title, cand_u):
-                            ext_website = cand_u
+                            if not ext_website:
+                                ext_website = cand_u
                             if it.get("phone"):
                                 phones.append(it["phone"])
-                            break
-                        if not fallback_clean and not any(b in cand_u.lower() for b in _LINKEDIN_NON_COMPANY_DOMAINS):
+                        elif not fallback_clean and not any(b in cand_u.lower() for b in _LINKEDIN_NON_COMPANY_DOMAINS):
                             fallback_clean = cand_u
                     if not ext_website and fallback_clean:
                         ext_website = fallback_clean
@@ -2028,11 +2140,15 @@ class DeepScraperAgent:
         phones = _dedupe_phones(phones)
 
         # Follow official company website to extract/enrich emails & phones
-        if ext_website:
+        if ext_website and not (is_cancelled and is_cancelled()):
             site_lead = await self.scrape_url(
                 url=ext_website, country=country or "United States", city=city, niche=niche,
                 is_cancelled=is_cancelled,
-                known_metadata={"title": meta_title, "phone": phones[0] if phones else ""},
+                known_metadata={
+                    "title": meta_title,
+                    "phone": phones[0] if phones else "",
+                    "snippet": " ".join([meta_snippet] + site_snippets).strip(),
+                },
             )
             if site_lead:
                 site_lead.workspace_mode = "bluebook"
@@ -2043,19 +2159,18 @@ class DeepScraperAgent:
                 return site_lead
 
         # Last-chance Serper public contact email snippet lookup for the Bluebook contractor
-        if not emails_found and discovery_agent and meta_title and len(meta_title) >= 3:
+        if not emails_found and discovery_agent and meta_title and len(meta_title) >= 3 and not (is_cancelled and is_cancelled()):
             try:
                 async with httpx.AsyncClient(headers=_rotated_headers(), timeout=8.0, follow_redirects=True, verify=False) as s_client:
-                    q_em = f"{meta_title} {city} email contact".strip()
+                    clean_bb_title = " ".join(re.sub(r'[&"\(\)]+', " ", meta_title).split())
+                    q_em = f"{clean_bb_title} {city} email contact".strip()
                     em_items = await discovery_agent.query_serper_search(
                         q_em, country or "United States", page=1, client=s_client, num=5, is_cancelled=is_cancelled
                     )
                     for it in em_items:
                         blob = f"{it.get('title', '')} {it.get('snippet', '')}"
-                        for m in EMAIL_REGEX.findall(blob):
-                            em = self._clean_extracted_email(m)
-                            if em and not self._is_junk_email(em):
-                                emails_found.add(em)
+                        for em in self._extract_valid_emails_from_text(blob, ""):
+                            emails_found.add(em)
                         if not ext_website:
                             cu = SearchDiscoveryAgent.clean_candidate_url(it.get("link", ""), workspace_mode="google")
                             if cu and _domain_matches_company(meta_title, cu):
@@ -2149,14 +2264,11 @@ class DeepScraperAgent:
             phones.append(pm.strip())
         phones = _dedupe_phones(phones)
 
-        snippet_emails: List[str] = []
-        for m in EMAIL_REGEX.findall(combined_text):
-            em = self._clean_extracted_email(m)
-            if em and not self._is_junk_email(em):
-                snippet_emails.append(em)
+        snippet_emails: List[str] = self._extract_valid_emails_from_text(combined_text, "")
 
         company_site = ""
-        if discovery_agent and company_name and len(company_name) >= 3:
+        li_site_snippets: List[str] = []
+        if discovery_agent and company_name and len(company_name) >= 3 and not (is_cancelled and is_cancelled()):
             try:
                 async with httpx.AsyncClient(headers=_rotated_headers(), timeout=8.0, follow_redirects=True, verify=False) as client:
                     clean_co = " ".join(re.sub(r'[&"\(\)]+', " ", company_name).split())
@@ -2166,24 +2278,34 @@ class DeepScraperAgent:
                     )
                     fallback_site = ""
                     for it in res_items:
+                        blob = f"{it.get('title', '')} {it.get('snippet', '')}".strip()
+                        if blob:
+                            li_site_snippets.append(blob)
+                            for em in self._extract_valid_emails_from_text(blob, ""):
+                                if em not in snippet_emails:
+                                    snippet_emails.append(em)
                         c_url = SearchDiscoveryAgent.clean_candidate_url(it.get("link", ""), workspace_mode="google")
                         if not c_url:
                             continue
                         if _domain_matches_company(company_name, c_url):
-                            company_site = c_url
-                            break
-                        if not fallback_site and not any(b in c_url.lower() for b in _LINKEDIN_NON_COMPANY_DOMAINS):
+                            if not company_site:
+                                company_site = c_url
+                        elif not fallback_site and not any(b in c_url.lower() for b in _LINKEDIN_NON_COMPANY_DOMAINS):
                             fallback_site = c_url
                     if not company_site and fallback_site:
                         company_site = fallback_site
             except Exception as ex:
                 logger.debug(f"[LINKEDIN] Domain lookup warning for '{company_name}': {ex}")
 
-        if company_site:
+        if company_site and not (is_cancelled and is_cancelled()):
             site_lead = await self.scrape_url(
                 url=company_site, country=clean_country, city=clean_city, niche=niche,
                 is_cancelled=is_cancelled,
-                known_metadata={"title": company_name, "phone": phones[0] if phones else ""},
+                known_metadata={
+                    "title": company_name,
+                    "phone": phones[0] if phones else "",
+                    "snippet": " ".join([snippet] + li_site_snippets).strip(),
+                },
             )
             if site_lead:
                 site_lead.workspace_mode = "linkedin"

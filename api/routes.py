@@ -27,39 +27,82 @@ _scrape_jobs: Dict[str, Dict[str, Any]] = {}
 _scrape_jobs_lock = threading.Lock()
 
 
+def _persist_job_mongo(doc: Dict[str, Any]) -> None:
+    """Mirrors scrape job metadata cleanly to live MongoDB without blocking caller."""
+    try:
+        from database.mongo_engine import get_mongo_engine
+        mongo = get_mongo_engine()
+        if mongo and mongo.db is not None:
+            payload = {k: v for k, v in doc.items() if k != "cancel_event"}
+            mongo.db["scrape_jobs"].update_one(
+                {"job_id": payload["job_id"]},
+                {"$set": payload},
+                upsert=True,
+            )
+    except Exception:
+        pass
+
+
 def _register_job(job_id: str, op_id: str) -> None:
+    job_doc = {
+        "job_id": job_id,
+        "operator_id": op_id,
+        "status": "RUNNING",
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "completed_at": None,
+        "result": None,
+        "error": None,
+        "cancelled": False,
+    }
     with _scrape_jobs_lock:
-        _scrape_jobs[job_id] = {
-            "job_id": job_id,
-            "operator_id": op_id,
-            "status": "RUNNING",
-            "started_at": datetime.now(timezone.utc).isoformat(),
-            "completed_at": None,
-            "result": None,
-            "error": None,
-            "cancelled": False,
-            "cancel_event": threading.Event(),
-        }
+        _scrape_jobs[job_id] = {**job_doc, "cancel_event": threading.Event()}
+    _persist_job_mongo(job_doc)
 
 
 def _update_job(job_id: str, **kwargs) -> None:
+    snapshot = None
     with _scrape_jobs_lock:
         if job_id in _scrape_jobs:
             _scrape_jobs[job_id].update(kwargs)
+            snapshot = dict(_scrape_jobs[job_id])
+    if snapshot:
+        _persist_job_mongo(snapshot)
 
 
 def _get_job(job_id: str) -> Optional[Dict[str, Any]]:
     with _scrape_jobs_lock:
-        return dict(_scrape_jobs.get(job_id, {}))
+        local = _scrape_jobs.get(job_id)
+        if local:
+            return dict(local)
+    try:
+        from database.mongo_engine import get_mongo_engine
+        mongo = get_mongo_engine()
+        if mongo and mongo.db is not None:
+            doc = mongo.db["scrape_jobs"].find_one({"job_id": job_id}, {"_id": 0})
+            if doc:
+                return dict(doc)
+    except Exception:
+        pass
+    return {}
 
 
 def _is_job_cancelled(job_id: str) -> bool:
     with _scrape_jobs_lock:
         job = _scrape_jobs.get(job_id)
-        if not job:
-            return False
-        ev = job.get("cancel_event")
-        return bool(job.get("cancelled") or (ev is not None and ev.is_set()))
+        if job:
+            ev = job.get("cancel_event")
+            if job.get("cancelled") or (ev is not None and ev.is_set()):
+                return True
+    try:
+        from database.mongo_engine import get_mongo_engine
+        mongo = get_mongo_engine()
+        if mongo and mongo.db is not None and mongo.is_live_mongo():
+            doc = mongo.db["scrape_jobs"].find_one({"job_id": job_id}, {"cancelled": 1})
+            if doc and doc.get("cancelled"):
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def _get_job_cancel_event(job_id: str) -> Optional[threading.Event]:
@@ -3221,7 +3264,8 @@ async def _run_scrape_job(
     Dynamically scales discovery queries and concurrent scraping to meet target limit.
     """
     cfg = get_config()
-    cfg.update({"target_country": req.country, "industry_niche": req.niche})
+    if not os.environ.get("NEXUS_TEST_MODE"):
+        cfg.update({"target_country": req.country, "industry_niche": req.niche})
     db = get_db_engine()
     crypto = get_crypto_vault()
     orchestrator = NexusPulseOrchestrator()
@@ -3458,13 +3502,14 @@ async def _run_scrape_job(
             async with crawl_sem:
                 if _cancelled() or len(verified_leads) >= limit:
                     return
+                _stop_check = lambda: _cancelled() or len(verified_leads) >= limit
                 if mode == "google":
                     lead = await scraper.scrape_url(
                         url=clean_url,
                         country=country,
                         city=city_override,
                         niche=niche,
-                        is_cancelled=_cancelled,
+                        is_cancelled=_stop_check,
                         known_metadata=known_meta,
                     )
                 else:
@@ -3475,7 +3520,7 @@ async def _run_scrape_job(
                         country=country,
                         city=city_override,
                         niche=niche,
-                        is_cancelled=_cancelled,
+                        is_cancelled=_stop_check,
                         known_metadata=known_meta,
                     )
 
@@ -3693,10 +3738,11 @@ async def _run_scrape_job(
                 elif mode == "linkedin":
                     next_queries = SearchDiscoveryAgent.build_linkedin_queries(linkedin_type, job_title, niche, country)
                 else:
+                    clean_bn = " ".join(re.sub(r'[&"\(\)]+', " ", niche).split())
                     next_queries = [
-                        {"query": f"{niche} contractors {country} contact email"},
-                        {"query": f"{niche} companies {country} estimating info@"},
-                        {"query": f"commercial {niche} {country} official website"},
+                        {"query": f"{clean_bn} contractors {country} contact email"},
+                        {"query": f"{clean_bn} companies {country} estimating contact"},
+                        {"query": f"commercial {clean_bn} {country} official website"},
                     ]
             else:
                 # All queries and fallbacks exhausted
@@ -3706,8 +3752,13 @@ async def _run_scrape_job(
             if next_queries:
                 queries_run += len(next_queries)
                 remaining_quota = max(1, limit - len(verified_leads))
-                # Scale wave targets cleanly up to 100 so deep pagination (pages 6-10) unlocks when limit > 25 or > 50
-                wave_lead_target = min(max(remaining_quota * 3, 25), 100)
+                # Credit-safe dynamic wave sizing: never over-discover 100+ domains for small targets (e.g. 1-15),
+                # while scaling up cleanly when deeper waves are needed or target > 25 / > 50
+                if total_domains_found == 0:
+                    wave_lead_target = max(1, min(remaining_quota, 100))
+                else:
+                    wave_lead_target = min(max(remaining_quota * 2, 5), 100)
+                _disc_stop = lambda: _cancelled() or len(verified_leads) >= limit
                 logger.info(f"[HUNT:{job_id}] Discovering [{mode}] with queries: {next_queries[:2]} (wave lead target {wave_lead_target})")
                 print(f"[HUNT:{job_id}] 🔍 DISCOVERY [{mode}] queries_run={queries_run} wave_target={wave_lead_target} sample={str(next_queries[0])[:80]}", flush=True)
                 try:
@@ -3719,7 +3770,7 @@ async def _run_scrape_job(
                             city=city_override,
                             niche=niche,
                             excluded_domains=tried_domains,
-                            is_cancelled=_cancelled,
+                            is_cancelled=_disc_stop,
                         )
                     else:
                         discovered = await discovery_agent.discover_candidate_urls(
@@ -3729,7 +3780,7 @@ async def _run_scrape_job(
                             city=city_override,
                             niche=niche,
                             excluded_domains=tried_domains,
-                            is_cancelled=_cancelled,
+                            is_cancelled=_disc_stop,
                             workspace_mode=mode,
                             state=state_str,
                             linkedin_target_type=linkedin_type,
@@ -3997,12 +4048,15 @@ def cancel_scrape_job(job_id: str, current_user: Dict[str, Any] = Depends(get_cu
     if job.get("status") not in ("RUNNING",):
         return {"success": False, "message": f"Job is already in '{job.get('status')}' state — nothing to cancel."}
 
+    _update_job(
+        job_id,
+        cancelled=True,
+        status="CANCELLED",
+        completed_at=datetime.now(timezone.utc).isoformat(),
+    )
     with _scrape_jobs_lock:
         raw_job = _scrape_jobs.get(job_id)
         if raw_job:
-            raw_job["cancelled"] = True
-            raw_job["status"] = "CANCELLED"
-            raw_job["completed_at"] = datetime.now(timezone.utc).isoformat()
             ev = raw_job.get("cancel_event")
             if ev is not None:
                 ev.set()

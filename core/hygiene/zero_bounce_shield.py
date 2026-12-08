@@ -357,7 +357,28 @@ class ZeroBounceHygieneShield:
         return report
 
     def _record_audit(self, report: HygieneReport) -> None:
-        """Logs verification outcome to SQLite audit table."""
+        """Logs verification outcome to live MongoDB (and SQLite fallback in non-live mode)."""
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                from datetime import datetime, timezone
+                mongo.db["hygiene_logs"].insert_one({
+                    "email": report.email,
+                    "status": report.status.value,
+                    "stage_1_syntax": bool(report.stage_1_syntax_valid),
+                    "is_disposable": bool(report.is_disposable_domain),
+                    "stage_2_mx": bool(report.stage_2_mx_valid),
+                    "stage_3_smtp": report.stage_3_smtp_valid,
+                    "smtp_code": report.smtp_response_code or 0,
+                    "smtp_message": report.smtp_diagnostic_message or "",
+                    "checked_at": datetime.now(timezone.utc).isoformat(),
+                })
+                if mongo.is_live_mongo():
+                    return
+        except Exception as ex:
+            logger.debug(f"[HYGIENE] Mongo audit log skipped: {ex}")
+
         if not self.db:
             return
         try:
