@@ -474,10 +474,10 @@ class SearchDiscoveryAgent:
         q = re.sub(r'["\']?@["\']?', ' email ', q)
         # Strip boolean keywords OR, AND, NOT
         q = re.sub(r'\b(?:OR|AND|NOT)\b', ' ', q, flags=re.IGNORECASE)
-        # Strip quotes, curly quotes, parentheses, brackets, and wildcards
-        q = re.sub(r'["\'\u201c\u201d\u2018\u2019\(\)\[\]\{\}\*]', ' ', q)
-        # Strip colons, semicolons, pipe symbols, slashes
-        q = re.sub(r'[:;\|/\\~^]', ' ', q)
+        # Strip quotes, curly quotes, parentheses, brackets, ampersands, and wildcards
+        q = re.sub(r'["\'\u201c\u201d\u2018\u2019\(\)\[\]\{\}\*&]', ' ', q)
+        # Strip colons, semicolons, pipe symbols, slashes, punctuation operators
+        q = re.sub(r'[:;\|/\\~^,?!#$%=]', ' ', q)
         # Strip leading search inclusion/exclusion +/- operators on standalone tokens
         q = re.sub(r'(?:^|\s)[+-]+(?=[a-zA-Z0-9])', ' ', q)
         # Collapse multiple spaces
@@ -631,10 +631,10 @@ class SearchDiscoveryAgent:
 
     @staticmethod
     def build_query_variations(niche: str, city: str, country: str) -> List[str]:
-        """Generates diverse search queries for niche, city, and country."""
-        n = niche.strip()
-        c = city.strip()
-        co = country.strip()
+        """Generates diverse free-tier-safe search queries for niche, city, and country."""
+        n = " ".join(re.sub(r'[&"\(\)]+', " ", niche or "").split())
+        c = " ".join(re.sub(r'[&"\(\)]+', " ", city or "").split())
+        co = " ".join(re.sub(r'[&"\(\)]+', " ", country or "").split())
         return [
             f"{n} in {c} {co}",
             f"{n} companies {c}",
@@ -899,9 +899,9 @@ class SearchDiscoveryAgent:
     @staticmethod
     def build_bluebook_queries(niche: str, city: str, state: str) -> List[str]:
         """Builds US-focused Serper queries targeting The Bluebook with resilient fallback variations."""
-        n = " ".join((niche or "Commercial Construction").split())
-        c = " ".join((city or "").split())
-        s = " ".join((state or "").split())
+        n = " ".join(re.sub(r'[&"\(\)]+', " ", niche or "Commercial Construction").split())
+        c = " ".join(re.sub(r'[&"\(\)]+', " ", city or "").split())
+        s = " ".join(re.sub(r'[&"\(\)]+', " ", state or "").split())
         if c.lower() in ("united states", "usa", "us"):
             c = ""
         if s.lower() in ("united states", "usa", "us") and c:
@@ -941,8 +941,9 @@ class SearchDiscoveryAgent:
         elif not role and t not in company_types and t not in people_role_map:
             role = target_type.strip()
 
-        ind = " ".join((niche or "").split())
-        loc = " ".join((location or "").split())
+        ind = " ".join(re.sub(r'[&"\(\)]+', " ", niche or "").split())
+        loc = " ".join(re.sub(r'[&"\(\)]+', " ", location or "").split())
+        role = " ".join(re.sub(r'[&"\(\)]+', " ", role or "").split()) if role else ""
         raw_queries = [
             f"{site_prefix} {role} {ind} {loc}",
             f"{site_prefix} {ind} {loc} email",
@@ -2158,7 +2159,8 @@ class DeepScraperAgent:
         if discovery_agent and company_name and len(company_name) >= 3:
             try:
                 async with httpx.AsyncClient(headers=_rotated_headers(), timeout=8.0, follow_redirects=True, verify=False) as client:
-                    q = f'"{company_name}" {clean_city} official website'.strip()
+                    clean_co = " ".join(re.sub(r'[&"\(\)]+', " ", company_name).split())
+                    q = f"{clean_co} {clean_city} official website".strip()
                     res_items = await discovery_agent.query_serper_search(
                         q, clean_country, page=1, client=client, num=6, is_cancelled=is_cancelled
                     )

@@ -347,7 +347,8 @@ class MongoDatabaseEngine:
     def build_scope_filter(
         current_user: Optional[Dict[str, Any]] = None,
         operator_id: Optional[str] = None,
-        allow_global: bool = False
+        allow_global: bool = False,
+        owner_username: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Builds a strict MongoDB query filter for per-user data isolation.
@@ -363,10 +364,23 @@ class MongoDatabaseEngine:
           - allow_global is now IGNORED — strict isolation always enforced.
         """
         if not current_user:
-            return {}
+            op = (operator_id or "").strip()
+            own = (owner_username or "").strip().lower()
+            if not op and not own:
+                return {}
+            identities = list({v for v in (op, own) if v})
+            clauses: List[Dict[str, Any]] = [
+                {"operator_id": {"$in": identities}},
+                {"tenant_id": {"$in": identities}},
+                {"user_id": {"$in": identities}},
+                {"owner_id": {"$in": identities}},
+            ]
+            if own:
+                clauses.append({"owner_username": own})
+            return {"$or": clauses}
 
         role = (current_user.get("role") or "operator").strip().lower()
-        u_name = (current_user.get("username") or "").strip().lower()
+        u_name = (owner_username or current_user.get("username") or "").strip().lower()
         u_id = str(current_user.get("id") or "").strip()
         t_id = str(current_user.get("tenant_id") or "").strip()
         is_admin = (role == "admin" or u_name in ("admin", "h.huddair"))

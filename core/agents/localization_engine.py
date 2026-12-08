@@ -5,6 +5,7 @@ Translates industry niches into native, idiomatically authentic B2B search queri
 for Germany, France, Russia, Spain, Italy, Middle East, and more.
 """
 
+import re
 from typing import Dict, List, Any
 
 
@@ -511,7 +512,7 @@ class LocalizationEngine:
         """
         clean_country = country.strip()
         clean_city = city.strip()
-        clean_niche = niche.strip()
+        clean_niche = " ".join(re.sub(r'[&"\(\)]+', " ", niche).split())
         n_lower = clean_niche.lower()
 
         locale = cls.resolve_country_profile(clean_country)
@@ -528,6 +529,7 @@ class LocalizationEngine:
                 break
         if not localized_niche:
             localized_niche = clean_niche
+        localized_niche = " ".join(re.sub(r'[&"\(\)]+', " ", localized_niche).split())
 
         construction_keywords = (
             "construction", "contractor", "hochbau", "tiefbau", "bâtiment",
@@ -540,7 +542,7 @@ class LocalizationEngine:
         queries: List[Dict[str, str]] = []
 
         if is_construction:
-            # Construction-specific bidding/tender/estimating operators (broad recall first)
+            # Free-tier-safe plain keyword queries (no quotes, boolean OR, &, or site: operators)
             queries.append({
                 "type": "COMMERCIAL_CONTRACTOR_DIRECTORY",
                 "query": f'{clean_niche} general contractors {clean_city} contact email',
@@ -549,48 +551,47 @@ class LocalizationEngine:
             })
             queries.append({
                 "type": "SUB_TRADE_INQUIRIES",
-                "query": f'{clean_niche} contractors "{clean_city}" contact email',
+                "query": f'{clean_niche} contractors {clean_city} contact email',
                 "language": "en",
                 "description": f"Sub-trade commercial directory in {clean_city}"
             })
             queries.append({
                 "type": "HIGH_INTENT_ESTIMATING",
-                "query": f'"{localized_niche}" "{clean_city}" ("{intents[0]}" OR "{intents[1] if len(intents)>1 else intents[0]}")',
+                "query": f'{localized_niche} {clean_city} {intents[0]} {intents[1] if len(intents)>1 else ""}'.strip(),
                 "language": lang_code,
                 "description": f"Targeting estimating & bidding departments in {clean_city}"
             })
             queries.append({
                 "type": "DIRECT_CONTACT_DISCOVERY",
-                "query": f'"{localized_niche}" "{clean_city}" "{anchors[0]}" "{anchors[1] if len(anchors)>1 else anchors[0]}" email',
+                "query": f'{localized_niche} {clean_city} {anchors[0]} {anchors[1] if len(anchors)>1 else anchors[0]} email',
                 "language": lang_code,
                 "description": f"Targeting corporate contact & directory pages in {clean_city}"
             })
             trigger_3 = intents[2] if len(intents) > 2 else intents[0]
             queries.append({
                 "type": "PROCUREMENT_PORTAL",
-                "query": f'"{localized_niche}" "{clean_city}" "{trigger_3}" ("@")',
+                "query": f'{localized_niche} {clean_city} {trigger_3} contact email',
                 "language": lang_code,
                 "description": f"Targeting procurement and tender submissions in {clean_city}"
             })
             anchor_lead = anchors[2] if len(anchors) > 2 else anchors[0]
             queries.append({
                 "type": "LEADERSHIP_MAILTO",
-                "query": f'"{localized_niche}" "{clean_city}" "{anchor_lead}" ("mailto:")',
+                "query": f'{localized_niche} {clean_city} {anchor_lead} official website email',
                 "language": lang_code,
-                "description": f"Targeting mailto links on {clean_city} contractor sites"
+                "description": f"Targeting official contact links on {clean_city} contractor sites"
             })
             queries.append({
                 "type": "COMMERCIAL_FIRM_FALLBACK",
-                "query": f'"{clean_niche}" firms "{clean_city}" "{clean_country}" contact phone email',
+                "query": f'{clean_niche} firms {clean_city} {clean_country} contact phone email',
                 "language": "en",
                 "description": f"Sub-trade commercial directory in {clean_city}"
             })
         else:
-            # Universal Multi-Niche Commercial queries (Luxury Real Estate, SaaS, Fitness, Medical, etc.)
-            # Cloud-friendly broad recall queries FIRST
+            # Universal Multi-Niche Commercial queries (plain free-tier-safe patterns)
             queries.append({
                 "type": "NICHE_BROAD_UNQUOTED",
-                "query": f'{clean_niche} in "{clean_city}" "contact us"',
+                "query": f'{clean_niche} in {clean_city} contact us',
                 "language": "en",
                 "description": f"Broad contact recall for {clean_niche} in {clean_city}"
             })
@@ -602,19 +603,19 @@ class LocalizationEngine:
             })
             queries.append({
                 "type": "NICHE_LOCAL_CONTACT",
-                "query": f'"{clean_niche}" "{clean_city}" contact email',
+                "query": f'{clean_niche} {clean_city} companies email',
                 "language": lang_code,
                 "description": f"Targeting verified {clean_niche} contact pages in {clean_city}"
             })
             queries.append({
                 "type": "NICHE_COMMERCIAL_FIRM",
-                "query": f'"{clean_niche}" ("agency" OR "company" OR "firm" OR "brokerage" OR "office" OR "services") "{clean_city}" email',
+                "query": f'{clean_niche} company firm agency {clean_city} email',
                 "language": lang_code,
                 "description": f"Targeting corporate {clean_niche} companies in {clean_city}"
             })
             queries.append({
                 "type": "NICHE_INQUIRIES",
-                "query": f'"{clean_niche}" "{clean_city}" ("contact us" OR "inquiries" OR "office" OR "info") email',
+                "query": f'{clean_niche} {clean_city} inquiries office info email',
                 "language": lang_code,
                 "description": f"Targeting commercial inquiries for {clean_niche} in {clean_city}"
             })
@@ -626,21 +627,21 @@ class LocalizationEngine:
             })
             queries.append({
                 "type": "NICHE_DIRECT_MAIL",
-                "query": f'"{clean_niche}" "{clean_city}" "{clean_country}" "info@" OR "contact@"',
+                "query": f'{clean_niche} {clean_city} {clean_country} info email contact',
                 "language": lang_code,
                 "description": f"Targeting direct mail contacts for {clean_niche} in {clean_city}"
             })
             queries.append({
                 "type": "NICHE_OFFICIAL_WEBSITE",
-                "query": f'"{clean_niche}" in "{clean_city}" official website contact',
+                "query": f'{clean_niche} {clean_city} official website contact',
                 "language": lang_code,
                 "description": f"Targeting official websites for {clean_niche} in {clean_city}"
             })
             queries.append({
                 "type": "NICHE_DIRECTORY_PARTNERS",
-                "query": f'"{clean_niche}" "{clean_city}" directory OR members OR partners contact',
+                "query": f'{clean_niche} {clean_city} partners members contact',
                 "language": "en",
-                "description": f"Industry directory & partner members in {clean_city}"
+                "description": f"Industry partners & members in {clean_city}"
             })
 
         # Add localized native anchors if non-English
@@ -648,16 +649,16 @@ class LocalizationEngine:
             native_contact = anchors[0] if anchors else "contact"
             queries.append({
                 "type": "NATIVE_LANGUAGE_CONTACT",
-                "query": f'"{localized_niche}" "{clean_city}" ("{native_contact}" OR "email")',
+                "query": f'{localized_niche} {clean_city} {native_contact} email',
                 "language": lang_code,
                 "description": f"Native language contact query for {clean_city}"
             })
 
-        # Add targeted TLD query if specific ccTLD exists
+        # Add targeted TLD term if specific ccTLD exists (avoid banned site: operator)
         if tld and tld != ".com":
             queries.append({
                 "type": "CCTLD_TARGETED",
-                "query": f'"{clean_niche}" "{clean_city}" contact site:{tld}',
+                "query": f'{clean_niche} {clean_city} contact {tld}',
                 "language": lang_code,
                 "description": f"Targeting ccTLD {tld} for {clean_city}"
             })

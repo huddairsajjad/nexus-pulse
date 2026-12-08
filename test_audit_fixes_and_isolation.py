@@ -989,6 +989,67 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
                 for coll in ("outreach", "leads"):
                     self.mongo.db[coll].delete_many({"operator_id": {"$in": [adm_id, op_id]}})
 
+    def test_07_mongo_scope_filter_owner_username_and_serper_free_tier_queries(self):
+        import asyncio
+        from database.mongo_engine import MongoDatabaseEngine
+        from core.agents.localization_engine import LocalizationEngine
+        from core.agents.scraper_agent import SearchDiscoveryAgent
+
+        # 1. MongoDatabaseEngine.build_scope_filter accepts owner_username cleanly and never returns {} when identity passed
+        flt = MongoDatabaseEngine.build_scope_filter(operator_id="op_xyz", owner_username="Huddair_Op")
+        self.assertIn("$or", flt)
+        flat_txt = str(flt)
+        self.assertIn("op_xyz", flat_txt)
+        self.assertIn("huddair_op", flat_txt)
+        self.assertEqual(MongoDatabaseEngine.build_scope_filter(), {})
+
+        # 2. LocalizationEngine produces clean free-tier-safe queries for niches containing '&'
+        loc_qs = LocalizationEngine.generate_localized_queries("United States", "Houston", "Plumbing & Mechanical")
+        self.assertGreaterEqual(len(loc_qs), 5)
+        for item in loc_qs:
+            q_str = item["query"]
+            self.assertNotIn("&", q_str)
+            self.assertNotIn('"', q_str)
+            self.assertNotIn(" OR ", q_str)
+            self.assertNotIn("site:", q_str)
+
+        # 3. to_simple_query strips '&' + quotes cleanly and query_serper_search auto-retries 400 free-tier queries
+        cleaned_simple = SearchDiscoveryAgent.to_simple_query('Plumbing & Mechanical contractors "Houston" contact email')
+        self.assertEqual(cleaned_simple, "Plumbing Mechanical contractors Houston contact email")
+
+        agent = SearchDiscoveryAgent(serper_api_key="test_k", query_mode="auto")
+        seen_q = []
+
+        class _R:
+            def __init__(self, code, data, text=""):
+                self.status_code = code
+                self._data = data
+                self.text = text
+
+            def json(self):
+                return self._data
+
+        class _C:
+            async def post(self, url, json=None, headers=None, timeout=None):
+                q_sent = (json or {}).get("q", "")
+                seen_q.append(q_sent)
+                if "&" in q_sent or '"' in q_sent:
+                    return _R(400, {}, '{"message": "Query pattern not allowed for free accounts"}')
+                return _R(200, {"organic": [{"link": "https://houstonplumbing.com", "title": "Houston Plumbing", "snippet": "info@houstonplumbing.com"}]})
+
+        items = asyncio.run(
+            agent.query_serper_search(
+                'Plumbing & Mechanical contractors "Houston" contact email',
+                "United States",
+                page=1,
+                client=_C(),
+                num=20,
+            )
+        )
+        self.assertEqual(len(items), 1)
+        self.assertTrue(agent._free_tier_fallback_active)
+        self.assertEqual(seen_q[-1], "Plumbing Mechanical contractors Houston contact email")
+
 
 if __name__ == "__main__":
     unittest.main()

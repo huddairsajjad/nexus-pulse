@@ -3284,10 +3284,15 @@ async def _run_scrape_job(
         mongo_pre = get_mongo_engine()
         if mode == "google":
             if mongo_pre and mongo_pre.db is not None and mongo_pre.is_live_mongo():
+                from database.mongo_engine import build_mode_filter
                 m_scope = mongo_pre.build_scope_filter(operator_id=op_id, owner_username=owner)
-                q_cond = {"status": {"$ne": "BOUNCED"}}
+                mf_pre = build_mode_filter(mode)
+                parts_pre: List[Dict[str, Any]] = [{"status": {"$ne": "BOUNCED"}}]
                 if m_scope:
-                    q_cond = {"$and": [q_cond, m_scope]}
+                    parts_pre.append(m_scope)
+                if mf_pre:
+                    parts_pre.append(mf_pre)
+                q_cond = {"$and": parts_pre} if len(parts_pre) > 1 else parts_pre[0]
                 for doc in mongo_pre.db.outreach.find(q_cond, {"recipient": 1}):
                     rec = (doc.get("recipient") or "").strip().lower()
                     if "@" in rec:
