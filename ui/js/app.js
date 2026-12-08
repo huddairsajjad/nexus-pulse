@@ -640,7 +640,9 @@ function NexusPulseApp() {
   const [huntSourceStep, setHuntSourceStep] = useState(1); // 1 = 3 Source Cards, 2 = Mode Form
   const [huntSelectedSource, setHuntSelectedSource] = useState("google");
   const [huntStateUS, setHuntStateUS] = useState("Texas");
+  const [huntBluebookCity, setHuntBluebookCity] = useState("Houston");
   const [huntLinkedInType, setHuntLinkedInType] = useState("company");
+  const [huntLinkedInCustomType, setHuntLinkedInCustomType] = useState("");
   const [huntJobTitle, setHuntJobTitle] = useState("");
   const [huntLocation, setHuntLocation] = useState("United States");
   const [huntRegion, setHuntRegion] = useState("Europe");
@@ -829,7 +831,6 @@ function NexusPulseApp() {
     if (cleanMode === "bluebook") {
       setHuntRegion("North America");
       setHuntCountry("United States");
-      setHuntCity("Houston");
     }
     fetchData(cleanMode);
     return true;
@@ -1640,18 +1641,36 @@ function doPost(e) {
     setPulseState("HUNTING");
     setHuntProgress(null);
 
+    const parseLinkedInLocation = (rawLoc) => {
+      const parts = String(rawLoc || "").split(",").map(s => s.trim()).filter(Boolean);
+      const dedup = [];
+      for (const p of parts) {
+        if (!dedup.some(x => x.toLowerCase() === p.toLowerCase())) dedup.push(p);
+      }
+      if (dedup.length === 0) return { city: "", country: "United States" };
+      if (dedup.length === 1) return { city: "", country: dedup[0] };
+      return { city: dedup.slice(0, -1).join(", "), country: dedup[dedup.length - 1] };
+    };
+
+    const liParsed = parseLinkedInLocation(huntLocation);
     const effectiveCity = targetMode === "google"
       ? (isCustomCity ? (huntCustomCity.trim() || huntCity) : huntCity)
-      : (targetMode === "bluebook" ? (huntCustomCity.trim() || huntCity || "Houston") : (huntLocation.trim() || "United States"));
-    const effectiveCountry = targetMode === "bluebook" ? "United States" : (targetMode === "linkedin" ? (huntLocation.trim() || "United States") : huntCountry);
+      : (targetMode === "bluebook" ? huntBluebookCity.trim() : liParsed.city);
+    const effectiveCountry = targetMode === "bluebook" ? "United States" : (targetMode === "linkedin" ? liParsed.country : huntCountry);
     const effectiveRegion = targetMode === "bluebook" ? "North America" : huntRegion;
+    const effectiveLinkedInTarget = targetMode === "linkedin"
+      ? (huntLinkedInType === "custom" ? (huntLinkedInCustomType.trim() || "company") : huntLinkedInType)
+      : "company";
+    const displayLoc = [effectiveCity, targetMode === "bluebook" ? huntStateUS.trim() : "", effectiveCountry]
+      .filter((v, idx, arr) => v && arr.findIndex(x => x.toLowerCase() === v.toLowerCase()) === idx)
+      .join(", ");
 
     const controller = new AbortController();
     scrapeAbortControllerRef.current = controller;
 
     setAlertBanner({
       type: "info",
-      message: `Deploying [${targetMode.toUpperCase()}] Lead Engine for '${huntNiche}' in ${effectiveCity}, ${effectiveCountry} [Limit: ${huntMaxResults} leads]...`
+      message: `Deploying [${targetMode.toUpperCase()}] Lead Engine for '${huntNiche}' in ${displayLoc} [Limit: ${huntMaxResults} leads]...`
     });
 
     try {
@@ -1670,7 +1689,7 @@ function doPost(e) {
           max_results: Math.max(1, Math.min(100, parseInt(huntMaxResults, 10) || 20)),
           workspace_mode: targetMode,
           state: targetMode === "bluebook" ? huntStateUS.trim() : "",
-          linkedin_target_type: targetMode === "linkedin" ? huntLinkedInType : "company",
+          linkedin_target_type: effectiveLinkedInTarget,
           job_title: targetMode === "linkedin" ? huntJobTitle.trim() : "",
           target_urls: huntTargetUrls.trim() ? huntTargetUrls.split("\n").map(u => u.trim()).filter(Boolean) : undefined
         })
@@ -1769,7 +1788,7 @@ function doPost(e) {
               const fbMsg = fb ? ` | Filtered: ${fb.filtered_count} | Clean: ${fb.clean_count}` : "";
               setAlertBanner({
                 type: "success",
-                message: `Pipeline Completed! Discovered: ${fb ? fb.scraped_raw : (resObj.scraped_count || scraped.length)}${fbMsg} in ${effectiveCity}, ${huntCountry}.`
+                message: `Pipeline Completed! Discovered: ${fb ? fb.scraped_raw : (resObj.scraped_count || scraped.length)}${fbMsg} in ${displayLoc}.`
               });
             } else if (statusData.status === "CANCELLED") {
               clearInterval(pollTimer);
@@ -1823,7 +1842,7 @@ function doPost(e) {
         fetchData();
         setAlertBanner({
           type: "success",
-          message: `Pipeline Completed! Discovered: ${scraped.length} leads in ${effectiveCity}, ${huntCountry}.`
+          message: `Pipeline Completed! Discovered: ${scraped.length} leads in ${displayLoc}.`
         });
       }
     } catch (err) {
@@ -6470,43 +6489,124 @@ function doPost(e) {
                     <div className="text-xs font-semibold uppercase tracking-wider text-theme-secondary">
                       The Bluebook US Construction Directory
                     </div>
-                    <div className="grid grid-cols-2 gap-3">
+                    <datalist id="np-us-states">
+                      {[
+                        "Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado", "Connecticut",
+                        "Delaware", "Florida", "Georgia", "Hawaii", "Idaho", "Illinois", "Indiana", "Iowa",
+                        "Kansas", "Kentucky", "Louisiana", "Maine", "Maryland", "Massachusetts", "Michigan",
+                        "Minnesota", "Mississippi", "Missouri", "Montana", "Nebraska", "Nevada", "New Hampshire",
+                        "New Jersey", "New Mexico", "New York", "North Carolina", "North Dakota", "Ohio",
+                        "Oklahoma", "Oregon", "Pennsylvania", "Rhode Island", "South Carolina", "South Dakota",
+                        "Tennessee", "Texas", "Utah", "Vermont", "Virginia", "Washington", "West Virginia",
+                        "Wisconsin", "Wyoming"
+                      ].map(st => <option key={st} value={st} />)}
+                    </datalist>
+                    <datalist id="np-bb-cities">
+                      {(() => {
+                        const stateCityMap = {
+                          texas: ["Houston", "Dallas", "Austin", "San Antonio", "Fort Worth", "El Paso"],
+                          florida: ["Miami", "Tampa", "Orlando", "Jacksonville", "Fort Lauderdale"],
+                          california: ["Los Angeles", "San Francisco", "San Diego", "San Jose", "Sacramento"],
+                          "new york": ["New York", "Buffalo", "Rochester", "Albany", "Syracuse"],
+                          illinois: ["Chicago", "Aurora", "Naperville", "Rockford"],
+                          georgia: ["Atlanta", "Savannah", "Augusta", "Marietta"],
+                          arizona: ["Phoenix", "Tucson", "Mesa", "Scottsdale"],
+                          ohio: ["Columbus", "Cleveland", "Cincinnati", "Toledo"],
+                          pennsylvania: ["Philadelphia", "Pittsburgh", "Allentown", "Harrisburg"],
+                          "north carolina": ["Charlotte", "Raleigh", "Durham", "Greensboro"]
+                        };
+                        const base = stateCityMap[(huntStateUS || "").trim().toLowerCase()] || [];
+                        const defaults = ["Houston", "Dallas", "Austin", "Miami", "Atlanta", "Chicago", "Phoenix", "Los Angeles", "New York", "Denver", "Seattle", "Charlotte"];
+                        return Array.from(new Set([...base, ...defaults])).map(c => <option key={c} value={c} />);
+                      })()}
+                    </datalist>
+                    <datalist id="np-bb-niches">
+                      {[
+                        "Commercial Construction", "Electrical Contractor", "Commercial HVAC",
+                        "Plumbing & Mechanical", "General Contractor", "Roofing & Waterproofing",
+                        "Structural Steel", "Concrete & Masonry", "Excavation & Grading",
+                        "Commercial Estimating", "Fire Protection", "Drywall & Acoustical"
+                      ].map(n => <option key={n} value={n} />)}
+                    </datalist>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
                         <label className="np-label">1. US State</label>
-                        <input
-                          type="text"
-                          value={huntStateUS}
-                          onChange={(e) => setHuntStateUS(e.target.value)}
-                          placeholder="e.g. Texas, Florida, California"
-                          className="np-input text-xs"
-                          disabled={isHunting}
-                          required
-                        />
+                        <div className="relative flex items-center">
+                          <input
+                            type="text"
+                            list="np-us-states"
+                            value={huntStateUS}
+                            onChange={(e) => setHuntStateUS(e.target.value)}
+                            placeholder="Type or select US State..."
+                            className="np-input text-xs pr-7 w-full"
+                            disabled={isHunting}
+                            required
+                          />
+                          {huntStateUS && !isHunting && (
+                            <button
+                              type="button"
+                              onClick={() => setHuntStateUS("")}
+                              className="absolute right-2 text-theme-muted hover:text-theme-primary text-xs px-1"
+                              title="Clear State"
+                              aria-label="Clear US State"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <div>
-                        <label className="np-label">2. US City</label>
-                        <input
-                          type="text"
-                          value={huntCustomCity || huntCity}
-                          onChange={(e) => setHuntCustomCity(e.target.value)}
-                          placeholder="e.g. Houston, Dallas, Miami"
-                          className="np-input text-xs"
-                          disabled={isHunting}
-                          required
-                        />
+                        <label className="np-label">2. US City <span className="text-[10px] text-theme-muted font-normal">(Optional)</span></label>
+                        <div className="relative flex items-center">
+                          <input
+                            type="text"
+                            list="np-bb-cities"
+                            value={huntBluebookCity}
+                            onChange={(e) => setHuntBluebookCity(e.target.value)}
+                            placeholder="Type city or leave blank for statewide"
+                            className="np-input text-xs pr-7 w-full"
+                            disabled={isHunting}
+                          />
+                          {huntBluebookCity && !isHunting && (
+                            <button
+                              type="button"
+                              onClick={() => setHuntBluebookCity("")}
+                              className="absolute right-2 text-theme-muted hover:text-theme-primary text-xs px-1"
+                              title="Clear City"
+                              aria-label="Clear US City"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
                     <div>
                       <label className="np-label">3. Construction Trade / Niche</label>
-                      <input
-                        type="text"
-                        value={huntNiche}
-                        onChange={(e) => setHuntNiche(e.target.value)}
-                        placeholder="e.g. Electrical Contractor, Commercial HVAC, General Contractor"
-                        className="np-input"
-                        required
-                        disabled={isHunting}
-                      />
+                      <div className="relative flex items-center">
+                        <input
+                          type="text"
+                          list="np-bb-niches"
+                          value={huntNiche}
+                          onChange={(e) => setHuntNiche(e.target.value)}
+                          placeholder="Type any trade or pick a suggestion..."
+                          className="np-input text-xs pr-7 w-full"
+                          required
+                          disabled={isHunting}
+                        />
+                        {huntNiche && !isHunting && (
+                          <button
+                            type="button"
+                            onClick={() => setHuntNiche("")}
+                            className="absolute right-2 text-theme-muted hover:text-theme-primary text-xs px-1"
+                            title="Clear Trade"
+                            aria-label="Clear Construction Trade"
+                          >
+                            ✕
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 ) : huntSelectedSource === "linkedin" ? (
@@ -6514,55 +6614,150 @@ function doPost(e) {
                     <div className="text-xs font-semibold uppercase tracking-wider text-theme-secondary">
                       LinkedIn B2B Lead Discovery
                     </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="np-label">1. Target Type</label>
-                        <select
-                          value={huntLinkedInType}
-                          onChange={(e) => setHuntLinkedInType(e.target.value)}
-                          className="np-select"
-                          disabled={isHunting}
-                        >
-                          <option value="company">Company Pages</option>
-                          <option value="people">People / Decision Makers</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="np-label">2. Job Title / Role</label>
+                    <datalist id="np-li-roles">
+                      {[
+                        "Estimator", "Chief Estimator", "Project Manager", "Senior Project Manager",
+                        "VP Construction", "Director of Operations", "Founder", "CEO",
+                        "Preconstruction Director", "Procurement Manager", "Business Development Manager",
+                        "Talent Acquisition Manager"
+                      ].map(r => <option key={r} value={r} />)}
+                    </datalist>
+                    <datalist id="np-li-industries">
+                      {[
+                        "Commercial Construction", "General Contracting", "Electrical & MEP",
+                        "Civil Infrastructure", "Real Estate Development", "Commercial HVAC",
+                        "Architecture & Engineering", "B2B SaaS", "Oil & Gas", "Logistics & Supply Chain"
+                      ].map(ind => <option key={ind} value={ind} />)}
+                    </datalist>
+                    <datalist id="np-li-locations">
+                      {[
+                        "United States", "Texas, United States", "Florida, United States",
+                        "California, United States", "New York, United States", "Illinois, United States",
+                        "United Kingdom", "London, United Kingdom", "Canada", "Toronto, Canada",
+                        "United Arab Emirates", "Dubai, UAE", "Germany", "Australia"
+                      ].map(loc => <option key={loc} value={loc} />)}
+                    </datalist>
+
+                    <div>
+                      <label className="np-label">1. Target Type</label>
+                      <select
+                        value={huntLinkedInType}
+                        onChange={(e) => setHuntLinkedInType(e.target.value)}
+                        className="np-select w-full text-xs"
+                        disabled={isHunting}
+                      >
+                        <option value="company">Company Pages (linkedin.com/company)</option>
+                        <option value="people">People / Decision Makers (linkedin.com/in)</option>
+                        <option value="executives">Executives &amp; Founders (CEO / VP / Owner)</option>
+                        <option value="estimating">Estimating &amp; Preconstruction Leads</option>
+                        <option value="operations">Project Managers &amp; Operations</option>
+                        <option value="recruiters">Recruiters &amp; Talent Acquisition</option>
+                        <option value="sales">Sales &amp; Business Development</option>
+                        <option value="custom">Custom Target Type (Specify Below)</option>
+                      </select>
+                      {huntLinkedInType === "custom" && (
+                        <div className="relative flex items-center mt-2">
+                          <input
+                            type="text"
+                            value={huntLinkedInCustomType}
+                            onChange={(e) => setHuntLinkedInCustomType(e.target.value)}
+                            placeholder="Enter custom LinkedIn target (e.g. Subcontractors, Structural Engineers)"
+                            className="np-input text-xs pr-7 w-full"
+                            disabled={isHunting}
+                            required
+                          />
+                          {huntLinkedInCustomType && !isHunting && (
+                            <button
+                              type="button"
+                              onClick={() => setHuntLinkedInCustomType("")}
+                              className="absolute right-2 text-theme-muted hover:text-theme-primary text-xs px-1"
+                              title="Clear Custom Target"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="np-label">2. Job Title / Role <span className="text-[10px] text-theme-muted font-normal">(Auto-suggested or Custom)</span></label>
+                      <div className="relative flex items-center">
                         <input
                           type="text"
+                          list="np-li-roles"
                           value={huntJobTitle}
                           onChange={(e) => setHuntJobTitle(e.target.value)}
-                          placeholder="e.g. Estimator, Project Manager, CEO"
-                          className="np-input text-xs"
+                          placeholder="Type or choose role (e.g. Estimator, Project Manager, CEO)"
+                          className="np-input text-xs pr-7 w-full"
                           disabled={isHunting}
                         />
+                        {huntJobTitle && !isHunting && (
+                          <button
+                            type="button"
+                            onClick={() => setHuntJobTitle("")}
+                            className="absolute right-2 text-theme-muted hover:text-theme-primary text-xs px-1"
+                            title="Clear Job Title"
+                            aria-label="Clear Job Title"
+                          >
+                            ✕
+                          </button>
+                        )}
                       </div>
                     </div>
-                    <div className="grid grid-cols-2 gap-3">
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
                         <label className="np-label">3. Industry / Keyword</label>
-                        <input
-                          type="text"
-                          value={huntNiche}
-                          onChange={(e) => setHuntNiche(e.target.value)}
-                          placeholder="e.g. Commercial Construction"
-                          className="np-input"
-                          required
-                          disabled={isHunting}
-                        />
+                        <div className="relative flex items-center">
+                          <input
+                            type="text"
+                            list="np-li-industries"
+                            value={huntNiche}
+                            onChange={(e) => setHuntNiche(e.target.value)}
+                            placeholder="Type or choose industry..."
+                            className="np-input text-xs pr-7 w-full"
+                            required
+                            disabled={isHunting}
+                          />
+                          {huntNiche && !isHunting && (
+                            <button
+                              type="button"
+                              onClick={() => setHuntNiche("")}
+                              className="absolute right-2 text-theme-muted hover:text-theme-primary text-xs px-1"
+                              title="Clear Industry"
+                              aria-label="Clear Industry"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <div>
                         <label className="np-label">4. Location</label>
-                        <input
-                          type="text"
-                          value={huntLocation}
-                          onChange={(e) => setHuntLocation(e.target.value)}
-                          placeholder="e.g. Texas, United States"
-                          className="np-input text-xs"
-                          disabled={isHunting}
-                          required
-                        />
+                        <div className="relative flex items-center">
+                          <input
+                            type="text"
+                            list="np-li-locations"
+                            value={huntLocation}
+                            onChange={(e) => setHuntLocation(e.target.value)}
+                            placeholder="Type or choose location..."
+                            className="np-input text-xs pr-7 w-full"
+                            disabled={isHunting}
+                            required
+                          />
+                          {huntLocation && !isHunting && (
+                            <button
+                              type="button"
+                              onClick={() => setHuntLocation("")}
+                              className="absolute right-2 text-theme-muted hover:text-theme-primary text-xs px-1"
+                              title="Clear Location"
+                              aria-label="Clear Location"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -6747,7 +6942,13 @@ function doPost(e) {
                   <div className="np-alert np-alert-info">
                     <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-ping" />
                     <span>
-                      Executing targeted crawl for {huntNiche} in {isCustomCity ? huntCustomCity : huntCity}, {huntCountry}
+                      Executing targeted crawl for {huntNiche} in {
+                        huntSelectedSource === "bluebook"
+                          ? [huntBluebookCity, huntStateUS, "United States"].filter(Boolean).join(", ")
+                          : huntSelectedSource === "linkedin"
+                          ? (huntLocation || "United States")
+                          : `${isCustomCity ? huntCustomCity : huntCity}, ${huntCountry}`
+                      }
                       {huntProgress && typeof huntProgress.clean_count === "number"
                         ? ` (${huntProgress.clean_count}/${huntProgress.target_lead_count || huntMaxResults} verified)...`
                         : "..."}

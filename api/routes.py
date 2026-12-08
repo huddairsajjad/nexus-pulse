@@ -3217,6 +3217,12 @@ async def _run_scrape_job(
     reply_listener = get_reply_listener()
     t_id = (tenant_id or op_id or "").strip()
 
+    from database.mongo_engine import normalize_workspace_mode, get_mongo_engine
+    mode = normalize_workspace_mode(getattr(req, "workspace_mode", None))
+    state_str = (getattr(req, "state", None) or "").strip()
+    linkedin_type = (getattr(req, "linkedin_target_type", None) or "company").strip()
+    job_title = (getattr(req, "job_title", None) or "").strip()
+
     country = req.country.strip()
     niche = req.niche.strip()
     country_prof = LocalizationEngine.resolve_country_profile(country)
@@ -3228,17 +3234,21 @@ async def _run_scrape_job(
     ) or _COUNTRY_DEFAULT_REGION.get(country.lower(), "Global")
 
     city_override = (req.city or "").strip()
-    if not city_override:
+    if mode in ("bluebook", "linkedin"):
+        # Deduplicate country vs city (prevents "United States, United States")
+        if city_override.lower() == country.lower():
+            city_override = ""
+        if city_override and "," in city_override:
+            parts_loc = [p.strip() for p in city_override.split(",") if p.strip()]
+            # Remove trailing country token if repeated in city string
+            filtered_loc = [p for p in parts_loc if p.lower() != country.lower()]
+            city_override = ", ".join(filtered_loc)
+    elif not city_override:
         city_override = prof_cities[0] if prof_cities else "Capital"
+
     region = (getattr(req, "region", None) or "").strip()
     if not region:
         region = prof_region or "Global"
-
-    from database.mongo_engine import normalize_workspace_mode, get_mongo_engine
-    mode = normalize_workspace_mode(getattr(req, "workspace_mode", None))
-    state_str = (getattr(req, "state", None) or "").strip()
-    linkedin_type = (getattr(req, "linkedin_target_type", None) or "company").strip().lower()
-    job_title = (getattr(req, "job_title", None) or "").strip()
 
     raw_limit = 20 if req.max_results is None else int(req.max_results)
     limit = max(1, min(raw_limit, 100))
@@ -3291,7 +3301,7 @@ async def _run_scrape_job(
 
     try:
         start_time = time.time()
-        timeout_budget = max(160.0, min(240.0, 45.0 + limit * 2.0))
+        timeout_budget = max(180.0, min(360.0, 60.0 + limit * 2.5))
 
         # Combine explicit seed/target URLs if provided
         initial_seeds = [u.strip() for u in (req.target_urls or []) if u.strip()]
@@ -3314,8 +3324,8 @@ async def _run_scrape_job(
         rejected_leads = []
         touched_partition_dirs: set = set()
 
-        discovery_agent = SearchDiscoveryAgent(timeout_seconds=min(float(cfg.get("crawler.request_timeout_seconds", 12.0)), 6.0))
-        scraper = DeepScraperAgent(timeout_seconds=5.5)
+        discovery_agent = SearchDiscoveryAgent(timeout_seconds=max(float(cfg.get("crawler.request_timeout_seconds", 15.0)), 15.0))
+        scraper = DeepScraperAgent(timeout_seconds=6.5)
 
         crawl_sem = asyncio.Semaphore(8)
         db_lock = asyncio.Lock()
@@ -3324,7 +3334,13 @@ async def _run_scrape_job(
         if mode == "bluebook":
             query_batches = [SearchDiscoveryAgent.build_bluebook_queries(niche, city_override, state_str or country)]
         elif mode == "linkedin":
-            loc_combo = " ".join(p for p in (city_override, state_str, country) if p).strip()
+            loc_parts = []
+            for p in (city_override, state_str, country):
+                ps = (p or "").strip()
+                if ps and ps.lower() not in {x.lower() for x in loc_parts}:
+                    if not any(ps.lower() in x.lower() for x in loc_parts):
+                        loc_parts.append(ps)
+            loc_combo = ", ".join(loc_parts).strip()
             query_batches = [SearchDiscoveryAgent.build_linkedin_queries(linkedin_type, job_title, niche, loc_combo)]
         else:
             query_batches = LocalizationEngine.generate_query_batches(country, city_override, niche, batch_size=3)
@@ -3335,7 +3351,23 @@ async def _run_scrape_job(
         # Prepare fallback sources
         niche_synonyms = _get_niche_synonyms(niche)
         synonym_idx = 0
-        adjacent_cities = _get_adjacent_regions(city_override, country)
+        if mode == "bluebook":
+            _us_state_cities = {
+                "texas": ["Houston", "Dallas", "Austin", "San Antonio", "Fort Worth"],
+                "florida": ["Miami", "Tampa", "Orlando", "Jacksonville", "Fort Lauderdale"],
+                "california": ["Los Angeles", "San Francisco", "San Diego", "San Jose", "Sacramento"],
+                "new york": ["New York", "Buffalo", "Rochester", "Albany", "Syracuse"],
+                "illinois": ["Chicago", "Aurora", "Naperville", "Rockford"],
+                "georgia": ["Atlanta", "Savannah", "Augusta", "Marietta"],
+                "arizona": ["Phoenix", "Tucson", "Mesa", "Scottsdale"],
+                "ohio": ["Columbus", "Cleveland", "Cincinnati", "Toledo"],
+                "pennsylvania": ["Philadelphia", "Pittsburgh", "Allentown", "Harrisburg"],
+                "north carolina": ["Charlotte", "Raleigh", "Durham", "Greensboro"],
+            }
+            st_cities = list(_us_state_cities.get(state_str.lower(), ["Houston", "Dallas", "Miami", "Chicago", "Atlanta", "Phoenix", "Los Angeles"]))
+            adjacent_cities = [c for c in st_cities if c.lower() != city_override.lower()]
+        else:
+            adjacent_cities = _get_adjacent_regions(city_override or "Austin", country)
         adj_idx = 0
 
         async def _scrape_candidate(url: str):
@@ -3375,7 +3407,11 @@ async def _run_scrape_job(
 
             known_meta = None
             if hasattr(discovery_agent, "discovered_metadata"):
-                known_meta = discovery_agent.discovered_metadata.get(clean_url) or discovery_agent.discovered_metadata.get(domain_part)
+                known_meta = (
+                    discovery_agent.discovered_metadata.get(clean_url.lower().rstrip("/"))
+                    or discovery_agent.discovered_metadata.get(clean_url)
+                    or discovery_agent.discovered_metadata.get(domain_part)
+                )
             async with crawl_sem:
                 if _cancelled() or len(verified_leads) >= limit:
                     return
@@ -3461,6 +3497,9 @@ async def _run_scrape_job(
                     contact_lead.website_url = lead_site_url
                     lead_phones = getattr(contact_lead, "phone_numbers", None) or []
                     lead_phone = (lead_phones[0] if lead_phones else "").strip() or "N/A"
+                    eff_city_save = (getattr(contact_lead, "target_city", None) or city_override or "").strip()
+                    if eff_city_save.lower() == country.lower():
+                        eff_city_save = ""
 
                     pres = await asyncio.to_thread(
                         orchestrator.process_and_preserve_lead,
@@ -3499,7 +3538,7 @@ async def _run_scrape_job(
                             tech_stack=pres.get("tech_stack"),
                             operator_id=op_id,
                             owner_username=owner,
-                            city=city_override,
+                            city=eff_city_save,
                             tenant_id=t_id,
                             workspace_mode=mode,
                             website_url=lead_site_url,
@@ -3610,8 +3649,8 @@ async def _run_scrape_job(
             if next_queries:
                 queries_run += len(next_queries)
                 remaining_quota = max(1, limit - len(verified_leads))
-                # Pass full remaining lead quota per wave (FIX-SCRAPE40: no 35 cap, supports 1-100)
-                wave_lead_target = remaining_quota
+                # Fetch bounded wave sizes per pass so exact limits (1-100) stop cleanly without wasting Serper calls
+                wave_lead_target = min(max(remaining_quota * 2, 10), 25)
                 logger.info(f"[HUNT:{job_id}] Discovering [{mode}] with queries: {next_queries[:2]} (wave lead target {wave_lead_target})")
                 print(f"[HUNT:{job_id}] 🔍 DISCOVERY [{mode}] queries_run={queries_run} wave_target={wave_lead_target} sample={str(next_queries[0])[:80]}", flush=True)
                 try:
@@ -3640,12 +3679,15 @@ async def _run_scrape_job(
                             job_title=job_title,
                         )
                 except (MissingSerperApiKeyError, SerperAPIError) as serper_err:
-                    err_msg = str(serper_err)
+                    err_msg = str(serper_err).strip() or repr(serper_err)
                     logger.error(f"[HUNT:{job_id}] Serper API discovery error: {err_msg}")
                     print(f"[HUNT:{job_id}] ❌ SERPER ERROR: {err_msg}", flush=True)
+                    if verified_leads:
+                        # Preserve already verified leads instead of wiping the run into ERROR
+                        break
                     err_result = {
                         "status": "ERROR",
-                        "target": {"country": country, "niche": niche, "city": city_override, "region": region},
+                        "target": {"country": country, "niche": niche, "city": city_override, "region": region, "workspace_mode": mode},
                         "scraped_count": len(scraped_leads_summary),
                         "verified_count": len(verified_leads),
                         "leads_preserved_count": len(verified_leads),

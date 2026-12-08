@@ -728,6 +728,130 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
         self.assertGreaterEqual(len(li_urls), 30)
         self.assertTrue(all("linkedin.com" in u for u in li_urls))
 
+    def test_05_bluebook_403_recovery_serper_retries_linkedin_accuracy_and_phone_dedup(self):
+        import asyncio
+        import httpx
+        from core.agents.scraper_agent import SearchDiscoveryAgent, SerperAPIError, _dedupe_phones
+        from core.models import Lead, ScrapedEmail, EmailTier
+
+        # 1. Phone deduplication by trailing digits
+        self.assertEqual(
+            _dedupe_phones(["(713) 555-0142", "713-555-0142", "+1 713.555.0142", "(214) 555-0199"]),
+            ["(713) 555-0142", "(214) 555-0199"],
+        )
+
+        # 2. Expanded LinkedIn query builder supports custom targets & clean Bluebook fallback without city
+        bb_qs = SearchDiscoveryAgent.build_bluebook_queries("Electrical", "", "Texas")
+        self.assertTrue(any("thebluebook.com Electrical Texas" in q for q in bb_qs))
+        li_exec = SearchDiscoveryAgent.build_linkedin_queries("executives", "", "Construction", "Texas, United States")
+        self.assertTrue(any("site:linkedin.com/in" in q and "CEO" in q for q in li_exec))
+        li_cust = SearchDiscoveryAgent.build_linkedin_queries("Structural Engineers", "", "Construction", "Texas")
+        self.assertTrue(any("Structural Engineers" in q for q in li_cust))
+
+        # 3. Serper retry + non-blank ReadTimeout error + HTTP 400 num=20->10 fallback
+        agent = SearchDiscoveryAgent(timeout_seconds=12.0)
+        call_count = {"n": 0}
+
+        class _FakeResp:
+            def __init__(self, code, data, text=""):
+                self.status_code = code
+                self._data = data
+                self.text = text
+
+            def json(self):
+                return self._data
+
+        class _FakeClient:
+            def __init__(self, mode):
+                self.mode = mode
+
+            async def post(self, url, json=None, headers=None, timeout=None):
+                call_count["n"] += 1
+                if self.mode == "retry_400" and json.get("num", 10) > 10:
+                    return _FakeResp(400, {}, "Max num is 10")
+                if self.mode == "retry_ok":
+                    if call_count["n"] == 1:
+                        raise httpx.ReadTimeout("")
+                    return _FakeResp(200, {"organic": [{"link": "https://www.thebluebook.com/iProView/1", "title": "Apex Electric | The Blue Book", "snippet": ""}]})
+                if self.mode == "always_timeout":
+                    raise httpx.ReadTimeout("")
+                return _FakeResp(200, {"organic": [{"link": "https://acme.com", "title": "Acme", "snippet": ""}]})
+
+        async def _run_serper_resilience():
+            with patch.object(agent, "check_api_key", return_value="k"), \
+                 patch("asyncio.sleep", return_value=None):
+                items_ok = await agent.query_serper_search("site:thebluebook.com Electrical Texas", "United States", 1, _FakeClient("retry_ok"))
+                self.assertEqual(len(items_ok), 1)
+
+                items_400 = await agent.query_serper_search("site:thebluebook.com Electrical Texas", "United States", 1, _FakeClient("retry_400"), num=20)
+                self.assertEqual(len(items_400), 1)
+
+                err_caught = ""
+                try:
+                    await agent.query_serper_search("test query", "United States", 1, _FakeClient("always_timeout"))
+                except SerperAPIError as se:
+                    err_caught = str(se)
+                self.assertIn("ReadTimeout", err_caught)
+                self.assertFalse(err_caught.endswith(": "))
+
+        asyncio.run(_run_serper_resilience())
+
+        # 4. Bluebook 403 recovery + LinkedIn canonical URL + clean non-duplicated location
+        from core.agents.scraper_agent import PriorityEmailFinder
+        scraper = DeepScraperAgent()
+        ranked_mock = PriorityEmailFinder.rank_emails(["estimating@apexelectric.com"], page_source="https://apexelectric.com")
+        fake_site_lead = Lead(
+            company_name="Apex Electric",
+            domain="apexelectric.com",
+            website_url="https://apexelectric.com",
+            target_country="United States",
+            target_city="Houston",
+            industry_niche="Electrical",
+            primary_email="estimating@apexelectric.com",
+            primary_email_tier=EmailTier.TIER_1_ESTIMATING,
+            priority_score=95,
+            all_emails=ranked_mock,
+            phone_numbers=["(713) 555-0142", "713-555-0142"],
+        )
+
+        async def _fake_bb_search(query, country, page, client, num=20, is_cancelled=None):
+            if "apex electric" in query.lower():
+                return [{"link": "https://apexelectric.com", "title": "Apex Electric Official", "snippet": "info@apexelectric.com"}]
+            return []
+
+        async def _run_modes():
+            with patch.object(agent, "query_serper_search", side_effect=_fake_bb_search), \
+                 patch.object(scraper, "scrape_url", side_effect=lambda *args, **kwargs: fake_site_lead.model_copy(deep=True)):
+                bb_lead = await scraper._scrape_bluebook_candidate(
+                    url="https://www.thebluebook.com/iProView/12345",
+                    discovery_agent=agent,
+                    country="United States",
+                    city="Houston",
+                    niche="Electrical",
+                    known_metadata={"title": "Apex Electric - The Blue Book", "phone": "713.555.0142", "snippet": ""},
+                )
+                li_lead = await scraper._scrape_linkedin_candidate(
+                    url="https://uk.linkedin.com/company/apex-electric/about?trk=foo",
+                    discovery_agent=agent,
+                    country="United States",
+                    city="United States",
+                    niche="Electrical",
+                    known_metadata={"title": "Apex Electric | LinkedIn", "phone": "(713) 555-0142", "snippet": "Call 713-555-0142"},
+                )
+                return bb_lead, li_lead
+
+        bb_lead, li_lead = asyncio.run(_run_modes())
+        self.assertIsNotNone(bb_lead)
+        self.assertEqual(bb_lead.workspace_mode, "bluebook")
+        self.assertEqual(bb_lead.phone_numbers, ["713.555.0142"])
+        self.assertEqual(bb_lead.primary_email, "estimating@apexelectric.com")
+        self.assertIsNotNone(li_lead)
+        self.assertEqual(li_lead.workspace_mode, "linkedin")
+        self.assertEqual(li_lead.website_url, "https://www.linkedin.com/company/apex-electric")
+        self.assertEqual(li_lead.target_country, "United States")
+        self.assertEqual(li_lead.target_city, "")
+        self.assertEqual(li_lead.phone_numbers, ["(713) 555-0142"])
+
 
 if __name__ == "__main__":
     unittest.main()
