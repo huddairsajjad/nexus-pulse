@@ -80,6 +80,17 @@ def verify_mx_record(domain: str, timeout: int = 5) -> Dict[str, Any]:
             "deliverable": False, "error": f"NXDOMAIN: {domain}"
         }
     except dns.resolver.NoAnswer:
+        # RFC 5321 fallback: domain without explicit MX may accept mail via A record
+        try:
+            a_records = dns.resolver.resolve(domain, "A", lifetime=float(timeout))
+            if a_records:
+                logger.info(f"[MX] No MX for '{domain}', but active A record exists — deliverable=True")
+                return {
+                    "has_mx": True, "mx_host": domain, "smtp_banner": "",
+                    "deliverable": True, "error": ""
+                }
+        except Exception:
+            pass
         logger.info(f"[MX] No MX answer for '{domain}' — not deliverable")
         return {
             "has_mx": False, "mx_host": "", "smtp_banner": "",

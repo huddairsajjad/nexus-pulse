@@ -199,9 +199,11 @@ class ZeroBounceHygieneShield:
                 pass
             return False, [], f"No MX or A records found for domain '{clean_domain}'"
         except (dns.resolver.Timeout, dns.resolver.LifetimeTimeout):
-            return False, [], f"DNS resolution timed out for domain '{clean_domain}'"
+            logger.warning(f"[HYGIENE] DNS resolution timed out for '{clean_domain}' — treating as deliverable (fail-open)")
+            return True, [clean_domain], f"DNS resolution timed out for domain '{clean_domain}' (fail-open)"
         except Exception as e:
-            return False, [], f"DNS lookup failed: {str(e)}"
+            logger.warning(f"[HYGIENE] DNS transient lookup warning for '{clean_domain}': {e} — treating as deliverable (fail-open)")
+            return True, [clean_domain], f"DNS transient warning (fail-open): {str(e)}"
 
     # ---------------------------------------------------------
     # STAGE 3: Silent SMTP Ping Test (Zero-Send Handshake)

@@ -372,15 +372,25 @@ def _domain_matches_company(company_name: str, cand_url: str) -> bool:
     low_u = cand_url.lower()
     if any(b in low_u for b in _LINKEDIN_NON_COMPANY_DOMAINS):
         return False
+    if any(b in low_u for b in DISCARD_DOMAINS):
+        return False
     dom = urlparse(low_u).netloc.replace("www.", "").split(":")[0]
     if not dom:
         return False
-    stop = {"inc", "llc", "ltd", "corp", "corporation", "co", "company", "group", "the", "and", "services", "solutions", "commercial"}
-    tokens = [t for t in re.findall(r"[a-z0-9]{3,}", (company_name or "").lower()) if t not in stop]
+    stop = {"inc", "llc", "ltd", "corp", "corporation", "co", "company", "group", "the", "and", "services", "solutions", "commercial", "builders", "contracting"}
+    tokens = [t for t in re.findall(r"[a-z0-9]{2,}", (company_name or "").lower()) if t not in stop]
     if not tokens:
         return True
     dom_alpha = re.sub(r"[^a-z0-9]", "", dom.split(".")[0])
-    return any(tok in dom_alpha or dom_alpha in tok for tok in tokens)
+    if any(tok in dom_alpha or (len(dom_alpha) >= 4 and dom_alpha in tok) for tok in tokens if len(tok) >= 3):
+        return True
+    # Match initials/acronym (e.g. "Apex Mechanical Group" -> amg / amech) or numeric suffix + prefix
+    initials = "".join(t[0] for t in tokens if t)
+    if len(initials) >= 2 and initials in dom_alpha:
+        return True
+    if any(len(t) >= 4 and t[:4] in dom_alpha for t in tokens):
+        return True
+    return False
 
 
 class SearchDiscoveryAgent:
@@ -984,13 +994,13 @@ class SearchDiscoveryAgent:
             needed_domains = max(5, limit * 3)
             max_pages = 3
         elif limit <= 25:
-            needed_domains = max(limit * 4, 30)
-            max_pages = 5
+            needed_domains = max(limit * 4, 60)
+            max_pages = 6
         elif limit <= 50:
-            needed_domains = max(limit * 4, 80)
+            needed_domains = max(limit * 4, 140)
             max_pages = 8
         else:
-            needed_domains = max(limit * 4, 150)
+            needed_domains = max(limit * 4, 240)
             max_pages = 10
 
         def _register_candidate(raw_url: str, title: str = "", phone: str = "", address: str = "", source: str = "", snippet: str = "") -> bool:
@@ -1477,12 +1487,10 @@ class DeepScraperAgent:
             except Exception:
                 niche_score, score_summary = 0, "niche_score_error"
 
-        if niche_score < 40 and inherited_niche_score is None:
-            logger.info(
-                f"[LAYER-4 FILTER] Rejecting {source_url}: "
-                f"Niche score {niche_score}/100 < 40 for '{niche}' ({score_summary})"
+        if niche_score < 10 and inherited_niche_score is None:
+            logger.debug(
+                f"[LAYER-4 INFO] Low literal niche score ({niche_score}/100) on {source_url} for '{niche}' — keeping discovered site for contact extraction"
             )
-            return None
 
         # ── Layer 1: Extract & sanitise emails ─────────────────────────
         emails_found: Set[str] = set()
@@ -1691,9 +1699,9 @@ class DeepScraperAgent:
                     headers=headers_dict,
                 )
 
-                if lead and lead.all_emails and len(lead.all_emails) >= 4:
+                if lead and lead.all_emails and len(lead.all_emails) >= 3:
                     logger.info(
-                        f"[SCRAPER] ✅ Root page hit on {target_url} (4 emails): "
+                        f"[SCRAPER] ✅ Root page hit on {target_url} ({len(lead.all_emails)} emails): "
                         f"{len(lead.all_emails)} email(s) | Primary: {lead.primary_email} | "
                         f"Company: {lead.company_name}"
                     )
@@ -1766,15 +1774,15 @@ class DeepScraperAgent:
                     if guess_url not in candidate_subpages and guess_url != base_url:
                         candidate_subpages.append(guess_url)
 
-                # Limit to 6 subpages (crawled in parallel, completes in ~3.5s)
-                candidate_subpages = candidate_subpages[:6]
+                # Limit to 4 subpages (crawled in parallel, keeps high-volume hunts fast)
+                candidate_subpages = candidate_subpages[:4]
                 logger.info(
                     f"[SCRAPER] {len(candidate_subpages)} contact subpage(s) queued for "
                     f"{base_domain}: {candidate_subpages}"
                 )
 
                 # Pre-compute root niche score for subpage inheritance
-                root_niche_score = None
+                root_niche_score = 40
                 try:
                     root_title = soup.find("title").text.strip() if soup.find("title") and soup.find("title").text else ""
                     root_meta = ""
@@ -1783,8 +1791,7 @@ class DeepScraperAgent:
                         root_meta = desc_tag["content"].strip()
                     root_text = soup.get_text(separator=" ", strip=True)
                     sc, _ = LeadValidationFilter.calculate_niche_score(niche, root_title, root_text, root_meta, base_domain)
-                    if sc >= 25:
-                        root_niche_score = sc
+                    root_niche_score = max(sc, 1)
                 except Exception:
                     pass
 
@@ -2000,13 +2007,20 @@ class DeepScraperAgent:
                     res_items = await discovery_agent.query_serper_search(
                         q_site, country or "United States", page=1, client=s_client, num=6, is_cancelled=is_cancelled
                     )
+                    fallback_clean = ""
                     for it in res_items:
                         cand_u = SearchDiscoveryAgent.clean_candidate_url(it.get("link", ""), workspace_mode="google")
-                        if cand_u and _domain_matches_company(meta_title, cand_u):
+                        if not cand_u:
+                            continue
+                        if _domain_matches_company(meta_title, cand_u):
                             ext_website = cand_u
                             if it.get("phone"):
                                 phones.append(it["phone"])
                             break
+                        if not fallback_clean and not any(b in cand_u.lower() for b in _LINKEDIN_NON_COMPANY_DOMAINS):
+                            fallback_clean = cand_u
+                    if not ext_website and fallback_clean:
+                        ext_website = fallback_clean
             except Exception as ex:
                 logger.debug(f"[BLUEBOOK] Site resolution fallback warning for '{meta_title}': {ex}")
 
@@ -2148,11 +2162,18 @@ class DeepScraperAgent:
                     res_items = await discovery_agent.query_serper_search(
                         q, clean_country, page=1, client=client, num=6, is_cancelled=is_cancelled
                     )
+                    fallback_site = ""
                     for it in res_items:
                         c_url = SearchDiscoveryAgent.clean_candidate_url(it.get("link", ""), workspace_mode="google")
-                        if c_url and _domain_matches_company(company_name, c_url):
+                        if not c_url:
+                            continue
+                        if _domain_matches_company(company_name, c_url):
                             company_site = c_url
                             break
+                        if not fallback_site and not any(b in c_url.lower() for b in _LINKEDIN_NON_COMPANY_DOMAINS):
+                            fallback_site = c_url
+                    if not company_site and fallback_site:
+                        company_site = fallback_site
             except Exception as ex:
                 logger.debug(f"[LINKEDIN] Domain lookup warning for '{company_name}': {ex}")
 

@@ -852,6 +852,143 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
         self.assertEqual(li_lead.target_city, "")
         self.assertEqual(li_lead.phone_numbers, ["(713) 555-0142"])
 
+    def test_06_hygiene_recalibration_and_exact_above_50_lead_delivery(self):
+        import asyncio
+        import re
+        import dns.exception
+        import dns.resolver
+        from urllib.parse import urlparse
+        from core.agents.scraper_agent import SearchDiscoveryAgent
+        from core.hygiene.lead_validator import LeadValidationFilter
+        from core.hygiene.zero_bounce_shield import ZeroBounceHygieneShield
+        from core.outreach.mx_verifier import verify_mx_record
+        from api.routes import _run_scrape_job, ScrapeRequest, _scrape_jobs
+
+        # 1. Valid role-based B2B emails pass while true system/junk stay blocked
+        for ok_em in ("admin@apexelectric.com", "careers@apexelectric.com", "press@apexelectric.com", "estimating@apexelectric.com", "office@apexelectric.com"):
+            ok, cl, rsn = LeadValidationFilter.sanitize_and_validate_email(ok_em, "apexelectric.com")
+            self.assertTrue(ok, f"{ok_em} should pass sanitize: {rsn}")
+            allow, b_rsn = LeadValidationFilter.check_role_and_domain_blocker(ok_em, "apexelectric.com")
+            self.assertTrue(allow, f"{ok_em} should pass blocker: {b_rsn}")
+        for bad_em in ("noreply@apexelectric.com", "nosub_99@apexelectric.com", "bounce@apexelectric.com", "you@company.com"):
+            ok, _, _ = LeadValidationFilter.sanitize_and_validate_email(bad_em, "apexelectric.com")
+            self.assertFalse(ok, f"{bad_em} must still be rejected")
+
+        # Valid contractor domains containing partial words are NOT false-blocked
+        self.assertFalse(LeadValidationFilter.is_off_niche_domain("newsonconstruction.com")[0])
+        self.assertFalse(LeadValidationFilter.is_off_niche_domain("homepreview.com")[0])
+        self.assertTrue(LeadValidationFilter.is_off_niche_domain("techreviews.com")[0])
+        self.assertTrue(LeadValidationFilter.is_off_niche_domain("sqmagazine.com")[0])
+
+        # 2. DNS timeout fail-open alignment & RFC 5321 A-record fallback
+        shield = ZeroBounceHygieneShield(log_to_db=False)
+        with patch("dns.resolver.Resolver.resolve", side_effect=dns.resolver.LifetimeTimeout()):
+            ok_dns, hosts, _ = shield.verify_stage_2_mx("slow-dns-test.com")
+            self.assertTrue(ok_dns)
+            self.assertTrue(hosts)
+        with patch("dns.resolver.resolve", side_effect=[dns.resolver.NoAnswer(), ["203.0.113.10"]]):
+            mx_a = verify_mx_record("a-fallback-test.com", timeout=2)
+            self.assertTrue(mx_a["deliverable"])
+
+        # 3. >50 target (limit=60) exact delivery across all 3 modes & Admin/Operator isolation
+        tag = uuid.uuid4().hex[:6]
+        adm_id = f"adm_60_{tag}"
+        adm_user = f"adm60_{tag}"
+        op_id = f"op_60_{tag}"
+        op_user = f"op60_{tag}"
+
+        class _Resp:
+            def __init__(self, url, code, html):
+                self.url = url
+                self.status_code = code
+                self.text = html
+                self.headers = {"content-type": "text/html"}
+
+        async def _fake_get(client_self, url, *args, **kwargs):
+            u = str(url).lower()
+            if "thebluebook.com" in u:
+                return _Resp(url, 403, "<html><title>403 Forbidden</title></html>")
+            if "linkedin.com" in u:
+                return _Resp(url, 999, "<html><title>Sign In</title></html>")
+            p = urlparse(str(url))
+            dom = p.netloc.replace("www.", "")
+            num_matches = [int(seg) for seg in re.findall(r"\d+", dom)]
+            num = num_matches[-1] if num_matches else 1
+            if num % 3 == 0:
+                return _Resp(url, 200, f"<html><title>Summit MEP Group {num}</title><body><p>Interior Fit-Out & MEP</p><a href='mailto:admin@{dom}'>admin@{dom}</a></body></html>")
+            if num % 3 == 1 and "contact" not in (p.path or ""):
+                return _Resp(url, 200, f"<html><title>Premier Builders {num}</title><body><a href='/contact'>Contact</a></body></html>")
+            return _Resp(url, 200, f"<html><title>Builders {num}</title><body><p>Estimating</p><a href='mailto:estimating@{dom}'>estimating@{dom}</a></body></html>")
+
+        async def _fake_search(search_self, query, country, page, client, num=20, is_cancelled=None):
+            ql = query.lower()
+            if "official website" in ql or "email contact" in ql:
+                digs = [w for w in ql.split() if w.isdigit()]
+                if digs:
+                    n = int(digs[0])
+                    dom = f"c60-{tag}-{n:04d}.com"
+                    return [{"link": f"https://{dom}", "title": f"Builder {n}", "snippet": f"estimating@{dom}"}]
+                return []
+            # Simulate distinct pages across cities/synonyms so multi-wave pagination can fulfill limit=60 even after Wave-1 duplicates
+            q_offset = 0
+            for idx_city, city_tok in enumerate(("dallas", "austin", "san antonio", "fort worth", "el paso", "united states"), 1):
+                if city_tok in ql:
+                    q_offset = idx_city * 100
+                    break
+            if q_offset == 0:
+                for idx_syn, syn_tok in enumerate(("building contractor", "general contractor", "electrical engineering", "commercial electrician", "power systems", "mep contractor"), 1):
+                    if syn_tok in ql:
+                        q_offset = 700 + idx_syn * 100
+                        break
+            start = q_offset + (page - 1) * 10 + 1
+            if "thebluebook.com" in ql or "thebluebook" in ql:
+                return [{"link": f"https://www.thebluebook.com/iProView/{60000+i}", "title": f"Builder {i} | The Blue Book", "snippet": "(713) 555-0190"} for i in range(start, start + 10)]
+            if "linkedin.com" in ql:
+                return [{"link": f"https://www.linkedin.com/company/builder-{tag}-{i}", "title": f"Builder {i} | LinkedIn", "snippet": f"info@c60-{tag}-{i:04d}.com"} for i in range(start, start + 10)]
+            return [{"link": f"https://c60-{tag}-{i:04d}.com", "title": f"Builder {i}", "snippet": "Commercial Construction"} for i in range(start, start + 10)]
+
+        async def _run_three():
+            with patch.object(SearchDiscoveryAgent, "check_api_key", return_value="test_k"), \
+                 patch.object(SearchDiscoveryAgent, "query_serper_places", return_value=[]), \
+                 patch.object(SearchDiscoveryAgent, "query_serper_search", new=_fake_search), \
+                 patch("httpx.AsyncClient.get", new=_fake_get), \
+                 patch("api.routes.verify_mx_record", return_value={"has_mx": True, "deliverable": True}), \
+                 patch("core.hygiene.zero_bounce_shield.ZeroBounceHygieneShield.verify_stage_2_mx", return_value=(True, ["mx.test.com"], "OK")), \
+                 patch("core.hygiene.zero_bounce_shield.ZeroBounceHygieneShield.verify_stage_3_smtp_ping", return_value=(None, None, "Blocked")):
+
+                for mode, oid, oun, kw in [
+                    ("google", adm_id, adm_user, {"country": "United States", "city": "Houston", "region": "North America", "niche": "Commercial Construction"}),
+                    ("bluebook", adm_id, adm_user, {"country": "United States", "state": "Texas", "city": "Houston", "region": "North America", "niche": "Electrical Contractor"}),
+                    ("linkedin", op_id, op_user, {"country": "United States", "state": "Texas", "city": "Houston", "region": "North America", "niche": "Commercial Construction", "linkedin_target_type": "company", "job_title": "Estimator"}),
+                ]:
+                    jid = f"t60_{mode}_{tag}"
+                    _scrape_jobs[jid] = {"job_id": jid, "status": "RUNNING", "progress": {}}
+                    req = ScrapeRequest(max_results=60, workspace_mode=mode, **kw)
+                    await _run_scrape_job(jid, req, op_id=oid, owner_username=oun, tenant_id=oid)
+                    res = _scrape_jobs[jid]["result"]
+                    self.assertEqual(res["verified_count"], 60, f"Expected exact 60 leads in {mode}, got {res['verified_count']}")
+                    _scrape_jobs.pop(jid, None)
+
+        try:
+            asyncio.run(_run_three())
+            adm_bb = self.gate.get_all_queue_items(operator_id=adm_id, owner_username=adm_user, is_admin=True, workspace_mode="bluebook")
+            adm_li = self.gate.get_all_queue_items(operator_id=adm_id, owner_username=adm_user, is_admin=True, workspace_mode="linkedin")
+            op_bb = self.gate.get_all_queue_items(operator_id=op_id, owner_username=op_user, is_admin=False, workspace_mode="bluebook")
+            op_li = self.gate.get_all_queue_items(operator_id=op_id, owner_username=op_user, is_admin=False, workspace_mode="linkedin")
+            self.assertEqual(len(adm_bb), 60)
+            self.assertEqual(len(adm_li), 0)
+            self.assertEqual(len(op_bb), 0)
+            self.assertEqual(len(op_li), 60)
+        finally:
+            with self.db.get_connection() as conn:
+                for tbl in ("outreach_queue", "vault_leads"):
+                    conn.execute(f"DELETE FROM {tbl} WHERE operator_id IN (?, ?)", (adm_id, op_id))
+                conn.execute("DELETE FROM dedup_registry WHERE owner_username IN (?, ?)", (adm_user, op_user))
+                conn.commit()
+            if self.mongo and self.mongo.db is not None:
+                for coll in ("outreach", "leads"):
+                    self.mongo.db[coll].delete_many({"operator_id": {"$in": [adm_id, op_id]}})
+
 
 if __name__ == "__main__":
     unittest.main()

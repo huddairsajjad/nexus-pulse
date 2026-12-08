@@ -249,6 +249,128 @@ if (typeof document !== "undefined") {
 const { useState, useEffect, useRef, useMemo } = React;
 const API_BASE = window.location.origin;
 
+function SuggestionInput({
+  value,
+  onChange,
+  options = [],
+  placeholder = "",
+  required = false,
+  disabled = false,
+  ariaLabel = "",
+  clearTitle = "Clear",
+  listId = ""
+}) {
+  const [isOpen, setIsOpen] = useState(false);
+  const [filterMode, setFilterMode] = useState(false);
+  const containerRef = useRef(null);
+
+  useEffect(() => {
+    const handleOutside = (ev) => {
+      if (containerRef.current && !containerRef.current.contains(ev.target)) {
+        setIsOpen(false);
+        setFilterMode(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutside);
+    return () => document.removeEventListener("mousedown", handleOutside);
+  }, []);
+
+  const cleanVal = String(value || "").trim().toLowerCase();
+  const filteredOptions = useMemo(() => {
+    if (!options || options.length === 0) return [];
+    if (!filterMode || !cleanVal) return options;
+    const exactMatch = options.some(o => String(o).trim().toLowerCase() === cleanVal);
+    if (exactMatch) return options;
+    const starts = [];
+    const contains = [];
+    for (const opt of options) {
+      const low = String(opt).toLowerCase();
+      if (low.startsWith(cleanVal)) starts.push(opt);
+      else if (low.includes(cleanVal)) contains.push(opt);
+    }
+    const merged = [...starts, ...contains];
+    return merged.length > 0 ? merged : options;
+  }, [options, filterMode, cleanVal]);
+
+  return (
+    <div ref={containerRef} className="np-suggestion-wrap">
+      <div className="relative flex items-center">
+        <input
+          type="text"
+          list={listId || undefined}
+          value={value}
+          onFocus={() => { if (!disabled) { setIsOpen(true); setFilterMode(false); } }}
+          onClick={() => { if (!disabled) { setIsOpen(true); } }}
+          onChange={(e) => {
+            onChange(e.target.value);
+            setFilterMode(true);
+            setIsOpen(true);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") { setIsOpen(false); setFilterMode(false); }
+            else if (e.key === "ArrowDown" && !isOpen) { setIsOpen(true); setFilterMode(false); }
+          }}
+          placeholder={placeholder}
+          className={`np-input text-xs w-full ${value ? "pr-12" : "pr-7"}`}
+          required={required}
+          disabled={disabled}
+          aria-label={ariaLabel}
+          autoComplete="off"
+        />
+        {value && !disabled && (
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => { onChange(""); setFilterMode(false); setIsOpen(true); }}
+            className="absolute right-6 text-theme-muted hover:text-theme-primary text-xs px-1"
+            title={clearTitle}
+            aria-label={clearTitle}
+          >
+            ✕
+          </button>
+        )}
+        {!disabled && (
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => { setIsOpen(prev => !prev); setFilterMode(false); }}
+            className="absolute right-1.5 text-theme-muted hover:text-theme-primary text-[10px] px-1"
+            title="Show suggestions"
+            aria-label="Toggle suggestions"
+          >
+            ▾
+          </button>
+        )}
+      </div>
+      {isOpen && !disabled && filteredOptions.length > 0 && (
+        <div className="np-suggestion-dropdown" role="listbox">
+          {filteredOptions.map((opt) => {
+            const active = String(opt).trim().toLowerCase() === cleanVal;
+            return (
+              <button
+                key={opt}
+                type="button"
+                role="option"
+                aria-selected={active}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  onChange(opt);
+                  setIsOpen(false);
+                  setFilterMode(false);
+                }}
+                className={`np-suggestion-item ${active ? "active" : ""}`}
+              >
+                <span>{opt}</span>
+                {active && <span className="text-[10px] opacity-80">✓</span>}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // -----------------------------------------------------------------------------
 // UNIQUE CRYPTOGRAPHIC PER-LAPTOP DEVICE LOCK & DELIVERABILITY HELPERS
 // -----------------------------------------------------------------------------
@@ -6532,81 +6654,77 @@ function doPost(e) {
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
                         <label className="np-label">1. US State</label>
-                        <div className="relative flex items-center">
-                          <input
-                            type="text"
-                            list="np-us-states"
-                            value={huntStateUS}
-                            onChange={(e) => setHuntStateUS(e.target.value)}
-                            placeholder="Type or select US State..."
-                            className="np-input text-xs pr-7 w-full"
-                            disabled={isHunting}
-                            required
-                          />
-                          {huntStateUS && !isHunting && (
-                            <button
-                              type="button"
-                              onClick={() => setHuntStateUS("")}
-                              className="absolute right-2 text-theme-muted hover:text-theme-primary text-xs px-1"
-                              title="Clear State"
-                              aria-label="Clear US State"
-                            >
-                              ✕
-                            </button>
-                          )}
-                        </div>
+                        <SuggestionInput
+                          value={huntStateUS}
+                          onChange={setHuntStateUS}
+                          listId="np-us-states"
+                          clearTitle="Clear US State"
+                          ariaLabel="US State"
+                          placeholder="Type or select US State..."
+                          required
+                          disabled={isHunting}
+                          options={[
+                            "Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado", "Connecticut",
+                            "Delaware", "Florida", "Georgia", "Hawaii", "Idaho", "Illinois", "Indiana", "Iowa",
+                            "Kansas", "Kentucky", "Louisiana", "Maine", "Maryland", "Massachusetts", "Michigan",
+                            "Minnesota", "Mississippi", "Missouri", "Montana", "Nebraska", "Nevada", "New Hampshire",
+                            "New Jersey", "New Mexico", "New York", "North Carolina", "North Dakota", "Ohio",
+                            "Oklahoma", "Oregon", "Pennsylvania", "Rhode Island", "South Carolina", "South Dakota",
+                            "Tennessee", "Texas", "Utah", "Vermont", "Virginia", "Washington", "West Virginia",
+                            "Wisconsin", "Wyoming"
+                          ]}
+                        />
                       </div>
                       <div>
                         <label className="np-label">2. US City <span className="text-[10px] text-theme-muted font-normal">(Optional)</span></label>
-                        <div className="relative flex items-center">
-                          <input
-                            type="text"
-                            list="np-bb-cities"
-                            value={huntBluebookCity}
-                            onChange={(e) => setHuntBluebookCity(e.target.value)}
-                            placeholder="Type city or leave blank for statewide"
-                            className="np-input text-xs pr-7 w-full"
-                            disabled={isHunting}
-                          />
-                          {huntBluebookCity && !isHunting && (
-                            <button
-                              type="button"
-                              onClick={() => setHuntBluebookCity("")}
-                              className="absolute right-2 text-theme-muted hover:text-theme-primary text-xs px-1"
-                              title="Clear City"
-                              aria-label="Clear US City"
-                            >
-                              ✕
-                            </button>
-                          )}
-                        </div>
+                        <SuggestionInput
+                          value={huntBluebookCity}
+                          onChange={setHuntBluebookCity}
+                          listId="np-bb-cities"
+                          clearTitle="Clear US City"
+                          ariaLabel="US City"
+                          placeholder="Type city or leave blank for statewide"
+                          disabled={isHunting}
+                          options={(() => {
+                            const stateCityMap = {
+                              texas: ["Houston", "Dallas", "Austin", "San Antonio", "Fort Worth", "El Paso"],
+                              florida: ["Miami", "Tampa", "Orlando", "Jacksonville", "Fort Lauderdale"],
+                              california: ["Los Angeles", "San Francisco", "San Diego", "San Jose", "Sacramento"],
+                              "new york": ["New York", "Buffalo", "Rochester", "Albany", "Syracuse"],
+                              illinois: ["Chicago", "Aurora", "Naperville", "Rockford"],
+                              georgia: ["Atlanta", "Savannah", "Augusta", "Marietta"],
+                              arizona: ["Phoenix", "Tucson", "Mesa", "Scottsdale"],
+                              ohio: ["Columbus", "Cleveland", "Cincinnati", "Toledo"],
+                              pennsylvania: ["Philadelphia", "Pittsburgh", "Allentown", "Harrisburg"],
+                              "north carolina": ["Charlotte", "Raleigh", "Durham", "Greensboro"],
+                              colorado: ["Denver", "Colorado Springs", "Aurora", "Fort Collins"],
+                              washington: ["Seattle", "Tacoma", "Bellevue", "Spokane"]
+                            };
+                            const base = stateCityMap[(huntStateUS || "").trim().toLowerCase()] || [];
+                            const defaults = ["Houston", "Dallas", "Austin", "Miami", "Atlanta", "Chicago", "Phoenix", "Los Angeles", "New York", "Denver", "Seattle", "Charlotte"];
+                            return Array.from(new Set([...base, ...defaults]));
+                          })()}
+                        />
                       </div>
                     </div>
                     <div>
                       <label className="np-label">3. Construction Trade / Niche</label>
-                      <div className="relative flex items-center">
-                        <input
-                          type="text"
-                          list="np-bb-niches"
-                          value={huntNiche}
-                          onChange={(e) => setHuntNiche(e.target.value)}
-                          placeholder="Type any trade or pick a suggestion..."
-                          className="np-input text-xs pr-7 w-full"
-                          required
-                          disabled={isHunting}
-                        />
-                        {huntNiche && !isHunting && (
-                          <button
-                            type="button"
-                            onClick={() => setHuntNiche("")}
-                            className="absolute right-2 text-theme-muted hover:text-theme-primary text-xs px-1"
-                            title="Clear Trade"
-                            aria-label="Clear Construction Trade"
-                          >
-                            ✕
-                          </button>
-                        )}
-                      </div>
+                      <SuggestionInput
+                        value={huntNiche}
+                        onChange={setHuntNiche}
+                        listId="np-bb-niches"
+                        clearTitle="Clear Construction Trade"
+                        ariaLabel="Construction Trade"
+                        placeholder="Type any trade or pick a suggestion..."
+                        required
+                        disabled={isHunting}
+                        options={[
+                          "Commercial Construction", "Electrical Contractor", "Commercial HVAC",
+                          "Plumbing & Mechanical", "General Contractor", "Roofing & Waterproofing",
+                          "Structural Steel", "Concrete & Masonry", "Excavation & Grading",
+                          "Commercial Estimating", "Fire Protection", "Drywall & Acoustical"
+                        ]}
+                      />
                     </div>
                   </div>
                 ) : huntSelectedSource === "linkedin" ? (
@@ -6682,82 +6800,60 @@ function doPost(e) {
 
                     <div>
                       <label className="np-label">2. Job Title / Role <span className="text-[10px] text-theme-muted font-normal">(Auto-suggested or Custom)</span></label>
-                      <div className="relative flex items-center">
-                        <input
-                          type="text"
-                          list="np-li-roles"
-                          value={huntJobTitle}
-                          onChange={(e) => setHuntJobTitle(e.target.value)}
-                          placeholder="Type or choose role (e.g. Estimator, Project Manager, CEO)"
-                          className="np-input text-xs pr-7 w-full"
-                          disabled={isHunting}
-                        />
-                        {huntJobTitle && !isHunting && (
-                          <button
-                            type="button"
-                            onClick={() => setHuntJobTitle("")}
-                            className="absolute right-2 text-theme-muted hover:text-theme-primary text-xs px-1"
-                            title="Clear Job Title"
-                            aria-label="Clear Job Title"
-                          >
-                            ✕
-                          </button>
-                        )}
-                      </div>
+                      <SuggestionInput
+                        value={huntJobTitle}
+                        onChange={setHuntJobTitle}
+                        listId="np-li-roles"
+                        clearTitle="Clear Job Title"
+                        ariaLabel="Job Title / Role"
+                        placeholder="Type or choose role (e.g. Estimator, Project Manager, CEO)"
+                        disabled={isHunting}
+                        options={[
+                          "Estimator", "Chief Estimator", "Project Manager", "Senior Project Manager",
+                          "VP Construction", "Director of Operations", "Founder", "CEO",
+                          "Preconstruction Director", "Procurement Manager", "Business Development Manager",
+                          "Talent Acquisition Manager"
+                        ]}
+                      />
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
                         <label className="np-label">3. Industry / Keyword</label>
-                        <div className="relative flex items-center">
-                          <input
-                            type="text"
-                            list="np-li-industries"
-                            value={huntNiche}
-                            onChange={(e) => setHuntNiche(e.target.value)}
-                            placeholder="Type or choose industry..."
-                            className="np-input text-xs pr-7 w-full"
-                            required
-                            disabled={isHunting}
-                          />
-                          {huntNiche && !isHunting && (
-                            <button
-                              type="button"
-                              onClick={() => setHuntNiche("")}
-                              className="absolute right-2 text-theme-muted hover:text-theme-primary text-xs px-1"
-                              title="Clear Industry"
-                              aria-label="Clear Industry"
-                            >
-                              ✕
-                            </button>
-                          )}
-                        </div>
+                        <SuggestionInput
+                          value={huntNiche}
+                          onChange={setHuntNiche}
+                          listId="np-li-industries"
+                          clearTitle="Clear Industry"
+                          ariaLabel="Industry / Keyword"
+                          placeholder="Type or choose industry..."
+                          required
+                          disabled={isHunting}
+                          options={[
+                            "Commercial Construction", "General Contracting", "Electrical & MEP",
+                            "Civil Infrastructure", "Real Estate Development", "Commercial HVAC",
+                            "Architecture & Engineering", "B2B SaaS", "Oil & Gas", "Logistics & Supply Chain"
+                          ]}
+                        />
                       </div>
                       <div>
                         <label className="np-label">4. Location</label>
-                        <div className="relative flex items-center">
-                          <input
-                            type="text"
-                            list="np-li-locations"
-                            value={huntLocation}
-                            onChange={(e) => setHuntLocation(e.target.value)}
-                            placeholder="Type or choose location..."
-                            className="np-input text-xs pr-7 w-full"
-                            disabled={isHunting}
-                            required
-                          />
-                          {huntLocation && !isHunting && (
-                            <button
-                              type="button"
-                              onClick={() => setHuntLocation("")}
-                              className="absolute right-2 text-theme-muted hover:text-theme-primary text-xs px-1"
-                              title="Clear Location"
-                              aria-label="Clear Location"
-                            >
-                              ✕
-                            </button>
-                          )}
-                        </div>
+                        <SuggestionInput
+                          value={huntLocation}
+                          onChange={setHuntLocation}
+                          listId="np-li-locations"
+                          clearTitle="Clear Location"
+                          ariaLabel="LinkedIn Location"
+                          placeholder="Type or choose location..."
+                          required
+                          disabled={isHunting}
+                          options={[
+                            "United States", "Texas, United States", "Florida, United States",
+                            "California, United States", "New York, United States", "Illinois, United States",
+                            "United Kingdom", "London, United Kingdom", "Canada", "Toronto, Canada",
+                            "United Arab Emirates", "Dubai, UAE", "Germany", "Australia"
+                          ]}
+                        />
                       </div>
                     </div>
                   </div>

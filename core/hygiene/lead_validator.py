@@ -24,11 +24,12 @@ TRUNCATED_LOCAL_PARTS = {
     "nquiries", "nquiry", "billing", "eneral", "ommercial", "rocurement"
 }
 
-# Layer 2: Invalid / system / role-based prefixes to auto-reject
+# Layer 2: Strictly automated/dead-end/system prefixes to auto-reject (do NOT reject valid B2B contacts like admin@, careers@, press@, office@, info@, sales@)
 INVALID_SYSTEM_PREFIXES = (
     "nosub_", "nosub", "no-reply", "noreply", "bounce",
-    "careers", "press", "investorrelations", "admin", "encompassadmin",
-    "bug-reporting", "sentry", "donotreply", "do-not-reply", "mailer-daemon"
+    "encompassadmin", "bug-reporting", "sentry",
+    "donotreply", "do-not-reply", "mailer-daemon",
+    "postmaster", "hostmaster", "abuse"
 )
 ROLE_BASED_PREFIXES = INVALID_SYSTEM_PREFIXES
 
@@ -50,10 +51,14 @@ DUMMY_PLACEHOLDER_DOMAINS = {
 
 # Off-niche domain keywords — media, magazine, directory, blog sources never valid B2B leads
 OFF_NICHE_DOMAIN_PATTERNS = (
-    "magazine", "mag.", ".magazine", "news", "journal", "press.",
-    "blog", "blogs.", "media.", ".media", "directory", "listings",
-    "review", "reviews.", "forum", "forums.", "classifieds",
-    "advertise", "advertising", "ads.", "sqmagazine", "fashionmagazine",
+    "magazine", "sqmagazine", "fashionmagazine",
+    "directory", "listings", "classifieds",
+    "advertise", "advertising",
+)
+_OFF_NICHE_TOKEN_RE = re.compile(
+    r'(?:^|[-.])(?:mag|news|journal|press|blog|blogs|media|forum|forums|ads|reviews?)(?:[-.]|$)'
+    r'|(?:blogs?|forums?|reviews?)(?=[.-]|$)',
+    re.IGNORECASE,
 )
 
 # Layer 2: Suffixes and system / tracker / junk domains
@@ -190,6 +195,10 @@ class LeadValidationFilter:
         for pat in OFF_NICHE_DOMAIN_PATTERNS:
             if pat in clean:
                 return True, f"Filtered off-niche media/magazine/directory/blog domain pattern: '{pat}' in '{clean}'"
+        sld = clean.rsplit(".", 1)[0] if "." in clean else clean
+        m_tok = _OFF_NICHE_TOKEN_RE.search(clean)
+        if m_tok and not sld.endswith("preview"):
+            return True, f"Filtered off-niche media/magazine/directory/blog token: '{m_tok.group(0)}' in '{clean}'"
         return False, "Domain is valid niche target"
 
     @classmethod
@@ -244,7 +253,11 @@ class LeadValidationFilter:
 
         # 4. Check for invalid or system prefixes (nosub_, no-reply, noreply, bounce, etc.)
         for prefix in INVALID_SYSTEM_PREFIXES:
-            if local_part == prefix or local_part.startswith(prefix):
+            if (
+                local_part == prefix
+                or local_part.startswith((prefix + ".", prefix + "-", prefix + "_"))
+                or (prefix in ("noreply", "no-reply", "donotreply", "do-not-reply", "nosub", "bounce") and local_part.startswith(prefix))
+            ):
                 return False, None, f"Auto-rejected invalid/system email prefix: '{local_part}@'"
 
         # 4b. Block dummy/placeholder emails unconditionally
@@ -320,7 +333,11 @@ class LeadValidationFilter:
 
         # 1. Invalid / system prefix rejection (nosub_, no-reply@, noreply@, bounce@, etc.)
         for role in INVALID_SYSTEM_PREFIXES:
-            if local_part == role or local_part.startswith(role + ".") or local_part.startswith(role + "-") or local_part.startswith(role + "_") or local_part.startswith(role):
+            if (
+                local_part == role
+                or local_part.startswith((role + ".", role + "-", role + "_"))
+                or (role in ("noreply", "no-reply", "donotreply", "do-not-reply", "nosub", "bounce") and local_part.startswith(role))
+            ):
                 return False, f"Auto-rejected invalid/system email prefix: '{local_part}@'"
 
         # 1b. Dummy / placeholder email and domain rejection
@@ -511,12 +528,28 @@ class LeadValidationFilter:
                 target_niche = key
                 break
 
-        # Fallback profile for custom unlisted niches
+        # Fallback profile for custom unlisted niches with trade stem expansion
         if not profile:
             words = [w.lower() for w in re.findall(r'[a-zA-Z]{3,}', target_niche)]
+            expanded_sec = list(words)
+            stem_map = {
+                "electrical": ["electric", "electrician", "wiring", "mep", "power", "lighting"],
+                "electric": ["electrical", "electrician", "wiring", "mep"],
+                "plumbing": ["plumber", "plumb", "piping", "mechanical", "mep", "drainage"],
+                "hvac": ["mechanical", "heating", "cooling", "air conditioning", "mep"],
+                "roofing": ["roof", "roofer", "waterproofing", "cladding", "sheet metal"],
+                "construction": ["contractor", "contracting", "builders", "building", "estimating", "mep"],
+                "contractor": ["contracting", "construction", "builders", "estimating", "subcontractor"],
+                "concrete": ["masonry", "foundations", "paving", "structural"],
+                "steel": ["structural", "ironworks", "fabrication", "erectors"],
+            }
+            for w in words:
+                expanded_sec.extend(stem_map.get(w, []))
+                if len(w) >= 6:
+                    expanded_sec.append(w[:5])
             profile = {
                 "primary": [target_niche.lower()],
-                "secondary": words
+                "secondary": list(dict.fromkeys(expanded_sec)),
             }
 
         title_lower = (page_title or "").lower()

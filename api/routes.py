@@ -3070,11 +3070,24 @@ def list_suppressed_entities(current_user: Dict[str, Any] = Depends(get_current_
 # Feature 4: Smart fallback synonym and adjacent region maps
 # ---------------------------------------------------------------------------
 _NICHE_SYNONYMS: Dict[str, List[str]] = {
-    "commercial construction": ["building contractor", "general contractor", "civil engineering", "construction firm"],
+    "commercial construction": ["building contractor", "general contractor", "civil engineering", "construction firm", "mep contractor"],
+    "general contractor": ["commercial construction", "building contractor", "construction management", "design build contractor"],
     "gyms": ["fitness center", "health club", "sports facility", "crossfit gym"],
-    "roofing": ["roofing contractor", "roof repair", "flat roofing", "cladding contractor"],
-    "plumbing": ["plumbing contractor", "heating engineer", "drainage contractor", "mechanical contractor"],
-    "electrical": ["electrical contractor", "electrician", "electrical installation", "EV charger installer"],
+    "roofing": ["roofing contractor", "roof repair", "flat roofing", "cladding contractor", "waterproofing contractor"],
+    "roofing & waterproofing": ["roofing contractor", "commercial roofing", "flat roofing", "waterproofing"],
+    "plumbing": ["plumbing contractor", "heating engineer", "drainage contractor", "mechanical contractor", "mep contractor"],
+    "plumbing & mechanical": ["plumbing contractor", "mechanical contractor", "hvac contractor", "piping contractor"],
+    "electrical": ["electrical contractor", "electrician", "electrical installation", "mep contractor", "EV charger installer"],
+    "electrical contractor": ["electrical engineering", "commercial electrician", "power systems contractor", "mep contractor"],
+    "hvac": ["commercial hvac", "mechanical contractor", "heating cooling contractor", "mep contractor"],
+    "commercial hvac": ["hvac contractor", "mechanical engineering", "air conditioning contractor", "mep contractor"],
+    "structural steel": ["steel fabricator", "steel erection", "metal building contractor", "ironworks"],
+    "concrete": ["concrete contractor", "concrete & masonry", "foundations contractor", "commercial paving"],
+    "concrete & masonry": ["concrete contractor", "masonry contractor", "structural concrete"],
+    "fire protection": ["fire sprinkler contractor", "fire alarm systems", "life safety engineering"],
+    "excavation": ["excavation & grading", "earthwork contractor", "site preparation", "civil contractor"],
+    "drywall": ["drywall & acoustical", "interior systems contractor", "framing & drywall"],
+    "commercial estimating": ["preconstruction services", "construction estimating", "general contractor", "subcontractor"],
     "landscaping": ["garden design", "grounds maintenance", "landscaping company", "tree surgery"],
     "cleaning": ["commercial cleaning", "office cleaning", "facilities management", "janitorial services"],
     "accounting": ["chartered accountant", "bookkeeping", "tax advisory", "financial services"],
@@ -3301,7 +3314,7 @@ async def _run_scrape_job(
 
     try:
         start_time = time.time()
-        timeout_budget = max(180.0, min(360.0, 60.0 + limit * 2.5))
+        timeout_budget = max(240.0, min(600.0, 90.0 + limit * 4.0))
 
         # Combine explicit seed/target URLs if provided
         initial_seeds = [u.strip() for u in (req.target_urls or []) if u.strip()]
@@ -3332,7 +3345,8 @@ async def _run_scrape_job(
 
         # Build progressive query batches per active workspace mode
         if mode == "bluebook":
-            query_batches = [SearchDiscoveryAgent.build_bluebook_queries(niche, city_override, state_str or country)]
+            _bb_all = SearchDiscoveryAgent.build_bluebook_queries(niche, city_override, state_str or country)
+            query_batches = [_bb_all[:4], _bb_all[4:]] if len(_bb_all) > 4 else [_bb_all]
         elif mode == "linkedin":
             loc_parts = []
             for p in (city_override, state_str, country):
@@ -3341,7 +3355,8 @@ async def _run_scrape_job(
                     if not any(ps.lower() in x.lower() for x in loc_parts):
                         loc_parts.append(ps)
             loc_combo = ", ".join(loc_parts).strip()
-            query_batches = [SearchDiscoveryAgent.build_linkedin_queries(linkedin_type, job_title, niche, loc_combo)]
+            _li_all = SearchDiscoveryAgent.build_linkedin_queries(linkedin_type, job_title, niche, loc_combo)
+            query_batches = [_li_all[:3], _li_all[3:]] if len(_li_all) > 3 else [_li_all]
         else:
             query_batches = LocalizationEngine.generate_query_batches(country, city_override, niche, batch_size=3)
             if not query_batches:
@@ -3353,22 +3368,45 @@ async def _run_scrape_job(
         synonym_idx = 0
         if mode == "bluebook":
             _us_state_cities = {
-                "texas": ["Houston", "Dallas", "Austin", "San Antonio", "Fort Worth"],
-                "florida": ["Miami", "Tampa", "Orlando", "Jacksonville", "Fort Lauderdale"],
-                "california": ["Los Angeles", "San Francisco", "San Diego", "San Jose", "Sacramento"],
-                "new york": ["New York", "Buffalo", "Rochester", "Albany", "Syracuse"],
-                "illinois": ["Chicago", "Aurora", "Naperville", "Rockford"],
-                "georgia": ["Atlanta", "Savannah", "Augusta", "Marietta"],
+                "alabama": ["Birmingham", "Huntsville", "Mobile", "Montgomery"],
                 "arizona": ["Phoenix", "Tucson", "Mesa", "Scottsdale"],
-                "ohio": ["Columbus", "Cleveland", "Cincinnati", "Toledo"],
-                "pennsylvania": ["Philadelphia", "Pittsburgh", "Allentown", "Harrisburg"],
+                "california": ["Los Angeles", "San Francisco", "San Diego", "San Jose", "Sacramento"],
+                "colorado": ["Denver", "Colorado Springs", "Aurora", "Fort Collins"],
+                "connecticut": ["Hartford", "Stamford", "New Haven", "Bridgeport"],
+                "florida": ["Miami", "Tampa", "Orlando", "Jacksonville", "Fort Lauderdale"],
+                "georgia": ["Atlanta", "Savannah", "Augusta", "Marietta"],
+                "illinois": ["Chicago", "Aurora", "Naperville", "Rockford"],
+                "indiana": ["Indianapolis", "Fort Wayne", "Evansville", "South Bend"],
+                "louisiana": ["New Orleans", "Baton Rouge", "Shreveport", "Lafayette"],
+                "maryland": ["Baltimore", "Rockville", "Columbia", "Annapolis"],
+                "massachusetts": ["Boston", "Worcester", "Cambridge", "Springfield"],
+                "michigan": ["Detroit", "Grand Rapids", "Ann Arbor", "Lansing"],
+                "minnesota": ["Minneapolis", "Saint Paul", "Rochester", "Duluth"],
+                "missouri": ["Kansas City", "St. Louis", "Springfield", "Columbia"],
+                "nevada": ["Las Vegas", "Henderson", "Reno", "Sparks"],
+                "new jersey": ["Newark", "Jersey City", "Edison", "Trenton"],
+                "new york": ["New York", "Buffalo", "Rochester", "Albany", "Syracuse"],
                 "north carolina": ["Charlotte", "Raleigh", "Durham", "Greensboro"],
+                "ohio": ["Columbus", "Cleveland", "Cincinnati", "Toledo"],
+                "oklahoma": ["Oklahoma City", "Tulsa", "Norman", "Broken Arrow"],
+                "oregon": ["Portland", "Eugene", "Salem", "Bend"],
+                "pennsylvania": ["Philadelphia", "Pittsburgh", "Allentown", "Harrisburg"],
+                "south carolina": ["Charleston", "Columbia", "Greenville", "Mount Pleasant"],
+                "tennessee": ["Nashville", "Memphis", "Knoxville", "Chattanooga"],
+                "texas": ["Houston", "Dallas", "Austin", "San Antonio", "Fort Worth", "El Paso"],
+                "utah": ["Salt Lake City", "Provo", "West Valley City", "Ogden"],
+                "virginia": ["Richmond", "Virginia Beach", "Arlington", "Norfolk"],
+                "washington": ["Seattle", "Tacoma", "Bellevue", "Spokane"],
+                "wisconsin": ["Milwaukee", "Madison", "Green Bay", "Kenosha"],
             }
-            st_cities = list(_us_state_cities.get(state_str.lower(), ["Houston", "Dallas", "Miami", "Chicago", "Atlanta", "Phoenix", "Los Angeles"]))
+            st_cities = list(_us_state_cities.get(state_str.lower(), [
+                "Houston", "Dallas", "Austin", "Miami", "Atlanta", "Chicago", "Phoenix", "Los Angeles", "Denver", "Charlotte"
+            ]))
             adjacent_cities = [c for c in st_cities if c.lower() != city_override.lower()]
         else:
             adjacent_cities = _get_adjacent_regions(city_override or "Austin", country)
         adj_idx = 0
+        broad_fallback_used = False
 
         async def _scrape_candidate(url: str):
             nonlocal total_emails_extracted
@@ -3641,6 +3679,20 @@ async def _run_scrape_job(
                 if adj_batches:
                     next_queries = adj_batches.pop(0)
                     query_batches.extend(adj_batches)
+            elif not broad_fallback_used:
+                broad_fallback_used = True
+                fallback_triggered = True
+                fallback_source = f"broad_regional:{country}"
+                if mode == "bluebook":
+                    next_queries = SearchDiscoveryAgent.build_bluebook_queries(niche, "", country)
+                elif mode == "linkedin":
+                    next_queries = SearchDiscoveryAgent.build_linkedin_queries(linkedin_type, job_title, niche, country)
+                else:
+                    next_queries = [
+                        {"query": f"{niche} contractors {country} contact email"},
+                        {"query": f"{niche} companies {country} estimating info@"},
+                        {"query": f"commercial {niche} {country} official website"},
+                    ]
             else:
                 # All queries and fallbacks exhausted
                 logger.info(f"[HUNT:{job_id}] All query tiers exhausted — finishing hunt.")
@@ -3649,8 +3701,8 @@ async def _run_scrape_job(
             if next_queries:
                 queries_run += len(next_queries)
                 remaining_quota = max(1, limit - len(verified_leads))
-                # Fetch bounded wave sizes per pass so exact limits (1-100) stop cleanly without wasting Serper calls
-                wave_lead_target = min(max(remaining_quota * 2, 10), 25)
+                # Scale wave targets cleanly up to 100 so deep pagination (pages 6-10) unlocks when limit > 25 or > 50
+                wave_lead_target = min(max(remaining_quota * 3, 25), 100)
                 logger.info(f"[HUNT:{job_id}] Discovering [{mode}] with queries: {next_queries[:2]} (wave lead target {wave_lead_target})")
                 print(f"[HUNT:{job_id}] 🔍 DISCOVERY [{mode}] queries_run={queries_run} wave_target={wave_lead_target} sample={str(next_queries[0])[:80]}", flush=True)
                 try:
@@ -3709,7 +3761,7 @@ async def _run_scrape_job(
                 print(f"[HUNT:{job_id}] 📋 CANDIDATES +{len(new_candidates)} new | queue={len(candidate_domains_queue)} | total_found={total_domains_found} | verified={len(verified_leads)}/{limit}", flush=True)
 
                 # If discovery returned 0 candidates on this batch and queue empty, continue to next query
-                if not candidate_domains_queue and not query_batches and synonym_idx >= len(niche_synonyms) and adj_idx >= len(adjacent_cities):
+                if not candidate_domains_queue and not query_batches and synonym_idx >= len(niche_synonyms) and adj_idx >= len(adjacent_cities) and broad_fallback_used:
                     break
 
         # Flush CSV/XLSX partition exports once for all touched partitions
