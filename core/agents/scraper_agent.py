@@ -1311,6 +1311,16 @@ class DeepScraperAgent:
         for prefix in JUNK_EMAIL_PREFIXES:
             if local == prefix or local.startswith(prefix + ".") or local.startswith(prefix + "-") or local.startswith(prefix + "_"):
                 return True
+        # Strictly exclude compliance, privacy, legal, and investor-relations mailboxes
+        for comp_prefix in ("privacy", "pir", "ir", "legal", "person", "dpo", "gdpr", "compliance", "dataprotection", "data-protection"):
+            if local == comp_prefix or local.startswith((comp_prefix + ".", comp_prefix + "-", comp_prefix + "_")):
+                return True
+        # Reject malformed concatenated domain-as-local-part patterns (e.g. alexmartinez.com@gmail.com)
+        if re.search(r'\.(?:com|net|org|co|io|uk|de|ca|au|info|biz|us|edu|gov)$', local):
+            return True
+        # Reject non-commercial educational / governmental / military email domains
+        if re.search(r'\.(?:gov|edu|mil|ac\.[a-z]{2})(?:\.[a-z]{2})?$', domain):
+            return True
         # Asset false positives (.png, .jpg, etc.)
         if any(clean_email.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".css", ".js")):
             return True
@@ -1332,9 +1342,10 @@ class DeepScraperAgent:
         import json
 
         GENERIC_SEO_PATTERNS = [
-            r"^(?:home|welcome|contact|contact\s+us|about|about\s+us|services?|solutions|official\s+site|privacy|privacy\s+policy|terms|terms\s+of\s+(?:service|use)|legal|legal\s+notice|cookie\s+policy|datenschutz|impressum|imprint)$",
+            r"^(?:home|welcome|contact|contact\s+us|about|about\s+us|services?|solutions|official\s+site|privacy|privacy\s+notice|privacy\s+policy|terms|terms\s+of\s+(?:service|use)|legal|legal\s+notice|cookie\s+policy|cookie\s+notice|datenschutz|impressum|imprint|sitemap|site\s*map|accessibility(?:\s+statement)?|404)$",
             r"\bbest\s+.*(?:in|near|across)\b",
             r"\btop\s+\d+\s+",
+            r"\b\d+\s+(?:best|top)\b",
             r"\bfind\s+(?:local\s+)?(?:contractors?|builders?|companies)\b",
             r"\bfree\s+(?:estimates?|quotes?)\b",
             r"\bwelcome\s+to\b",
@@ -1349,12 +1360,13 @@ class DeepScraperAgent:
             r"\b(?:companies|contractors?|builders?|firms?|services?)\s+(?:in|near|across)\s+[a-z\s]+\b",
             r"\baffordable\s+(?:construction|roofing|cladding)\b",
             r"\bfor\s+free\b",
-            r"\bprivacy\s+policy\b",
-            r"\bterms\s+of\s+(?:service|use)\b",
-            r"\bcookie\s+policy\b",
+            r"\bprivacy\s+(?:policy|notice|statement)\b",
+            r"\bterms\s+(?:of\s+(?:service|use)|and\s+conditions)\b",
+            r"\bcookie\s+(?:policy|notice)\b",
             r"\blegal\s+notice\b",
             r"\bdatenschutz\b",
             r"\bimpressum\b",
+            r"\bsite\s*map\b",
         ]
 
         def is_generic_phrase(text: str) -> bool:
@@ -1364,10 +1376,12 @@ class DeepScraperAgent:
                 return True
             t_lower = text.strip().lower()
             generic_exact = {
-                "privacy policy", "privacy", "terms of service", "terms of use", "terms", "terms and conditions",
-                "terms & conditions", "legal notice", "legal", "cookie policy", "datenschutz", "impressum", "imprint",
-                "contact us", "contact", "about us", "about", "home", "homepage", "welcome", "our services", "services",
-                "solutions", "overview", "site map", "sitemap", "disclaimer", "accessibility"
+                "privacy policy", "privacy notice", "privacy", "terms of service", "terms of use", "terms",
+                "terms and conditions", "terms & conditions", "legal notice", "legal", "cookie policy",
+                "cookie notice", "datenschutz", "impressum", "imprint", "data protection", "gdpr",
+                "contact us", "contact", "about us", "about", "home", "homepage", "welcome", "our services",
+                "services", "solutions", "overview", "site map", "sitemap", "disclaimer", "accessibility",
+                "accessibility statement", "404", "page not found"
             }
             if t_lower in generic_exact or any(t_lower == g or t_lower.startswith(g + " -") or t_lower.startswith(g + " |") for g in generic_exact):
                 return True
@@ -1454,6 +1468,28 @@ class DeepScraperAgent:
     def _clean_company_name(cls, raw_title: str, domain: str) -> str:
         return cls.extract_clean_company_name(None, raw_title, domain)
 
+    @staticmethod
+    def _is_listicle_or_blog_article(raw_title: str, source_url: str, domain: str = "") -> bool:
+        """Detects third-party listicle/roundup blog articles (e.g. 'Top 10 Contractors...') that are not target businesses."""
+        title_l = (raw_title or "").strip().lower()
+        path_l = (urlparse(source_url or "").path or "").lower()
+        listicle_title = bool(
+            re.search(r'(?:^|\b)(?:top|best)\s+\d{1,3}\b', title_l)
+            or re.search(r'^\s*\d{1,3}\s+(?:best|top)\b', title_l)
+            or re.search(r'\bbest\s+[a-z\s&]{2,45}\s+(?:contractors?|companies|builders?|firms?|electricians?|plumbers?|roofers?|services)\s+(?:in|near|around|across|of)\b', title_l)
+            or re.search(r'\bhow\s+to\s+(?:choose|hire|find)\s+(?:a|the)?\b', title_l)
+        )
+        if not listicle_title:
+            return False
+        # Skip if URL looks like a blog/editorial post OR if the title is a pure roundup without the site's own brand segment
+        if re.search(r'/(?:blog|blogs|article|articles|news|guide|guides|top-\d+|best-\d+|lists?|roundup|directory)/', path_l):
+            return True
+        brand_stem = re.sub(r'[^a-z0-9]', '', LeadValidationFilter.extract_brand_name_from_domain(domain or "").lower())
+        parts = [re.sub(r'[^a-z0-9]', '', p.lower()) for p in re.split(r'[\|\-\–\—•:]', title_l)]
+        if brand_stem and any(brand_stem in p and not re.search(r'(?:top|best)\d+', p) for p in parts):
+            return False
+        return True
+
     # ------------------------------------------------------------------
     # HTML parser (single page → Lead or None)
     # ------------------------------------------------------------------
@@ -1498,6 +1534,10 @@ class DeepScraperAgent:
         if title_tag and title_tag.text:
             raw_title = title_tag.text.strip()
 
+        if self._is_listicle_or_blog_article(raw_title, source_url, domain):
+            logger.info(f"[LISTICLE-FILTER] Skipping third-party blog/listicle page: {source_url} ('{raw_title[:80]}')")
+            return None
+
         try:
             is_title_valid, lv_company_name, title_reason = LeadValidationFilter.evaluate_page_title(raw_title, domain)
             if not is_title_valid:
@@ -1510,8 +1550,10 @@ class DeepScraperAgent:
         extracted_name = self.extract_clean_company_name(soup, raw_title, domain) or lv_company_name
         fallback_brand = LeadValidationFilter.extract_brand_name_from_domain(domain)
         if not extracted_name or extracted_name.lower().strip() in {
-            "privacy policy", "privacy", "terms of service", "terms of use", "terms",
-            "legal notice", "legal", "cookie policy", "datenschutz", "impressum", "imprint"
+            "privacy policy", "privacy notice", "privacy", "terms of service", "terms of use", "terms",
+            "terms and conditions", "terms & conditions", "legal notice", "legal", "cookie policy",
+            "cookie notice", "datenschutz", "impressum", "imprint", "sitemap", "site map",
+            "accessibility", "accessibility statement", "data protection", "gdpr", "404"
         }:
             company_name = fallback_brand
         else:
@@ -1685,6 +1727,8 @@ class DeepScraperAgent:
         ranked = PriorityEmailFinder.rank_emails(emails, page_source=target_url)
         prim = PriorityEmailFinder.pick_primary_email(ranked) or ranked[0]
         title_raw = (known_metadata.get("title") or "").strip()
+        if cls._is_listicle_or_blog_article(title_raw, target_url, dom):
+            return None
         company = cls.extract_clean_company_name(None, title_raw, dom)
         phones: List[str] = []
         if known_metadata.get("phone"):
@@ -2044,14 +2088,28 @@ class DeepScraperAgent:
         """Extracts Company Name, Phone, Website URL, and Emails from a Bluebook listing or linked site."""
         if is_cancelled and is_cancelled():
             return None
+        if "thebluebook.com" not in url.lower():
+            site_lead = await self.scrape_url(
+                url=url,
+                country=country or "United States",
+                city=city,
+                niche=niche,
+                is_cancelled=is_cancelled,
+                known_metadata=known_metadata,
+            )
+            if site_lead:
+                site_lead.workspace_mode = "bluebook"
+            return site_lead
         meta = known_metadata or {}
         raw_title = (meta.get("title") or "").strip()
+        if self._is_listicle_or_blog_article(raw_title, url, urlparse(url).netloc):
+            return None
         meta_title = re.split(r'\s*[\|\-]\s*The Blue Book', raw_title, flags=re.IGNORECASE)[0].split("|")[0].strip()
         meta_title = re.sub(r'\s+in\s+[A-Za-z\s]+,\s*[A-Z]{2}$', '', meta_title).strip()
         meta_phone = (meta.get("phone") or "").strip()
         meta_snippet = (meta.get("snippet") or "").strip()
 
-        req_timeout = httpx.Timeout(connect=5.0, read=8.0, write=5.0, pool=5.0)
+        req_timeout = httpx.Timeout(connect=2.0, read=3.5, write=3.0, pool=3.0)
         ext_website = ""
         emails_found: Set[str] = set()
         phones: List[str] = [meta_phone] if meta_phone else []
@@ -2109,7 +2167,7 @@ class DeepScraperAgent:
         site_snippets: List[str] = []
         if not ext_website and discovery_agent and meta_title and len(meta_title) >= 3 and not (is_cancelled and is_cancelled()):
             try:
-                async with httpx.AsyncClient(headers=_rotated_headers(), timeout=8.0, follow_redirects=True, verify=False) as s_client:
+                async with httpx.AsyncClient(headers=_rotated_headers(), timeout=5.5, follow_redirects=True, verify=False) as s_client:
                     clean_bb_title = " ".join(re.sub(r'[&"\(\)]+', " ", meta_title).split())
                     q_site = f"{clean_bb_title} {city} official website".strip()
                     res_items = await discovery_agent.query_serper_search(
@@ -2161,7 +2219,7 @@ class DeepScraperAgent:
         # Last-chance Serper public contact email snippet lookup for the Bluebook contractor
         if not emails_found and discovery_agent and meta_title and len(meta_title) >= 3 and not (is_cancelled and is_cancelled()):
             try:
-                async with httpx.AsyncClient(headers=_rotated_headers(), timeout=8.0, follow_redirects=True, verify=False) as s_client:
+                async with httpx.AsyncClient(headers=_rotated_headers(), timeout=5.5, follow_redirects=True, verify=False) as s_client:
                     clean_bb_title = " ".join(re.sub(r'[&"\(\)]+', " ", meta_title).split())
                     q_em = f"{clean_bb_title} {city} email contact".strip()
                     em_items = await discovery_agent.query_serper_search(
@@ -2183,10 +2241,14 @@ class DeepScraperAgent:
 
         valid_emails = []
         for raw_em in emails_found:
+            if self._is_junk_email(raw_em):
+                continue
             em_dom = raw_em.split("@")[-1] if "@" in raw_em else "thebluebook.com"
             ok, cl_em, _ = LeadValidationFilter.sanitize_and_validate_email(raw_em, em_dom)
             if ok and cl_em:
-                valid_emails.append(cl_em)
+                ok_role, _ = LeadValidationFilter.check_role_and_domain_blocker(cl_em, em_dom)
+                if ok_role:
+                    valid_emails.append(cl_em)
         if not valid_emails:
             return None
 
@@ -2205,7 +2267,7 @@ class DeepScraperAgent:
             primary_email=prim.email,
             primary_email_tier=prim.tier,
             priority_score=max(65, prim.priority_score),
-            all_emails=ranked[:4],
+            all_emails=ranked[:3],
             phone_numbers=_dedupe_phones(phones),
             workspace_mode="bluebook",
             quality_tag="TIER-1-ESTIMATING",
@@ -2243,19 +2305,31 @@ class DeepScraperAgent:
         clean_t = re.sub(r'\s*\|\s*LinkedIn.*$', '', raw_title, flags=re.IGNORECASE).strip()
         clean_t = re.sub(r'\s*-\s*LinkedIn.*$', '', clean_t, flags=re.IGNORECASE).strip()
         parts = [p.strip() for p in re.split(r'\s+[-–—]\s+', clean_t) if p.strip()]
-        if "/company/" in url.lower():
+        is_person_profile = "/company/" not in url.lower()
+        person_name = parts[0] if (is_person_profile and parts) else ""
+        _role_words = (
+            "estimator", "manager", "director", "engineer", "recruiter", "founder", "ceo", "vp",
+            "president", "consultant", "specialist", "contractor", "superintendent", "coordinator",
+            "architect", "developer", "owner", "partner", "broker", "agent", "lead", "head of", "officer"
+        )
+        company_name = ""
+        if not is_person_profile:
             company_name = parts[0] if parts else clean_t
         else:
-            at_match = re.search(r'\bat\s+([A-Z][A-Za-z0-9&.,\'\s-]{2,60})', clean_t)
-            if len(parts) >= 3:
+            at_match = re.search(r'\b(?:at|with)\s+([A-Z][A-Za-z0-9&.,\'\s-]{2,60})', clean_t)
+            snip_at = re.search(r'(?:Experience:|Company:|Works\s+at|Employed\s+at|\bat)\s+([A-Z][A-Za-z0-9&.,\'\s-]{2,55})', snippet)
+            if len(parts) >= 3 and not any(k in parts[-1].lower() for k in _role_words):
                 company_name = parts[-1]
             elif at_match:
                 company_name = at_match.group(1).strip()
-            elif len(parts) == 2 and not any(k in parts[1].lower() for k in ("estimator", "manager", "director", "engineer", "recruiter", "founder", "ceo")):
+            elif snip_at:
+                company_name = snip_at.group(1).strip()
+            elif len(parts) == 2 and not any(k in parts[1].lower() for k in _role_words):
                 company_name = parts[1]
-            else:
-                snip_at = re.search(r'(?:at|Experience:|Company:)\s*([A-Z][A-Za-z0-9&.,\'\s-]{2,50})', snippet)
-                company_name = snip_at.group(1).strip() if snip_at else (parts[0] if parts else "")
+            if company_name and person_name and company_name.strip().lower() == person_name.strip().lower():
+                company_name = ""
+            if company_name:
+                company_name = re.split(r'\s*[|\·•]\s*', company_name)[0].strip()
 
         phones: List[str] = []
         if meta.get("phone"):
@@ -2331,18 +2405,29 @@ class DeepScraperAgent:
 
         valid_em = []
         for se in snippet_emails:
+            if self._is_junk_email(se):
+                continue
             dom = se.split("@")[-1]
             ok, cl, _ = LeadValidationFilter.sanitize_and_validate_email(se, dom)
             if ok and cl:
-                valid_em.append(cl)
+                ok_role, _ = LeadValidationFilter.check_role_and_domain_blocker(cl, dom)
+                if ok_role:
+                    valid_em.append(cl)
         if not valid_em:
             return None
 
         ranked = PriorityEmailFinder.rank_emails(valid_em, page_source=url)
         prim = PriorityEmailFinder.pick_primary_email(ranked) or ranked[0]
         dom_fallback = prim.email.split("@")[-1]
+        _pub_webmail = {"gmail.com", "googlemail.com", "yahoo.com", "hotmail.com", "outlook.com", "live.com", "icloud.com", "aol.com", "proton.me", "protonmail.com"}
+        resolved_org = company_name
+        if (not resolved_org) or (person_name and resolved_org.strip().lower() == person_name.strip().lower()):
+            if dom_fallback and dom_fallback.lower() not in _pub_webmail:
+                resolved_org = LeadValidationFilter.extract_brand_name_from_domain(dom_fallback)
+            else:
+                resolved_org = "Commercial Partner"
         return Lead(
-            company_name=company_name or LeadValidationFilter.extract_brand_name_from_domain(dom_fallback),
+            company_name=resolved_org,
             domain=dom_fallback,
             website_url=url,
             target_country=clean_country,

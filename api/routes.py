@@ -3389,7 +3389,8 @@ async def _run_scrape_job(
         discovery_agent = SearchDiscoveryAgent(timeout_seconds=max(float(cfg.get("crawler.request_timeout_seconds", 15.0)), 15.0))
         scraper = DeepScraperAgent(timeout_seconds=6.5)
 
-        crawl_sem = asyncio.Semaphore(8)
+        crawl_concurrency = 10 if mode == "bluebook" else 8
+        crawl_sem = asyncio.Semaphore(crawl_concurrency)
         db_lock = asyncio.Lock()
 
         # Build progressive query batches per active workspace mode
@@ -3456,6 +3457,7 @@ async def _run_scrape_job(
             adjacent_cities = _get_adjacent_regions(city_override or "Austin", country)
         adj_idx = 0
         broad_fallback_used = False
+        bluebook_web_fallback_used = False
 
         async def _scrape_candidate(url: str):
             nonlocal total_emails_extracted
@@ -3537,8 +3539,14 @@ async def _run_scrape_job(
 
                 total_emails_extracted += len(lead.all_emails)
 
-                # Multi-Email Extraction: Queue up to 4 distinct valid emails per organization (including legal@, sales@, info@, etc.)
-                candidate_emails = lead.all_emails[:4]
+                # Multi-Email Extraction: Queue up to 3 commercial/operational valid emails per organization
+                candidate_emails = [
+                    em for em in lead.all_emails
+                    if em.email and not scraper._is_junk_email(em.email)
+                ][:3]
+                if not candidate_emails:
+                    rejected_leads.append({"domain": domain_part, "url": clean_url, "reason": "NO_CONTACTS_FOUND"})
+                    return
                 saved_any_for_company = False
 
                 for scraped_em in candidate_emails:
@@ -3669,18 +3677,24 @@ async def _run_scrape_job(
                     "target_lead_count": limit
                 })
 
-        # Dynamic Target-Scaling Discovery & Concurrent Crawl Loop
+        # Dynamic Target-Scaling Discovery & Parallel Worker-Pool Crawl Loop
         while len(verified_leads) < limit and not _cancelled() and (time.time() - start_time < timeout_budget):
-            # If queue has candidates, crawl a batch concurrently
+            # Drain candidate queue continuously using bounded workers (no head-of-line stalling)
             if candidate_domains_queue:
-                batch_chunk = []
-                while candidate_domains_queue and len(batch_chunk) < 8:
-                    cand = candidate_domains_queue.pop(0)
-                    batch_chunk.append(cand)
+                pool_size = min(crawl_concurrency, max(1, len(candidate_domains_queue)))
+                print(f"[HUNT:{job_id}] 🕷 SCRAPING queue={len(candidate_domains_queue)} workers={pool_size} | verified={len(verified_leads)}/{limit}", flush=True)
 
-                if batch_chunk:
-                    print(f"[HUNT:{job_id}] 🕷 SCRAPING batch of {len(batch_chunk)} | verified={len(verified_leads)}/{limit}", flush=True)
-                    await asyncio.gather(*[_scrape_candidate(u) for u in batch_chunk])
+                async def _crawl_worker():
+                    while candidate_domains_queue and not _cancelled() and len(verified_leads) < limit and (time.time() - start_time < timeout_budget):
+                        u = candidate_domains_queue.pop(0)
+                        try:
+                            await asyncio.wait_for(_scrape_candidate(u), timeout=20.0)
+                        except asyncio.TimeoutError:
+                            logger.debug(f"[HUNT:{job_id}] Candidate timeout skipped safely: {u}")
+                        except Exception as _w_err:
+                            logger.debug(f"[HUNT:{job_id}] Worker candidate skip ({u}): {_w_err}")
+
+                await asyncio.gather(*[_crawl_worker() for _ in range(pool_size)])
 
                 # Log progress audit
                 logger.info(
@@ -3697,6 +3711,7 @@ async def _run_scrape_job(
 
             # Need more candidate domains — fetch next discovery batch
             next_queries: List[str] = []
+            discovery_mode_for_batch = mode
             if query_batches:
                 next_queries = query_batches.pop(0)
             elif synonym_idx < len(niche_synonyms):
@@ -3732,9 +3747,9 @@ async def _run_scrape_job(
             elif not broad_fallback_used:
                 broad_fallback_used = True
                 fallback_triggered = True
-                fallback_source = f"broad_regional:{country}"
+                fallback_source = f"broad_regional:{state_str or country}"
                 if mode == "bluebook":
-                    next_queries = SearchDiscoveryAgent.build_bluebook_queries(niche, "", country)
+                    next_queries = SearchDiscoveryAgent.build_bluebook_queries(niche, "", state_str or country)
                 elif mode == "linkedin":
                     next_queries = SearchDiscoveryAgent.build_linkedin_queries(linkedin_type, job_title, niche, country)
                 else:
@@ -3744,6 +3759,18 @@ async def _run_scrape_job(
                         {"query": f"{clean_bn} companies {country} estimating contact"},
                         {"query": f"commercial {clean_bn} {country} official website"},
                     ]
+            elif mode == "bluebook" and not bluebook_web_fallback_used:
+                bluebook_web_fallback_used = True
+                fallback_triggered = True
+                fallback_source = f"bluebook_state_trade:{state_str or country}"
+                discovery_mode_for_batch = "google"
+                clean_bn = " ".join(re.sub(r'[&"\(\)]+', " ", niche).split())
+                bb_loc = state_str or country
+                next_queries = [
+                    {"query": f"{clean_bn} contractors {bb_loc} official website contact"},
+                    {"query": f"{clean_bn} subcontractors {bb_loc} estimating email"},
+                    {"query": f"commercial {clean_bn} companies {bb_loc} United States contact"},
+                ]
             else:
                 # All queries and fallbacks exhausted
                 logger.info(f"[HUNT:{job_id}] All query tiers exhausted — finishing hunt.")
@@ -3759,15 +3786,15 @@ async def _run_scrape_job(
                 else:
                     wave_lead_target = min(max(remaining_quota * 2, 5), 100)
                 _disc_stop = lambda: _cancelled() or len(verified_leads) >= limit
-                logger.info(f"[HUNT:{job_id}] Discovering [{mode}] with queries: {next_queries[:2]} (wave lead target {wave_lead_target})")
+                logger.info(f"[HUNT:{job_id}] Discovering [{mode}/{discovery_mode_for_batch}] with queries: {next_queries[:2]} (wave lead target {wave_lead_target})")
                 print(f"[HUNT:{job_id}] 🔍 DISCOVERY [{mode}] queries_run={queries_run} wave_target={wave_lead_target} sample={str(next_queries[0])[:80]}", flush=True)
                 try:
-                    if mode == "google":
+                    if discovery_mode_for_batch == "google":
                         discovered = await discovery_agent.discover_candidate_urls(
                             queries=next_queries,
                             limit=wave_lead_target,
                             country=country,
-                            city=city_override,
+                            city=city_override or state_str,
                             niche=niche,
                             excluded_domains=tried_domains,
                             is_cancelled=_disc_stop,
@@ -3781,7 +3808,7 @@ async def _run_scrape_job(
                             niche=niche,
                             excluded_domains=tried_domains,
                             is_cancelled=_disc_stop,
-                            workspace_mode=mode,
+                            workspace_mode=discovery_mode_for_batch,
                             state=state_str,
                             linkedin_target_type=linkedin_type,
                             job_title=job_title,
@@ -3817,7 +3844,7 @@ async def _run_scrape_job(
                 print(f"[HUNT:{job_id}] 📋 CANDIDATES +{len(new_candidates)} new | queue={len(candidate_domains_queue)} | total_found={total_domains_found} | verified={len(verified_leads)}/{limit}", flush=True)
 
                 # If discovery returned 0 candidates on this batch and queue empty, continue to next query
-                if not candidate_domains_queue and not query_batches and synonym_idx >= len(niche_synonyms) and adj_idx >= len(adjacent_cities) and broad_fallback_used:
+                if not candidate_domains_queue and not query_batches and synonym_idx >= len(niche_synonyms) and adj_idx >= len(adjacent_cities) and broad_fallback_used and (mode != "bluebook" or bluebook_web_fallback_used):
                     break
 
         # Flush CSV/XLSX partition exports once for all touched partitions

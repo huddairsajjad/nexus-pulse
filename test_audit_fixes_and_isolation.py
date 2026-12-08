@@ -1196,6 +1196,153 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
                 self.mongo.db["scrape_jobs"].delete_many({"job_id": {"$in": [jid5, jid17, f"cxl_{tag}"]}})
                 self.mongo.db["hygiene_logs"].delete_many({"email": f"audit_{tag}@cfcontractor.com"})
 
+    def test_09_hygiene_exclusions_linkedin_org_name_and_bluebook_speed_exact_yield(self):
+        import asyncio
+        from urllib.parse import urlparse
+        from core.agents.scraper_agent import DeepScraperAgent, SearchDiscoveryAgent
+        from api.routes import _run_scrape_job, ScrapeRequest, _scrape_jobs, _register_job
+
+        scraper = DeepScraperAgent()
+
+        # 1. Privacy/Sitemap title falls back to domain brand; listicle blog article is skipped
+        html_priv = """
+        <html><title>Privacy Notice | Sitemap</title><body>
+          <p>Commercial Electrical Contracting</p>
+          <a href="mailto:privacy@acme-electric.com">privacy@acme-electric.com</a>
+          <a href="mailto:pir@acme-electric.com">pir@acme-electric.com</a>
+          <a href="mailto:ir@acme-electric.com">ir@acme-electric.com</a>
+          <a href="mailto:legal@acme-electric.com">legal@acme-electric.com</a>
+          <a href="mailto:person@acme-electric.com">person@acme-electric.com</a>
+          <a href="mailto:alexmartinez.com@gmail.com">alexmartinez.com@gmail.com</a>
+          <a href="mailto:facilities@state.edu">facilities@state.edu</a>
+          <a href="mailto:estimating@acme-electric.com">estimating@acme-electric.com</a>
+          <a href="mailto:sales@acme-electric.com">sales@acme-electric.com</a>
+          <a href="mailto:office@acme-electric.com">office@acme-electric.com</a>
+        </body></html>
+        """
+        lead_priv = scraper.parse_html_content(
+            html_priv, "https://acme-electric.com/privacy-policy", country="United States", city="Houston", niche="Electrical"
+        )
+        self.assertIsNotNone(lead_priv)
+        self.assertEqual(lead_priv.company_name, "Acme Electric")
+        found_ems = {e.email.lower() for e in lead_priv.all_emails}
+        for blocked in ("privacy@acme-electric.com", "pir@acme-electric.com", "ir@acme-electric.com", "legal@acme-electric.com", "person@acme-electric.com", "alexmartinez.com@gmail.com", "facilities@state.edu"):
+            self.assertNotIn(blocked, found_ems, f"{blocked} should be excluded")
+        self.assertIn("estimating@acme-electric.com", found_ems)
+        self.assertIn("sales@acme-electric.com", found_ems)
+        self.assertIn("office@acme-electric.com", found_ems)
+
+        html_listicle = """
+        <html><title>Top 5 Commercial Electrical Contractors in Houston</title><body>
+          <p>Review of Top 5 Electrical Contractors</p>
+          <a href="mailto:editor@listicleblog.com">editor@listicleblog.com</a>
+        </body></html>
+        """
+        self.assertIsNone(
+            scraper.parse_html_content(html_listicle, "https://contractorpicks.com/blog/top-5-electrical", country="United States", city="Houston", niche="Electrical")
+        )
+
+        # 2. LinkedIn person-vs-company resolution never leaks person's name into company_name
+        agent = SearchDiscoveryAgent(serper_api_key="test_k", query_mode="auto")
+
+        async def _li_check():
+            with patch.object(agent, "query_serper_search", return_value=[]):
+                li_corp = await scraper._scrape_linkedin_candidate(
+                    url="https://www.linkedin.com/in/alex-martinez-123",
+                    discovery_agent=agent,
+                    country="United States",
+                    city="Houston",
+                    niche="Commercial Construction",
+                    known_metadata={"title": "Alex Martinez - Estimator | LinkedIn", "snippet": "Reach me at alex@apexmechanical.com"},
+                )
+                li_webmail = await scraper._scrape_linkedin_candidate(
+                    url="https://www.linkedin.com/in/alex-martinez-456",
+                    discovery_agent=agent,
+                    country="United States",
+                    city="Houston",
+                    niche="Commercial Construction",
+                    known_metadata={"title": "Alex Martinez - Commercial Construction Consultant - LinkedIn", "snippet": "Contact alex.martinez@gmail.com"},
+                )
+                return li_corp, li_webmail
+
+        li_corp, li_webmail = asyncio.run(_li_check())
+        self.assertIsNotNone(li_corp)
+        self.assertNotIn("alex martinez", li_corp.company_name.lower())
+        self.assertIn("apex", li_corp.company_name.lower())
+        self.assertIsNotNone(li_webmail)
+        self.assertNotIn("alex martinez", li_webmail.company_name.lower())
+
+        # 3. Bluebook exact yield (36/36) for Operator when directory listings yield only 7 & trade fallback kicks in
+        tag = uuid.uuid4().hex[:6]
+        op_id = f"op_bb36_{tag}"
+        op_user = f"opbb36_{tag}"
+
+        class _Resp:
+            def __init__(self, url, code, html):
+                self.url = url
+                self.status_code = code
+                self.text = html
+                self.headers = {"content-type": "text/html"}
+
+        async def _fake_get_bb36(client_self, url, *args, **kwargs):
+            u = str(url).lower()
+            if "thebluebook.com" in u:
+                return _Resp(url, 403, "<html><title>403</title></html>")
+            p = urlparse(str(url))
+            dom = p.netloc.replace("www.", "")
+            return _Resp(url, 200, f"<html><title>Terms of Service</title><body><a href='mailto:bids@{dom}'>bids@{dom}</a><a href='mailto:privacy@{dom}'>privacy@{dom}</a></body></html>")
+
+        async def _fake_search_bb36(search_self, query, country, page, client, num=20, is_cancelled=None):
+            ql = query.lower()
+            if "official website" in ql or "email contact" in ql:
+                digs = [w for w in ql.split() if w.isdigit()]
+                if digs:
+                    n = int(digs[0])
+                    dom = f"bb36-{tag}-{n:03d}.com"
+                    return [{"link": f"https://{dom}", "title": f"Trade Co {n}", "snippet": f"estimating@{dom}"}]
+                return []
+            if "thebluebook" in ql:
+                if page == 1 and "houston" in ql:
+                    return [{"link": f"https://www.thebluebook.com/iProView/{80000+i}", "title": f"Trade Co {i} | The Blue Book", "snippet": ""} for i in range(1, 8)]
+                return []
+            # Trade-specific fallback web discovery supplies remaining contractor sites
+            start = (page - 1) * 10 + 10
+            return [{"link": f"https://bb36-{tag}-{i:03d}.com", "title": f"Trade Co {i}", "snippet": ""} for i in range(start, start + 10)]
+
+        jid36 = f"bb36_{tag}"
+
+        async def _run_bb36():
+            with patch.object(SearchDiscoveryAgent, "check_api_key", return_value="test_k"), \
+                 patch.object(SearchDiscoveryAgent, "query_serper_places", return_value=[]), \
+                 patch.object(SearchDiscoveryAgent, "query_serper_search", new=_fake_search_bb36), \
+                 patch("httpx.AsyncClient.get", new=_fake_get_bb36), \
+                 patch("api.routes.verify_mx_record", return_value={"has_mx": True, "deliverable": True}), \
+                 patch("core.hygiene.zero_bounce_shield.ZeroBounceHygieneShield.verify_stage_2_mx", return_value=(True, ["mx.test.com"], "OK")), \
+                 patch("core.hygiene.zero_bounce_shield.ZeroBounceHygieneShield.verify_stage_3_smtp_ping", return_value=(None, None, "Blocked")):
+                _register_job(jid36, op_id)
+                req36 = ScrapeRequest(max_results=36, workspace_mode="bluebook", country="United States", state="Texas", city="Houston", region="North America", niche="Electrical Contractor")
+                await _run_scrape_job(jid36, req36, op_id=op_id, owner_username=op_user, tenant_id=op_id)
+                return _scrape_jobs[jid36]["result"]
+
+        try:
+            res36 = asyncio.run(_run_bb36())
+            self.assertEqual(res36["verified_count"], 36)
+            for item in res36["verified_leads"]:
+                self.assertEqual(item.get("workspace_mode"), "bluebook")
+                self.assertNotIn("privacy@", item.get("primary_email", ""))
+                self.assertNotEqual(item.get("company_name"), "Terms of Service")
+        finally:
+            _scrape_jobs.pop(jid36, None)
+            with self.db.get_connection() as conn:
+                for tbl in ("outreach_queue", "vault_leads"):
+                    conn.execute(f"DELETE FROM {tbl} WHERE operator_id = ?", (op_id,))
+                conn.execute("DELETE FROM dedup_registry WHERE owner_username = ?", (op_user,))
+                conn.commit()
+            if self.mongo and self.mongo.db is not None:
+                for coll in ("outreach", "leads"):
+                    self.mongo.db[coll].delete_many({"operator_id": op_id})
+                self.mongo.db["scrape_jobs"].delete_many({"job_id": jid36})
+
 
 if __name__ == "__main__":
     unittest.main()

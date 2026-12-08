@@ -298,9 +298,11 @@ class LeadValidationFilter:
         if local_part in TRUNCATED_LOCAL_PARTS:
             return False, None, f"Rejected truncated/clipped local-part: '{local_part}@'"
 
-        # 7. Check syntax constraints on local-part
+        # 7. Check syntax constraints on local-part (reject malformed domain.com@gmail.com artifacts)
         if len(local_part) < 2:
             return False, None, f"Local-part too short: '{local_part}'"
+        if re.search(r'\.(?:com|net|org|co|io|uk|de|ca|au|info|biz|us|edu|gov)$', local_part):
+            return False, None, f"Malformed domain-concatenated email local-part: '{sanitized}'"
         if local_part.startswith((".", "-", "_", "+")) or local_part.endswith((".", "-", "_", "+")):
             return False, None, f"Malformed local-part punctuation: '{local_part}'"
         if ".." in local_part or "--" in local_part:
@@ -371,11 +373,14 @@ class LeadValidationFilter:
             if is_off_em:
                 return False, off_reason_em
 
-        # 2. Governmental, Educational, and Military domains rejection
-        if any(clean_domain.endswith(suffix) for suffix in RESTRICTED_GOV_EDU_TLDS):
-            return False, f"Auto-rejected restricted governmental/educational/military domain: '{clean_domain}'"
-        if re.search(r'\.(?:gov|edu|mil)(?:\.[a-z]{2})?$', clean_domain):
-            return False, f"Auto-rejected governmental/educational TLD in '{clean_domain}'"
+        # 2. Governmental, Educational, and Military domains rejection (check BOTH page domain & email domain)
+        for check_d in (clean_domain, email_dom):
+            if not check_d:
+                continue
+            if any(check_d.endswith(suffix) for suffix in RESTRICTED_GOV_EDU_TLDS):
+                return False, f"Auto-rejected restricted governmental/educational/military domain: '{check_d}'"
+            if re.search(r'\.(?:gov|edu|mil|ac\.[a-z]{2})(?:\.[a-z]{2})?$', check_d):
+                return False, f"Auto-rejected governmental/educational TLD in '{check_d}'"
 
         # 3. System, tracker, and junk domains rejection (wixpress.com, sentry-next.wixpress.com, sentry.io)
         if cls.is_junk_domain(clean_domain):
