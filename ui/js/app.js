@@ -517,6 +517,33 @@ const normalizeLeadStatus = (rawStatus) => {
   return "SCRAPED";
 };
 
+const cleanCompanyDisplay = (name, fallbackEmail = "") => {
+  let raw = String(name || "").trim();
+  raw = raw.replace(/^(?:contact\s+us\s*[:\-–—]?\s*|contact\s+)/i, "").trim();
+  const publicDomains = ["gmail.com", "outlook.com", "yahoo.com", "hotmail.com", "icloud.com", "mail.com", "live.com"];
+  if (!raw || raw.toLowerCase() === "contact" || raw.toLowerCase() === "contact us" || publicDomains.includes(raw.toLowerCase()) || (fallbackEmail && raw.toLowerCase() === String(fallbackEmail).toLowerCase())) {
+    if (fallbackEmail && String(fallbackEmail).includes("@")) {
+      const [local, dom] = String(fallbackEmail).split("@");
+      const base = publicDomains.includes((dom || "").toLowerCase()) ? local : (dom || "").split(".")[0];
+      if (base) {
+        return base.replace(/[._-]+/g, " ").replace(/\b\w/g, c => c.toUpperCase()).trim();
+      }
+    }
+    return raw || "Commercial Partner";
+  }
+  return raw;
+};
+
+const formatPhoneDisplay = (rawPhone) => {
+  const s = String(rawPhone || "").trim();
+  if (!s || s.toUpperCase() === "N/A") return "N/A";
+  try {
+    return decodeURIComponent(s).replace(/^tel:/i, "").trim() || "N/A";
+  } catch (e) {
+    return s.replace(/^tel:/i, "").trim() || "N/A";
+  }
+};
+
 function NexusPulseApp() {
   // ---------------------------------------------------------------------------
   // AUTH & AUDIO STATE (100% Live MongoDB Auth — Zero App State in localStorage)
@@ -1985,24 +2012,25 @@ function doPost(e) {
   // ---------------------------------------------------------------------------
   const NICHE_TEMPLATES = {
     "Commercial Construction": {
-      subject: "Commercial Subcontracting & Estimating - {{company_name}}",
-      body: "Hello Estimating & Project Management Team at {{company_name}},\n\nWe are reaching out to share our commercial capacity for upcoming construction packages.\n\nOur team supports detailed quantity takeoffs, subcontractor estimating, and timely bid preparation.\n\nCould you confirm the right contact or portal for vendor credentials?\n\nBest regards,\nCommercial Estimating Department"
+      subject: "Quick question - {{company_name}}",
+      body: "Hello Estimating Team at {{company_name}},\n\nI wanted to reach out regarding upcoming commercial construction packages and estimating support.\n\nOur team helps contractors with quantity takeoffs, trade pricing, and bid preparation on tight schedules.\n\nCould you let me know who handles bid invitations or subcontractor prequalification?\n\nBest regards,\nCommercial Estimating Department"
     },
     "Enterprise SaaS": {
-      subject: "Strategic SaaS Partnership - {{company_name}}",
-      body: "Hi Team at {{company_name}},\n\nI came across your platform and noticed your product focus. We work with B2B SaaS teams on API integrations and workflow automation that improve pipeline velocity.\n\nWould you be open to a brief 10-minute chat this week to explore collaboration?\n\nBest regards,\nNexus Enterprise Team"
+      subject: "Quick question - {{company_name}}",
+      body: "Hi Team at {{company_name}},\n\nI came across your platform and wanted to connect briefly regarding workflow automation and API integration capacity.\n\nWould you be open to a quick 10-minute chat this week to explore if there is a fit?\n\nBest regards,\nNexus Enterprise Team"
     },
     "Gym Equipment": {
-      subject: "Commercial Fitness Equipment Supply - {{company_name}}",
-      body: "Hello Commercial Procurement Team at {{company_name}},\n\nWe are reaching out regarding commercial gym and strength equipment supply, distribution, and facility outfitting.\n\nWe offer commercial-grade racks, barbells, plate-loaded machinery, and cardio equipment at trade rates.\n\nPlease let us know if you have upcoming facility upgrades or equipment expansion plans.\n\nBest regards,\nCommercial Fitness Outfitting Team"
+      subject: "Commercial equipment inquiry - {{company_name}}",
+      body: "Hello Procurement Team at {{company_name}},\n\nI wanted to share our commercial strength and cardio equipment supply capabilities for upcoming facility projects.\n\nPlease let me know who best handles vendor onboarding or commercial trade quotes.\n\nBest regards,\nCommercial Fitness Supply Team"
     }
   };
 
   const handleOpenApprovalModal = (item) => {
     setApprovalModalError("");
     setSelectedApproval(item);
-    setApprovalRecipient(item.recipient || item.primary_email || "");
-    setApprovalCompanyName(item.company_name || "");
+    const recEmail = item.recipient || item.primary_email || "";
+    setApprovalRecipient(recEmail);
+    setApprovalCompanyName(cleanCompanyDisplay(item.company_name, recEmail));
     const initialNiche = item.industry_niche || item.niche || "Commercial Construction";
     setApprovalNiche(initialNiche);
     setApprovalSubject(item.subject || "");
@@ -2208,6 +2236,8 @@ function doPost(e) {
     setPulseState("DISPATCHING");
     let dispatchOk = false;
     let data = {};
+    const abortCtrl = new AbortController();
+    const abortTimer = setTimeout(() => abortCtrl.abort(), 48000);
     try {
       const resp = await fetch(`${API_BASE}/api/outreach/dispatch-now`, {
         method: "POST",
@@ -2215,6 +2245,7 @@ function doPost(e) {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`
         },
+        signal: abortCtrl.signal,
         body: JSON.stringify({
           bypass_window: bypassWindow,
           queue_id: specificQueueId,
@@ -2256,12 +2287,18 @@ function doPost(e) {
       }
       return { success: dispatchOk, data };
     } catch (err) {
+      const isTimeout = err && err.name === "AbortError";
+      const timeoutMsg = isTimeout
+        ? "Dispatch timed out — lead remains retryable and no duplicate email was sent. Click Dispatch Now to retry."
+        : "Error executing dispatch trigger.";
       setAlertBanner({
         type: "danger",
-        message: "Error executing dispatch trigger."
+        message: timeoutMsg
       });
-      return { success: false, data: { error: err?.message || "Network error" } };
+      await fetchData().catch(() => {});
+      return { success: false, data: { error: timeoutMsg, timed_out: isTimeout } };
     } finally {
+      clearTimeout(abortTimer);
       setIsDispatchingNow(false);
       setPulseState(
         uniqueHotLeads.length > 0
@@ -2329,9 +2366,7 @@ function doPost(e) {
       .join("\n")
       .trim();
     setIncomingInquiryText(inquiryText);
-    const resolvedComp = lead.company_name && !["gmail.com", "outlook.com", "yahoo.com", "hotmail.com", "icloud.com", "mail.com"].includes(lead.company_name.toLowerCase()) && lead.company_name !== lead.sender_email
-      ? lead.company_name
-      : (lead.sender_email ? lead.sender_email.split("@")[0].replace(/[._-]/g, " ").replace(/\b\w/g, c => c.toUpperCase()) : "your organization");
+    const resolvedComp = cleanCompanyDisplay(lead.company_name, lead.sender_email || lead.recipient);
     const aiDraft = lead.ai_suggested_reply || (inquiryText
       ? `Thank you for your inquiry regarding ${resolvedComp}.\n\nWe would be glad to connect and discuss how we can assist with your requirements. Please let us know your availability for a brief conversation this week.\n\nBest regards`
       : "");
@@ -2434,6 +2469,11 @@ function doPost(e) {
 
   const handleAddMailbox = async (e) => {
     if (e) e.preventDefault();
+    const autoDisplay = (newMbDisplayName || "").trim() || (
+      newMbEmail && newMbEmail.includes("@")
+        ? newMbEmail.split("@")[0].replace(/[._-]+/g, " ").replace(/\b\w/g, c => c.toUpperCase())
+        : "Outreach Sender"
+    );
     try {
       const resp = await fetch(`${API_BASE}/api/mailboxes`, {
         method: "POST",
@@ -2442,7 +2482,7 @@ function doPost(e) {
           ...(token ? { Authorization: `Bearer ${token}` } : {})
         },
         body: JSON.stringify({
-          display_name: newMbDisplayName,
+          display_name: autoDisplay,
           email_address: newMbEmail,
           provider: newMbProvider,
           workspace_mode: newMbWorkspaceMode || workspaceModeRef.current || "google",
@@ -2455,7 +2495,7 @@ function doPost(e) {
           imap_username: newMbImapUsername || newMbUsername || newMbEmail,
           imap_password: newMbImapPassword || newMbPassword,
           daily_limit: parseInt(newMbDailyLimit, 10) || 45,
-          webhook_url: newMbProvider === "gmail" ? (newMbWebhookUrl || "") : ""
+          webhook_url: (newMbWebhookUrl || "").trim()
         })
       });
       const data = await resp.json();
@@ -2565,10 +2605,14 @@ function doPost(e) {
         const dnsStr = data.dns_health
           ? ` | DNS [${data.dns_health.grade || "?"}: SPF=${data.dns_health.spf ? "✓" : "✗"} DMARC=${data.dns_health.dmarc ? "✓" : "✗"} DKIM=${data.dns_health.dkim ? "✓" : "?"}]`
           : "";
+        const warnNote = Array.isArray(data.dns_health?.warnings) && data.dns_health.warnings.length > 0
+          ? ` — ${data.dns_health.warnings[0]}`
+          : "";
         setAlertBanner({
-          type: data.success ? "success" : "danger",
-          message: `Connection test (${mb.email_address}): ${wh} | ${im} | ${sm}${dnsStr}`
+          type: (data.health_state === "HEALTHY" || data.success) && !data.dns_health?.critical_missing ? "success" : (data.fallback_active ? "warning" : "danger"),
+          message: `[${data.health_label || (data.success ? "HEALTHY" : "CHECK")}] ${mb.email_address}: ${wh} | ${im} | ${sm}${dnsStr}${warnNote}`
         });
+        await fetchData();
       } else {
         setAlertBanner({ type: "danger", message: data.detail || "Connection test failed." });
       }
@@ -2924,12 +2968,12 @@ function doPost(e) {
       setEditingTemplate(null);
       setTplTitle("");
       setTplNiche("Commercial Construction");
-      setTplSubject("Commercial Estimation & Tenders - {{company_name}}");
+      setTplSubject("Quick question - {{company_name}}");
       setTplBody(
         "Hello Estimating Team at {{company_name}},\n\n" +
-        "We are reaching out regarding commercial capacity and tender packages for {{niche}} in {{country}}.\n\n" +
-        "Our team handles detailed bill-of-quantities takeoffs, estimating, and timely bid preparation.\n\n" +
-        "Please confirm the right contact or portal to receive tender specifications.\n\n" +
+        "We are reaching out regarding commercial capacity and tender support for {{niche}} in {{country}}.\n\n" +
+        "Our team handles detailed bill-of-quantities takeoffs, subcontractor estimating, and timely bid preparation.\n\n" +
+        "Could you let me know who handles vendor onboarding or bid invitations?\n\n" +
         "Best regards,\n" +
         "Commercial Estimating Team\n\n" +
         "---\n" +
@@ -4381,8 +4425,28 @@ function doPost(e) {
             </div>
           </div>
 
-          {/* Right: Engine Telemetry State */}
+          {/* Right: Unified Global Daily Quota + Engine Telemetry State */}
           <div className="flex items-center gap-2">
+            {user && (
+              <div
+                className="hidden sm:flex items-center gap-2 font-mono text-[10px] bg-elevated px-2.5 py-1 rounded border-theme text-theme-secondary"
+                title="Unified daily quotas persisted in MongoDB and shared across Google Web, The Bluebook, and LinkedIn"
+              >
+                <span>
+                  Scrape:{" "}
+                  <strong className="text-theme-primary">
+                    {deliverabilityStats?.global_daily_scrape_used ?? user.daily_scrapes_today ?? 0}/{deliverabilityStats?.global_daily_scrape_limit ?? user.daily_scrape_quota ?? (user.role === "admin" ? 5000 : 200)}
+                  </strong>
+                </span>
+                <span className="text-theme-muted">|</span>
+                <span>
+                  Send:{" "}
+                  <strong className="text-theme-accent">
+                    {deliverabilityStats?.global_daily_send_used ?? user.daily_sends_today ?? 0}/{deliverabilityStats?.global_daily_send_limit ?? user.daily_send_quota ?? (user.role === "admin" ? 1000 : 50)}
+                  </strong>
+                </span>
+              </div>
+            )}
             <div className="flex items-center gap-1.5 font-mono text-[11px] bg-elevated px-2.5 py-1 rounded border-theme">
               <span className="text-theme-muted">Engine:</span>
               <span className={
@@ -4485,8 +4549,8 @@ function doPost(e) {
                               className={`kanban-card ${stage.key === "HOT_LEAD" ? "hot" : ""}`}
                             >
                               <div className="flex items-start justify-between gap-1 mb-1">
-                                <h3 className="font-semibold text-xs text-theme-primary leading-snug line-clamp-1" title={lead.company_name}>
-                                  {lead.company_name}
+                                <h3 className="font-semibold text-xs text-theme-primary leading-snug line-clamp-1" title={cleanCompanyDisplay(lead.company_name, lead.primary_email || lead.recipient)}>
+                                  {cleanCompanyDisplay(lead.company_name, lead.primary_email || lead.recipient)}
                                 </h3>
                                 <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-overlay text-theme-secondary shrink-0">
                                   {lead.priority_score || 95}/100
@@ -4513,8 +4577,8 @@ function doPost(e) {
                                     <span>N/A</span>
                                   )}
                                 </div>
-                                <div className="truncate" title={lead.phone_number || "N/A"}>
-                                  📞 {lead.phone_number || "N/A"}
+                                <div className="truncate" title={formatPhoneDisplay(lead.phone_number)}>
+                                  📞 {formatPhoneDisplay(lead.phone_number)}
                                 </div>
                               </div>
 
@@ -4614,10 +4678,13 @@ function doPost(e) {
                                       <div className="flex items-center gap-1 mt-1">
                                         <button
                                           onClick={() => handleDispatchQueueNow(true, lead.id)}
+                                          disabled={isDispatchingNow}
                                           className="btn btn-primary btn-sm flex-1 justify-center"
                                           title="Force immediate dispatch for this authorized lead"
                                         >
-                                          🚀 Dispatch Now
+                                          {(lead.delivery_outcome === "failed" || String(lead.status).toUpperCase() === "FAILED" || lead.bounce_reason)
+                                            ? "🔄 Retry Dispatch"
+                                            : "🚀 Dispatch Now"}
                                         </button>
                                         <button
                                           onClick={() => handleDeleteQueueItem(lead.id, lead.recipient || lead.primary_email)}
@@ -4810,7 +4877,7 @@ function doPost(e) {
                     <div className="flex items-start justify-between">
                       <div>
                         <div className="flex items-center gap-2">
-                          <h3 className="font-semibold text-sm text-theme-primary">{item.company_name}</h3>
+                          <h3 className="font-semibold text-sm text-theme-primary">{cleanCompanyDisplay(item.company_name, item.recipient)}</h3>
                           <span className="badge badge-muted text-[10px]">{item.channel}</span>
                           <span className="text-xs text-theme-muted font-mono">
                             Target: {item.target_country} ({item.target_timezone})
@@ -4919,11 +4986,7 @@ function doPost(e) {
                       <div>
                         <div className="flex items-center gap-2">
                           <h3 className="font-semibold text-sm text-theme-primary">
-                            {hl.company_name && !["gmail.com", "outlook.com", "yahoo.com", "hotmail.com", "icloud.com", "mail.com"].includes(hl.company_name.toLowerCase()) && hl.company_name !== hl.sender_email
-                              ? hl.company_name
-                              : (hl.sender_email
-                                  ? hl.sender_email.split("@")[0].replace(/[._-]/g, " ").replace(/\b\w/g, c => c.toUpperCase())
-                                  : (hl.company_name || "Direct Inquirer"))}
+                            {cleanCompanyDisplay(hl.company_name, hl.sender_email)}
                           </h3>
                           <span className="badge badge-danger">HOT INQUIRY</span>
                         </div>
@@ -4958,7 +5021,7 @@ function doPost(e) {
                   <span>🔄 Inbox Rotator & Sender Reputation Pool</span>
                 </h2>
                 <p className="text-xs text-theme-secondary mt-0.5">
-                  Rotates sending accounts across enrolled domains with strict 40-50 daily send caps.
+                  Rotates sending accounts across Google, Microsoft 365, and Custom SMTP with live DNS & relay fallback monitoring.
                 </p>
               </div>
 
@@ -4967,7 +5030,7 @@ function doPost(e) {
                   type="button"
                   onClick={() => setIsSetupGuideOpen(true)}
                   className="btn btn-secondary btn-sm flex items-center gap-1.5 border border-[var(--border-subtle)] hover:border-[var(--accent)] text-theme-accent"
-                  title="Non-technical walkthrough for Gmail App Password & Webhook Script"
+                  title="Walkthrough for Gmail App Password, Microsoft 365, Custom SMTP & Webhook Script"
                 >
                   <span>📘 Setup Guide & Webhook Script</span>
                 </button>
@@ -4983,6 +5046,29 @@ function doPost(e) {
                 </button>
               </div>
             </div>
+
+            {user && (
+              <div className="np-card p-3 flex flex-wrap items-center justify-between gap-3 text-xs font-mono bg-elevated">
+                <div className="flex items-center gap-3 flex-wrap">
+                  <span className="text-theme-secondary">
+                    Unified Global Send Quota (All Modes):{" "}
+                    <strong className="text-theme-accent">
+                      {deliverabilityStats?.global_daily_send_used ?? user.daily_sends_today ?? 0} / {deliverabilityStats?.global_daily_send_limit ?? user.daily_send_quota ?? (user.role === "admin" ? 1000 : 50)}
+                    </strong>
+                  </span>
+                  <span className="text-theme-muted">•</span>
+                  <span className="text-theme-secondary">
+                    Rotator Dispatched Today:{" "}
+                    <strong className="text-theme-primary">
+                      {deliverabilityStats?.rotator_sent_today ?? mailboxes.reduce((acc, m) => acc + Number(m.sent_today || 0), 0)}
+                    </strong>
+                  </span>
+                </div>
+                <span className="text-[11px] text-theme-muted">
+                  Auto-synced with MongoDB across Google Web, The Bluebook & LinkedIn
+                </span>
+              </div>
+            )}
 
             {mailboxes.length === 0 ? (
               <div className="np-empty-state">
@@ -5007,8 +5093,12 @@ function doPost(e) {
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {mailboxes.map((mb) => {
-                  const percent = Math.min(100, Math.round((mb.sent_today / mb.daily_limit) * 100));
+                  const percent = Math.min(100, Math.round(((mb.sent_today || 0) / (mb.daily_limit || 45)) * 100));
                   const provLabel = mb.provider === "microsoft365" ? "Microsoft 365" : (mb.provider === "custom_smtp" ? "Custom SMTP" : "Google / Gmail");
+                  const dns = mb.dns_health && typeof mb.dns_health === "object" ? mb.dns_health : null;
+                  const badgeClass = mb.badge_class || (mb.health_state === "HEALTHY" ? "badge-success" : mb.health_state === "ACTION_REQUIRED" ? "badge-danger" : (mb.health_state ? "badge-warning" : "badge-muted"));
+                  const badgeLabel = mb.health_label || mb.health_state || "NEEDS TEST";
+                  const warnList = Array.isArray(mb.warnings) ? mb.warnings.filter(Boolean) : [];
                   return (
                     <div key={mb.id} className="np-card p-4 space-y-3">
                       <div className="flex items-start justify-between gap-2">
@@ -5021,8 +5111,38 @@ function doPost(e) {
                           <p className="text-xs font-mono text-theme-accent truncate">{mb.email_address}</p>
                           <p className="text-[10px] text-theme-muted font-mono mt-0.5">Domain: {mb.domain}</p>
                         </div>
-                        <span className="badge badge-success shrink-0">HEALTHY</span>
+                        <span
+                          className={`badge ${badgeClass} shrink-0`}
+                          title={warnList.length > 0 ? warnList.join(" | ") : (mb.last_test_error || "Mailbox connection & DNS health")}
+                        >
+                          {badgeLabel}
+                        </span>
                       </div>
+
+                      {dns && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                          <span className={`px-1.5 py-0.5 rounded border ${dns.spf ? "border-[var(--success)] text-[var(--success)]" : "border-[var(--danger)] text-[var(--danger)]"}`}>
+                            SPF {dns.spf ? "✓" : "✗"}
+                          </span>
+                          <span className={`px-1.5 py-0.5 rounded border ${dns.dmarc ? "border-[var(--success)] text-[var(--success)]" : "border-[var(--danger)] text-[var(--danger)]"}`}>
+                            DMARC {dns.dmarc ? "✓" : "✗"}
+                          </span>
+                          <span className={`px-1.5 py-0.5 rounded border ${dns.dkim ? "border-[var(--success)] text-[var(--success)]" : "border-[var(--warning)] text-[var(--warning)]"}`}>
+                            DKIM {dns.dkim ? "✓" : "?"}
+                          </span>
+                          {mb.fallback_active && (
+                            <span className="px-1.5 py-0.5 rounded border border-[var(--accent)] text-theme-accent">
+                              ⚡ Relay Fallback
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {(warnList.length > 0 || mb.last_test_error) && (
+                        <div className="text-[10px] font-mono px-2.5 py-1.5 rounded bg-[var(--danger-muted)] text-theme-danger border border-[var(--danger)]/40 leading-snug">
+                          ⚠️ {warnList[0] || mb.last_test_error}
+                        </div>
+                      )}
 
                       <div>
                         <div className="flex items-center justify-between text-xs font-mono mb-1">
@@ -5317,11 +5437,17 @@ function doPost(e) {
                   </div>
                   <div className="flex justify-between py-1 border-b-theme text-theme-secondary">
                     <span>Enrolled Sending Mailboxes:</span>
-                    <span className="font-bold text-theme-accent">{mailboxes.length} Active</span>
+                    <span className="font-bold text-theme-accent">{mailboxes.length} Active ({deliverabilityStats?.rotator_sent_today ?? mailboxes.reduce((a, m) => a + Number(m.sent_today || 0), 0)} sent today)</span>
+                  </div>
+                  <div className="flex justify-between py-1 border-b-theme text-theme-secondary">
+                    <span>Global Daily Quota (All Modes):</span>
+                    <span className="font-bold text-theme-primary">
+                      Send {deliverabilityStats?.global_daily_send_used ?? user?.daily_sends_today ?? 0}/{deliverabilityStats?.global_daily_send_limit ?? user?.daily_send_quota ?? (user?.role === "admin" ? 1000 : 50)} • Scrape {deliverabilityStats?.global_daily_scrape_used ?? user?.daily_scrapes_today ?? 0}/{deliverabilityStats?.global_daily_scrape_limit ?? user?.daily_scrape_quota ?? (user?.role === "admin" ? 5000 : 200)}
+                    </span>
                   </div>
                   <div className="flex justify-between py-1 text-theme-secondary">
                     <span>Zero-Bounce Verification:</span>
-                    <span className="text-theme-success font-semibold">Active DNS MX + SMTP Ping</span>
+                    <span className="text-theme-success font-semibold">Active DNS MX + SPF/DKIM/DMARC Check</span>
                   </div>
                 </div>
               </div>
@@ -7101,7 +7227,7 @@ function doPost(e) {
             <div className="np-modal-header">
               <div>
                 <h3 className="font-bold text-sm text-theme-primary">
-                  Review & Authorize Outreach: {approvalCompanyName || selectedApproval.company_name}
+                  Review & Authorize Outreach: {cleanCompanyDisplay(approvalCompanyName || selectedApproval.company_name, approvalRecipient || selectedApproval.recipient)}
                 </h3>
                 <p className="text-xs text-theme-secondary mt-0.5">
                   Scheduled for dynamic 9:00 AM - 5:00 PM local recipient timezone.
@@ -7282,11 +7408,7 @@ function doPost(e) {
             <div className="np-modal-header">
               <div>
                 <h3 className="font-bold text-sm text-theme-danger">
-                  1-Click AI Response: {selectedHotLead.company_name && !["gmail.com", "outlook.com", "yahoo.com", "hotmail.com", "icloud.com", "mail.com"].includes(selectedHotLead.company_name.toLowerCase()) && selectedHotLead.company_name !== selectedHotLead.sender_email
-                    ? selectedHotLead.company_name
-                    : (selectedHotLead.sender_email
-                        ? selectedHotLead.sender_email.split("@")[0].replace(/[._-]/g, " ").replace(/\b\w/g, c => c.toUpperCase())
-                        : (selectedHotLead.company_name || "Direct Inquirer"))}
+                  1-Click AI Response: {cleanCompanyDisplay(selectedHotLead.company_name, selectedHotLead.sender_email)}
                 </h3>
                 <p className="text-xs text-theme-secondary mt-0.5">
                   High-intent response detected by IMAP listener.
@@ -7434,14 +7556,13 @@ function doPost(e) {
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="np-label">Sender Display Name</label>
+                    <label className="np-label">Sender Display Name <span className="text-theme-muted font-normal">(Optional)</span></label>
                     <input
                       type="text"
                       value={newMbDisplayName}
                       onChange={(e) => setNewMbDisplayName(e.target.value)}
-                      placeholder="e.g. Jason Estimating"
+                      placeholder="Auto-filled from email if blank"
                       className="np-input"
-                      required
                     />
                   </div>
                   <div>
@@ -7549,9 +7670,9 @@ function doPost(e) {
                   />
                 </div>
 
-                {newMbProvider === "gmail" && (
+                {(newMbProvider === "gmail" || showNewMbAdvanced) && (
                   <div>
-                    <label className="np-label">Google Apps Script Webhook URL <span className="text-theme-muted font-normal">(Optional Relay for Gmail)</span></label>
+                    <label className="np-label">HTTPS Relay / Webhook URL <span className="text-theme-muted font-normal">(Optional Auto-Fallback Relay)</span></label>
                     <input
                       type="url"
                       value={newMbWebhookUrl}
@@ -7559,6 +7680,14 @@ function doPost(e) {
                       placeholder="https://script.google.com/macros/s/.../exec"
                       className="np-input font-mono"
                     />
+                  </div>
+                )}
+                {newMbProvider === "microsoft365" && !showNewMbAdvanced && (
+                  <div className="bg-elevated p-2 rounded border-theme text-[11px] font-mono text-theme-secondary flex items-center justify-between">
+                    <span>M365 defaults loaded (smtp.office365.com:587). Auto-fallback relay ready if Basic Auth is blocked.</span>
+                    <button type="button" onClick={() => setShowNewMbAdvanced(true)} className="text-theme-accent hover:underline ml-2 shrink-0">
+                      Relay / Advanced
+                    </button>
                   </div>
                 )}
               </div>
@@ -7721,18 +7850,16 @@ function doPost(e) {
                   />
                 </div>
 
-                {editMbProvider === "gmail" && (
-                  <div>
-                    <label className="np-label">Google Apps Script Webhook URL <span className="text-theme-muted font-normal">(Optional Relay for Gmail)</span></label>
-                    <input
-                      type="url"
-                      value={editMbWebhookUrl}
-                      onChange={(e) => setEditMbWebhookUrl(e.target.value)}
-                      placeholder="https://script.google.com/macros/s/.../exec"
-                      className="np-input font-mono"
-                    />
-                  </div>
-                )}
+                <div>
+                  <label className="np-label">HTTPS Relay / Webhook URL <span className="text-theme-muted font-normal">(Optional Auto-Fallback Relay)</span></label>
+                  <input
+                    type="url"
+                    value={editMbWebhookUrl}
+                    onChange={(e) => setEditMbWebhookUrl(e.target.value)}
+                    placeholder="https://script.google.com/macros/s/.../exec"
+                    className="np-input font-mono"
+                  />
+                </div>
               </div>
 
               <div className="np-modal-footer">

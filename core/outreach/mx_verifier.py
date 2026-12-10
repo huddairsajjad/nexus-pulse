@@ -154,14 +154,78 @@ def bulk_verify_mx(domains: List[str], timeout: int = 5) -> Dict[str, Dict[str, 
     return {d: verify_mx_record(d, timeout=timeout) for d in domains if d}
 
 
-def check_sender_dns_health(domain: str, timeout: int = 4) -> Dict[str, Any]:
+def resolve_mx_provider_hints(domain: str, timeout: float = 2.5) -> Dict[str, Any]:
+    """
+    Inspects DNS MX records for a business domain to auto-detect the underlying email provider
+    and recommended SMTP/IMAP hostnames + ports (zero-config onboarding).
+    """
+    clean_dom = (domain or "").strip().lower().split("@")[-1].split(":")[0].rstrip(".")
+    result: Dict[str, Any] = {
+        "domain": clean_dom,
+        "provider_hint": "",
+        "mx_host": "",
+        "smtp_host": "",
+        "smtp_port": 587,
+        "imap_host": "",
+        "imap_port": 993,
+    }
+    if not clean_dom:
+        return result
+
+    mx_info = verify_mx_record(clean_dom, timeout=max(1, int(round(timeout))))
+    mx_host = (mx_info.get("mx_host") or "").strip().lower()
+    result["mx_host"] = mx_host
+    if not mx_host:
+        return result
+
+    if any(k in mx_host for k in ("protection.outlook.com", "mail.outlook.com", "olc.protection.outlook.com", "hotmail.com")):
+        result.update({"provider_hint": "microsoft365", "smtp_host": "smtp.office365.com", "smtp_port": 587, "imap_host": "outlook.office365.com", "imap_port": 993})
+    elif any(k in mx_host for k in ("google.com", "googlemail.com", "smtp.google.com")):
+        result.update({"provider_hint": "google", "smtp_host": "smtp.gmail.com", "smtp_port": 587, "imap_host": "imap.gmail.com", "imap_port": 993})
+    elif "secureserver.net" in mx_host:
+        result.update({"provider_hint": "godaddy", "smtp_host": "smtpout.secureserver.net", "smtp_port": 465, "imap_host": "imap.secureserver.net", "imap_port": 993})
+    elif "zoho." in mx_host:
+        smtp_z = "smtp.zoho.eu" if ".zoho.eu" in mx_host else "smtp.zoho.com"
+        imap_z = "imap.zoho.eu" if ".zoho.eu" in mx_host else "imap.zoho.com"
+        result.update({"provider_hint": "zoho", "smtp_host": smtp_z, "smtp_port": 465, "imap_host": imap_z, "imap_port": 993})
+    elif "privateemail.com" in mx_host:
+        result.update({"provider_hint": "namecheap", "smtp_host": "mail.privateemail.com", "smtp_port": 465, "imap_host": "mail.privateemail.com", "imap_port": 993})
+    elif "emailsrvr.com" in mx_host:
+        result.update({"provider_hint": "rackspace", "smtp_host": "secure.emailsrvr.com", "smtp_port": 465, "imap_host": "secure.emailsrvr.com", "imap_port": 993})
+    elif "hostinger." in mx_host:
+        result.update({"provider_hint": "hostinger", "smtp_host": "smtp.hostinger.com", "smtp_port": 465, "imap_host": "imap.hostinger.com", "imap_port": 993})
+    elif "titan.email" in mx_host:
+        result.update({"provider_hint": "titan", "smtp_host": "smtp.titan.email", "smtp_port": 465, "imap_host": "imap.titan.email", "imap_port": 993})
+    elif any(k in mx_host for k in ("ionos.", "perfora.net", "kundenserver.de")):
+        smtp_i = "smtp.ionos.de" if "kundenserver.de" in mx_host else "smtp.ionos.com"
+        imap_i = "imap.ionos.de" if "kundenserver.de" in mx_host else "imap.ionos.com"
+        result.update({"provider_hint": "ionos", "smtp_host": smtp_i, "smtp_port": 587, "imap_host": imap_i, "imap_port": 993})
+    elif "fastmail." in mx_host:
+        result.update({"provider_hint": "fastmail", "smtp_host": "smtp.fastmail.com", "smtp_port": 465, "imap_host": "imap.fastmail.com", "imap_port": 993})
+    elif "yahoodns.net" in mx_host:
+        result.update({"provider_hint": "yahoo", "smtp_host": "smtp.mail.yahoo.com", "smtp_port": 465, "imap_host": "imap.mail.yahoo.com", "imap_port": 993})
+    return result
+
+
+def check_sender_dns_health(domain: str, timeout: int = 3) -> Dict[str, Any]:
     """
     Checks SPF, DKIM (common selectors), and DMARC TXT records for a sender domain (FIX-SPAM).
-    Fail-open on DNS timeouts so cloud sandboxes do not block dispatch.
+    Surfaces explicit grade, warnings, and critical_missing flags without blocking workflows.
     """
     clean_dom = (domain or "").strip().lower().split("@")[-1].split(":")[0].rstrip(".")
     if not clean_dom:
-        return {"domain": "", "spf": False, "dkim": False, "dmarc": False, "score": 0, "details": ["No domain provided"]}
+        return {
+            "domain": "",
+            "spf": False,
+            "dkim": False,
+            "dmarc": False,
+            "score": 0,
+            "grade": "F",
+            "status": "DNS_FAIL",
+            "critical_missing": True,
+            "warnings": ["No sender domain provided"],
+            "details": ["No domain provided"],
+        }
     if clean_dom in _ALWAYS_DELIVERABLE:
         return {
             "domain": clean_dom,
@@ -169,17 +233,33 @@ def check_sender_dns_health(domain: str, timeout: int = 4) -> Dict[str, Any]:
             "dkim": True,
             "dmarc": True,
             "score": 100,
+            "grade": "A",
+            "status": "HEALTHY",
+            "critical_missing": False,
+            "warnings": [],
             "details": [f"Managed provider ({clean_dom}) handles SPF/DKIM/DMARC automatically."],
         }
     try:
         import dns.resolver  # type: ignore[import]
     except ImportError:
-        return {"domain": clean_dom, "spf": True, "dkim": True, "dmarc": True, "score": 80, "details": ["dnspython unavailable"]}
+        return {
+            "domain": clean_dom,
+            "spf": False,
+            "dkim": False,
+            "dmarc": False,
+            "score": 0,
+            "grade": "?",
+            "status": "DNS_UNVERIFIED",
+            "critical_missing": False,
+            "warnings": ["DNS resolver (dnspython) unavailable to verify SPF/DKIM/DMARC."],
+            "details": ["dnspython unavailable"],
+        }
 
     has_spf = False
     has_dkim = False
     has_dmarc = False
     details: List[str] = []
+    warnings: List[str] = []
 
     try:
         txt_recs = dns.resolver.resolve(clean_dom, "TXT", lifetime=float(timeout))
@@ -193,6 +273,7 @@ def check_sender_dns_health(domain: str, timeout: int = 4) -> Dict[str, Any]:
         pass
     if not has_spf:
         details.append("SPF: Missing")
+        warnings.append(f"SPF record missing on {clean_dom} — receiving mail servers may flag or reject messages.")
 
     try:
         dmarc_recs = dns.resolver.resolve(f"_dmarc.{clean_dom}", "TXT", lifetime=float(timeout))
@@ -206,10 +287,11 @@ def check_sender_dns_health(domain: str, timeout: int = 4) -> Dict[str, Any]:
         pass
     if not has_dmarc:
         details.append("DMARC: Missing")
+        warnings.append(f"DMARC record missing on _dmarc.{clean_dom} — high risk of outreach landing in Spam.")
 
-    for sel in ("default", "google", "selector1", "selector2", "k1", "s1", "smtp", "mail"):
+    for sel in ("default", "google", "selector1", "selector2", "k1", "s1", "smtp", "mail", "dkim"):
         try:
-            dkim_recs = dns.resolver.resolve(f"{sel}._domainkey.{clean_dom}", "TXT", lifetime=float(min(2.0, timeout)))
+            dkim_recs = dns.resolver.resolve(f"{sel}._domainkey.{clean_dom}", "TXT", lifetime=float(min(1.5, timeout)))
             if dkim_recs:
                 has_dkim = True
                 details.append(f"DKIM ({sel}): Present")
@@ -218,13 +300,27 @@ def check_sender_dns_health(domain: str, timeout: int = 4) -> Dict[str, Any]:
             continue
     if not has_dkim:
         details.append("DKIM: Common selector not found")
+        warnings.append(f"DKIM TXT record not detected on {clean_dom} — verify DKIM signing in your email host admin.")
 
     score = (40 if has_spf else 0) + (30 if has_dkim else 0) + (30 if has_dmarc else 0)
+    if has_spf and has_dmarc and has_dkim:
+        grade, status = "A", "HEALTHY"
+    elif has_spf and has_dmarc:
+        grade, status = "B", "DNS_WARNING"
+    elif has_spf or has_dmarc:
+        grade, status = "C", "DNS_WARNING"
+    else:
+        grade, status = "F", "DNS_FAIL"
+
     return {
         "domain": clean_dom,
         "spf": has_spf,
         "dkim": has_dkim,
         "dmarc": has_dmarc,
         "score": score,
+        "grade": grade,
+        "status": status,
+        "critical_missing": bool(not has_spf or not has_dmarc),
+        "warnings": warnings,
         "details": details,
     }

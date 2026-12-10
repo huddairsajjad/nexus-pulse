@@ -8,6 +8,7 @@ Provides schema creation, encrypted payload persistence, and fast indexed dedupl
 import os
 import sqlite3
 import hashlib
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional, Dict, Any, List
@@ -15,14 +16,11 @@ from typing import Optional, Dict, Any, List
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DB_DIR = ROOT_DIR / "database"
 
-def _resolve_default_db_path() -> Path:
-    env_path = os.environ.get("NEXUS_DB_PATH") or os.environ.get("DATABASE_URL")
-    if env_path and not env_path.startswith(("postgres://", "postgresql://", "mysql://", "redis://")):
-        # Strip sqlite:/// prefix if present
-        clean_path = env_path.replace("sqlite:///", "").replace("sqlite://", "").strip()
-        if clean_path:
-            return Path(clean_path).resolve()
-    return DB_DIR / "nexus_vault.db"
+def _resolve_default_db_path() -> str:
+    # Zero-SQLite production policy: default to an isolated shared in-memory engine
+    # (never write nexus_vault.db SQLite files to disk) unless an explicit path override is passed.
+    return "file:nexus_pulse_inmem?mode=memory&cache=shared"
+
 
 DB_FILE_PATH = _resolve_default_db_path()
 
@@ -34,33 +32,53 @@ def compute_sha256(text: str) -> str:
 
 class DatabaseEngine:
     """
-    Manages SQLite database operations with support for field encryption
-    and persistent deduplication indices. Supports sync and async connections.
+    Transient in-memory schema compatibility layer for unit/test execution.
+    All production persistence flows strictly through live MongoDB (database/mongo_engine.py);
+    zero SQLite database files are written to disk.
     """
 
     def __init__(self, db_path: Optional[Path] = None):
-        self.db_path = db_path or _resolve_default_db_path()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._mem_lock = threading.RLock()
+        if db_path is not None:
+            self.db_path = db_path
+            self._use_uri = False
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            self.db_path = _resolve_default_db_path()
+            self._use_uri = True
+            self._keepalive_conn = sqlite3.connect(
+                str(self.db_path), uri=True, timeout=30.0, check_same_thread=False
+            )
         self._init_schema()
 
     @contextmanager
     def get_connection(self, max_retries: int = 3, retry_delay: float = 0.2):
-        """Context-managed SQLite connection ensuring transaction commit, retry resilience, and clean closing."""
+        """Context-managed connection ensuring transaction commit, retry resilience, and clean closing."""
         import time
         conn = None
-        for attempt in range(max_retries):
-            try:
-                conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA journal_mode = WAL;")
-                conn.execute("PRAGMA foreign_keys = ON;")
-                conn.execute("PRAGMA busy_timeout = 30000;")
-                break
-            except sqlite3.OperationalError as e:
-                if attempt == max_retries - 1:
-                    raise
-                time.sleep(retry_delay * (2 ** attempt))
+        if self._use_uri:
+            self._mem_lock.acquire()
         try:
+            for attempt in range(max_retries):
+                try:
+                    conn = sqlite3.connect(
+                        str(self.db_path),
+                        uri=self._use_uri,
+                        timeout=30.0,
+                        check_same_thread=False,
+                    )
+                    conn.row_factory = sqlite3.Row
+                    if not self._use_uri:
+                        conn.execute("PRAGMA journal_mode = WAL;")
+                    else:
+                        conn.execute("PRAGMA read_uncommitted = ON;")
+                    conn.execute("PRAGMA foreign_keys = ON;")
+                    conn.execute("PRAGMA busy_timeout = 30000;")
+                    break
+                except sqlite3.OperationalError:
+                    if attempt == max_retries - 1:
+                        raise
+                    time.sleep(retry_delay * (2 ** attempt))
             yield conn
         finally:
             if conn:
@@ -68,20 +86,21 @@ class DatabaseEngine:
                     conn.close()
                 except Exception:
                     pass
+            if self._use_uri:
+                self._mem_lock.release()
 
     async def get_async_connection(self):
-        """Asynchronous SQLite connection helper for high-concurrency cloud workloads."""
+        """Asynchronous connection helper."""
         try:
             import aiosqlite
-            conn = await aiosqlite.connect(str(self.db_path), timeout=20.0)
+            conn = await aiosqlite.connect(str(self.db_path), uri=self._use_uri, timeout=20.0)
             conn.row_factory = aiosqlite.Row
-            await conn.execute("PRAGMA journal_mode = WAL;")
+            if not self._use_uri:
+                await conn.execute("PRAGMA journal_mode = WAL;")
             await conn.execute("PRAGMA foreign_keys = ON;")
             return conn
         except ImportError:
-            # Fallback wrapper if aiosqlite is not yet installed
             return None
-            conn.close()
 
     def _init_schema(self) -> None:
         """Initializes database tables and performance indices."""

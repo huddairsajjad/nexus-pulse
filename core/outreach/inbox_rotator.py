@@ -31,6 +31,20 @@ def detect_mailbox_provider(email_address: str, explicit_provider: Optional[str]
     return "custom_smtp"
 
 
+def _safe_mx_hints(domain: str) -> Dict[str, Any]:
+    """Resolves DNS MX provider hints quickly while skipping synthetic test domains."""
+    dom = (domain or "").strip().lower()
+    if not dom or dom.endswith((".test", ".example", ".local", ".invalid", "-test.io", "webhook-test.io", "outreach-test.io")):
+        return {}
+    if (os.getenv("PYTEST_CURRENT_TEST") or os.getenv("NEXUS_TEST_MODE")) and not os.getenv("NEXUS_ENABLE_LIVE_DNS_IN_TESTS"):
+        return {}
+    try:
+        from .mx_verifier import resolve_mx_provider_hints
+        return resolve_mx_provider_hints(dom, timeout=2.0) or {}
+    except Exception:
+        return {}
+
+
 def resolve_provider_defaults(
     email_address: str,
     provider: Optional[str] = None,
@@ -39,7 +53,7 @@ def resolve_provider_defaults(
     imap_host: str = "",
     imap_port: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Resolves smart SMTP/IMAP defaults for Google/Gmail, Microsoft 365, and Custom SMTP domains."""
+    """Resolves smart SMTP/IMAP defaults via provider + MX inspection for Google, M365, and Custom SMTP."""
     email = (email_address or "").strip().lower()
     dom = email.split("@")[-1] if "@" in email else ""
     prov = detect_mailbox_provider(email, provider, smtp_host)
@@ -48,6 +62,12 @@ def resolve_provider_defaults(
     ih = (imap_host or "").strip()
     sp = int(smtp_port or 0)
     ip = int(imap_port or 0)
+    mx_hint: Dict[str, Any] = {}
+
+    if dom and (prov == "custom_smtp" or not sh or not ih):
+        mx_hint = _safe_mx_hints(dom)
+        if not (provider or "").strip() and mx_hint.get("provider_hint") in ("microsoft365", "google"):
+            prov = mx_hint["provider_hint"]
 
     if prov == "google":
         sh = sh or "smtp.gmail.com"
@@ -60,13 +80,15 @@ def resolve_provider_defaults(
         ih = ih or "outlook.office365.com"
         ip = ip or 993
     else:
-        sh = sh or (f"mail.{dom}" if dom else "")
-        sp = sp or 465
-        ih = ih or (f"mail.{dom}" if dom else "")
-        ip = ip or 993
+        sh = sh or mx_hint.get("smtp_host") or (f"mail.{dom}" if dom else "")
+        sp = sp or int(mx_hint.get("smtp_port") or 465)
+        ih = ih or mx_hint.get("imap_host") or (f"mail.{dom}" if dom else "")
+        ip = ip or int(mx_hint.get("imap_port") or 993)
 
     return {
         "provider": prov,
+        "provider_hint": mx_hint.get("provider_hint", prov),
+        "mx_host": mx_hint.get("mx_host", ""),
         "smtp_host": sh,
         "smtp_port": sp,
         "imap_host": ih,
@@ -75,7 +97,7 @@ def resolve_provider_defaults(
 
 
 def build_smtp_candidates(email_address: str, provider: Optional[str] = None, primary_host: str = "", primary_port: int = 587) -> List[tuple]:
-    """Builds ordered unique (host, port) SMTP fallback candidates for resilient delivery."""
+    """Builds ordered unique (host, port) SMTP fallback candidates with MX prioritization."""
     email = (email_address or "").strip().lower()
     dom = email.split("@")[-1] if "@" in email else ""
     prov = detect_mailbox_provider(email, provider, primary_host)
@@ -89,6 +111,13 @@ def build_smtp_candidates(email_address: str, provider: Optional[str] = None, pr
     if primary_host:
         _add(primary_host, int(primary_port or 587))
         _add(primary_host, 465 if int(primary_port or 587) != 465 else 587)
+
+    mx_hint = _safe_mx_hints(dom) if dom else {}
+    if mx_hint.get("smtp_host"):
+        mh = mx_hint["smtp_host"]
+        mp = int(mx_hint.get("smtp_port") or 587)
+        _add(mh, mp)
+        _add(mh, 465 if mp != 465 else 587)
 
     if prov == "google":
         _add("smtp.gmail.com", 587)
@@ -105,17 +134,16 @@ def build_smtp_candidates(email_address: str, provider: Optional[str] = None, pr
             _add(f"smtp.{dom}", 465)
         for relay_h, relay_p in (
             ("smtpout.secureserver.net", 465),
-            ("smtpout.secureserver.net", 587),
             ("smtp.zoho.com", 465),
             ("smtp.hostinger.com", 465),
             ("smtp.titan.email", 465),
         ):
             _add(relay_h, relay_p)
-    return candidates
+    return candidates[:8]
 
 
 def build_imap_candidates(email_address: str, provider: Optional[str] = None, primary_host: str = "", primary_port: int = 993) -> List[tuple]:
-    """Builds ordered unique (host, port) IMAP SSL fallback candidates for resilient sync."""
+    """Builds ordered unique (host, port) IMAP SSL fallback candidates with MX prioritization."""
     email = (email_address or "").strip().lower()
     dom = email.split("@")[-1] if "@" in email else ""
     prov = detect_mailbox_provider(email, provider, primary_host)
@@ -129,6 +157,10 @@ def build_imap_candidates(email_address: str, provider: Optional[str] = None, pr
     if primary_host:
         _add(primary_host, int(primary_port or 993))
 
+    mx_hint = _safe_mx_hints(dom) if dom else {}
+    if mx_hint.get("imap_host"):
+        _add(mx_hint["imap_host"], int(mx_hint.get("imap_port") or 993))
+
     if prov == "google":
         _add("imap.gmail.com", 993)
     elif prov == "microsoft365":
@@ -140,7 +172,97 @@ def build_imap_candidates(email_address: str, provider: Optional[str] = None, pr
             _add(f"imap.{dom}", 993)
         for relay_h in ("imap.secureserver.net", "imap.zoho.com", "imap.hostinger.com", "imap.titan.email"):
             _add(relay_h, 993)
-    return candidates
+    return candidates[:7]
+
+
+def compute_mailbox_health(mb: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Computes an honest health status from live SMTP/IMAP/Webhook connectivity and DNS (SPF/DKIM/DMARC).
+    Never reports HEALTHY when connection checks failed or critical DNS records fail.
+    """
+    smtp_ok = mb.get("smtp_ok")
+    imap_ok = mb.get("imap_ok")
+    webhook_ok = mb.get("webhook_ok")
+    webhook_url = (mb.get("webhook_url") or "").strip()
+    dns_health = mb.get("dns_health") if isinstance(mb.get("dns_health"), dict) else {}
+    last_tested = mb.get("last_tested_at") or ""
+    last_error = (mb.get("last_test_error") or "").strip()
+
+    has_env_relay = bool(
+        (os.getenv("GMAIL_WEBHOOK_URL") or "").strip()
+        or (os.getenv("OUTBOUND_RELAY_WEBHOOK_URL") or "").strip()
+    )
+    relay_ready = bool((webhook_url and webhook_ok is not False) or has_env_relay)
+    warnings: List[str] = []
+    if isinstance(dns_health.get("warnings"), list):
+        warnings.extend(str(w) for w in dns_health["warnings"] if w)
+    if last_error:
+        warnings.insert(0, last_error)
+
+    crit_dns_missing = bool(dns_health.get("critical_missing")) or (
+        dns_health.get("dmarc") is False or dns_health.get("spf") is False
+    )
+
+    if last_tested:
+        if (smtp_ok is False and not relay_ready) and imap_ok is False:
+            return {
+                "health_state": "ACTION_REQUIRED",
+                "health_label": "AUTH / CONN FAILED",
+                "badge_class": "badge-danger",
+                "fallback_active": False,
+                "warnings": warnings or ["Both SMTP and IMAP checks failed; configure relay or verify credentials."],
+            }
+        if smtp_ok is False and relay_ready:
+            return {
+                "health_state": "RELAY_ACTIVE",
+                "health_label": "RELAY FALLBACK",
+                "badge_class": "badge-warning",
+                "fallback_active": True,
+                "warnings": warnings or ["Direct SMTP blocked/disabled; HTTPS relay fallback is active."],
+            }
+        if smtp_ok is False or imap_ok is False or (webhook_url and webhook_ok is False):
+            return {
+                "health_state": "DEGRADED",
+                "health_label": "DEGRADED",
+                "badge_class": "badge-warning",
+                "fallback_active": relay_ready,
+                "warnings": warnings or ["Partial connectivity issue detected on SMTP/IMAP."],
+            }
+
+    if crit_dns_missing:
+        return {
+            "health_state": "DNS_WARNING",
+            "health_label": "DNS WARNING",
+            "badge_class": "badge-warning",
+            "fallback_active": relay_ready,
+            "warnings": warnings or ["Critical DNS record (SPF or DMARC) missing."],
+        }
+
+    if last_tested and smtp_ok is True and imap_ok is True:
+        return {
+            "health_state": "HEALTHY",
+            "health_label": "HEALTHY",
+            "badge_class": "badge-success",
+            "fallback_active": False,
+            "warnings": warnings,
+        }
+
+    if webhook_url:
+        return {
+            "health_state": "RELAY_ACTIVE",
+            "health_label": "WEBHOOK READY",
+            "badge_class": "badge-accent",
+            "fallback_active": True,
+            "warnings": warnings,
+        }
+
+    return {
+        "health_state": "UNVERIFIED",
+        "health_label": "NEEDS TEST",
+        "badge_class": "badge-muted",
+        "fallback_active": has_env_relay,
+        "warnings": warnings or ["Run Test to verify SMTP, IMAP, and DNS deliverability."],
+    }
 
 
 class InboxRotator:
@@ -281,6 +403,94 @@ class InboxRotator:
 
             return None
 
+    def find_fallback_mailboxes(
+        self,
+        exclude_ids: Optional[List[str]] = None,
+        operator_id: Optional[str] = None,
+        owner_username: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        workspace_mode: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Returns alternate active mailboxes with remaining daily quota owned strictly by the
+        same operator/tenant when the primary mailbox encounters auth/SMTP/port blocks.
+        Prefers webhook-configured or healthy-verified mailboxes first.
+        """
+        excluded = {str(x).strip().lower() for x in (exclude_ids or []) if x}
+        t_id = (tenant_id or "").strip()
+        owner = (owner_username or "").strip().lower()
+        op_id = (operator_id or "").strip()
+        w_mode = (workspace_mode or "").strip().lower() or None
+
+        candidates: List[Dict[str, Any]] = []
+        seen_keys = set()
+
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo = get_mongo_engine()
+            if mongo and mongo.db is not None:
+                user_ctx = {
+                    "role": "admin" if owner in ("admin", "h.huddair") else "operator",
+                    "id": op_id,
+                    "tenant_id": t_id or op_id,
+                    "username": owner,
+                }
+                # First try matching mode, then user's broader active pool if cross-mode fallback needed
+                for mode_arg in ([w_mode, None] if w_mode else [None]):
+                    for mb in mongo.find_mailboxes(
+                        current_user=user_ctx,
+                        operator_id=op_id or None,
+                        include_secrets=True,
+                        workspace_mode=mode_arg,
+                    ):
+                        mb_id = str(mb.get("id") or mb.get("mailbox_id") or "")
+                        em = (mb.get("email_address") or "").strip().lower()
+                        if not mb_id or mb_id.lower() in excluded or em in excluded:
+                            continue
+                        if int(mb.get("is_active", 1)) != 1 or int(mb.get("sent_today", 0)) >= int(mb.get("daily_limit", 45)):
+                            continue
+                        if mb_id not in seen_keys:
+                            seen_keys.add(mb_id)
+                            candidates.append(mb)
+        except Exception:
+            pass
+
+        with self.db.get_connection() as conn:
+            self._reset_quotas_if_new_day(conn)
+            q = """
+                SELECT id, email_address, display_name, domain, daily_limit, sent_today,
+                       operator_id, owner_username, smtp_host, smtp_port, smtp_username, smtp_password,
+                       imap_host, imap_port, imap_username, imap_password,
+                       COALESCE(webhook_url, '') as webhook_url,
+                       COALESCE(tenant_id, operator_id) as tenant_id,
+                       COALESCE(provider, 'gmail') as provider,
+                       COALESCE(workspace_mode, 'google') as workspace_mode
+                FROM mailbox_rotator
+                WHERE is_active = 1 AND sent_today < daily_limit
+            """
+            params: List[Any] = []
+            if t_id or owner or op_id:
+                q += " AND (tenant_id = ? OR lower(owner_username) = ? OR operator_id = ?)"
+                params.extend([t_id or op_id, owner or t_id, op_id or t_id])
+            for r in conn.execute(q, params).fetchall():
+                mb = dict(r)
+                mb_id = str(mb.get("id") or "")
+                em = (mb.get("email_address") or "").strip().lower()
+                if not mb_id or mb_id.lower() in excluded or em in excluded:
+                    continue
+                if mb_id not in seen_keys:
+                    seen_keys.add(mb_id)
+                    candidates.append(mb)
+
+        def _score(m: Dict[str, Any]) -> tuple:
+            has_wh = 0 if (m.get("webhook_url") or "").strip() else 1
+            same_mode = 0 if (not w_mode or (m.get("workspace_mode") or "google").lower() in (w_mode, "all")) else 1
+            smtp_ok = 0 if m.get("smtp_ok") is True else (2 if m.get("smtp_ok") is False else 1)
+            return (has_wh, same_mode, smtp_ok, int(m.get("sent_today", 0)))
+
+        candidates.sort(key=_score)
+        return candidates
+
     def record_email_dispatched(
         self,
         mailbox_id_or_email: str,
@@ -398,7 +608,12 @@ class InboxRotator:
                     workspace_mode=w_mode,
                 )
                 if mongo.is_live_mongo():
-                    return sorted(mongo_mailboxes, key=lambda x: (x.get("domain", ""), x.get("email_address", "")))
+                    enriched = []
+                    for mmb in mongo_mailboxes:
+                        safe_m = dict(mmb)
+                        safe_m.update(compute_mailbox_health(safe_m))
+                        enriched.append(safe_m)
+                    return sorted(enriched, key=lambda x: (x.get("domain", ""), x.get("email_address", "")))
         except Exception:
             pass
 
@@ -501,6 +716,7 @@ class InboxRotator:
                 safe_mb["has_imap_password"] = bool(safe_mb.get("imap_password"))
                 safe_mb["smtp_password"] = ""
                 safe_mb["imap_password"] = ""
+                safe_mb.update(compute_mailbox_health(mb))
                 final_mb.append(safe_mb)
 
         return sorted(final_mb, key=lambda x: (x.get("domain", ""), x.get("email_address", "")))
@@ -587,6 +803,14 @@ class InboxRotator:
             ))
             conn.commit()
 
+        dns_health: Dict[str, Any] = {}
+        if not (os.getenv("PYTEST_CURRENT_TEST") or os.getenv("NEXUS_TEST_MODE")):
+            try:
+                from .mx_verifier import check_sender_dns_health
+                dns_health = check_sender_dns_health(email, timeout=2)
+            except Exception:
+                dns_health = {}
+
         # Persist full mailbox config + SMTP/IMAP credentials to MongoDB mailboxes collection
         try:
             from database.mongo_engine import get_mongo_engine
@@ -608,6 +832,8 @@ class InboxRotator:
                         "operator_id": operator_id,
                         "owner_username": owner,
                         "provider": eff_provider,
+                        "provider_hint": prov_defs.get("provider_hint", eff_provider),
+                        "mx_host": prov_defs.get("mx_host", ""),
                         "workspace_mode": w_mode,
                         "smtp_host": eff_smtp_host,
                         "smtp_port": eff_smtp_port,
@@ -618,6 +844,7 @@ class InboxRotator:
                         "imap_username": eff_imap_user,
                         "imap_password": eff_imap_pwd,
                         "webhook_url": webhook_url.strip(),
+                        "dns_health": dns_health,
                         "created_at": datetime.now(timezone.utc).isoformat()
                     }},
                     upsert=True
@@ -625,7 +852,7 @@ class InboxRotator:
         except Exception:
             pass
 
-        return {
+        res_payload = {
             "id": mb_id,
             "tenant_id": t_id,
             "email_address": email,
@@ -635,13 +862,18 @@ class InboxRotator:
             "operator_id": operator_id,
             "owner_username": owner,
             "provider": eff_provider,
+            "provider_hint": prov_defs.get("provider_hint", eff_provider),
+            "mx_host": prov_defs.get("mx_host", ""),
             "workspace_mode": w_mode,
             "smtp_host": eff_smtp_host,
             "smtp_port": eff_smtp_port,
             "imap_host": eff_imap_host,
             "imap_port": eff_imap_port,
-            "webhook_url": webhook_url.strip()
+            "webhook_url": webhook_url.strip(),
+            "dns_health": dns_health,
         }
+        res_payload.update(compute_mailbox_health(res_payload))
+        return res_payload
 
     def seed_test_mailboxes_for_tests(self, operator_id: Optional[str] = None) -> None:
         """Explicit fixture helper strictly for automated unit tests."""

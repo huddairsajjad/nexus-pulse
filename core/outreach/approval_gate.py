@@ -14,8 +14,9 @@ import random
 import urllib.parse
 import smtplib
 import logging
+import time
 from email.mime.text import MIMEText
-from email.utils import formatdate, make_msgid
+from email.utils import formataddr, formatdate, make_msgid
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 from database.db_engine import get_db_engine
@@ -62,14 +63,38 @@ def strip_links_and_html(content: str) -> str:
     return clean.strip()
 
 
-def _send_webhook_request(webhook_url: str, payload: dict, max_retries: int = 3) -> dict:
-    """
-    Sends HTTPS POST request to Webhook relay with retry queue and exponential backoff.
-    Follows redirects (e.g. Google Apps Script 302 -> script.googleusercontent.com) with
-    a 15-second timeout and validates live 200 OK JSON/text confirmation.
-    """
-    import time
+def _strip_contact_prefix(name: Optional[str], domain: str = "") -> str:
+    """Removes noisy leading 'Contact ' / 'Contact Us' prefixes from company names."""
+    raw = str(name or "").strip()
+    if raw:
+        cleaned = re.sub(r'^(?:contact\s+us\s*[:\-–—]?\s*|contact\s+)', '', raw, flags=re.IGNORECASE).strip()
+        if cleaned and cleaned.lower() not in ("contact", "contact us"):
+            return cleaned
+    if domain:
+        return LeadValidationFilter.extract_brand_name_from_domain(domain)
+    return raw
 
+
+def _decode_and_clean_phone(raw_phone: Optional[str]) -> str:
+    """Decodes URL-encoded phone strings (e.g. %2B61...) into clean readable numbers."""
+    s = urllib.parse.unquote(str(raw_phone or "").strip())
+    if s.lower().startswith("tel:"):
+        s = s[4:].strip()
+    s = re.sub(r'\s+', ' ', s).strip()
+    if not s or s.upper() == "N/A":
+        return "N/A"
+    digits = re.sub(r'\D', '', s)
+    if len(digits) < 7:
+        return "N/A"
+    return s
+
+
+def _send_webhook_request(webhook_url: str, payload: dict, max_retries: int = 2) -> dict:
+    """
+    Sends HTTPS POST request to Webhook relay with retry queue and bounded backoff.
+    Follows redirects (e.g. Google Apps Script 302 -> script.googleusercontent.com) with
+    a 15-second per-attempt timeout and validates live 200 OK JSON/text confirmation.
+    """
     def _parse_response(status_code: int, resp_obj) -> tuple[Optional[dict], Optional[str]]:
         if status_code != 200:
             text_preview = (getattr(resp_obj, "text", "") or "")[:120]
@@ -113,7 +138,7 @@ def _send_webhook_request(webhook_url: str, payload: dict, max_retries: int = 3)
             last_err = f"{type(e).__name__}: {str(e)}"
 
         if attempt < max_retries:
-            backoff_sleep = 0.5 * (2 ** (attempt - 1))
+            backoff_sleep = 0.25 * (2 ** (attempt - 1))
             time.sleep(backoff_sleep)
 
     logger.warning(f"[WEBHOOK RELAY] Delivery attempt failed after {max_retries} retries ({last_err})")
@@ -202,7 +227,10 @@ class HumanApprovalGate:
                 "message": f"Recipient '{recipient}' dropped: {em_reason}"
             }
         recipient = clean_recip
-        company_name = LeadValidationFilter.clean_company_name(company_name, domain or "")
+        company_name = _strip_contact_prefix(
+            LeadValidationFilter.clean_company_name(company_name, domain or ""),
+            domain or "",
+        )
 
         # 1. Compliance & Deduplication Guard: Check Pipeline, Sent history, Blacklist & Suppression scoped to this user
         with self.db.get_connection() as conn:
@@ -283,7 +311,7 @@ class HumanApprovalGate:
 
         eff_mode = (workspace_mode or "google").strip().lower() or "google"
         eff_site = (website_url or (f"https://{domain}" if domain else "")).strip()
-        eff_phone = (phone_number or "N/A").strip() or "N/A"
+        eff_phone = _decode_and_clean_phone(phone_number)
 
         # Automatically map lead to matching available mailbox for this user & mode
         mb = self.rotator.get_next_available_mailbox(
@@ -478,7 +506,8 @@ class HumanApprovalGate:
             recipient = edited_recipient.strip().lower() if edited_recipient and edited_recipient.strip() else (row["recipient"] or "").strip().lower()
             if "@" not in recipient:
                 raise ValueError("Valid recipient email address is required.")
-            company = edited_company_name.strip() if edited_company_name and edited_company_name.strip() else row["company_name"]
+            company_raw = edited_company_name.strip() if edited_company_name and edited_company_name.strip() else row["company_name"]
+            company = _strip_contact_prefix(company_raw, recipient.split("@")[-1] if "@" in recipient else "")
 
             # If recipient was edited, update unsubscribe link in message body so it reflects actual recipient
             if edited_recipient and edited_recipient.strip() and edited_recipient.strip().lower() != row["recipient"].strip().lower():
@@ -768,6 +797,15 @@ class HumanApprovalGate:
         op_id = (operator_id or "").strip()
         owner = (owner_username or "").strip().lower()
         t_id = (tenant_id or "").strip()
+        lock_id = uuid.uuid4().hex
+        mongo_engine = None
+        mongo_claimed = False
+        try:
+            from database.mongo_engine import get_mongo_engine
+            mongo_engine = get_mongo_engine()
+        except Exception:
+            mongo_engine = None
+
         with self.db.get_connection() as conn:
             row = conn.execute("SELECT * FROM outreach_queue WHERE id = ?", (queue_id,)).fetchone()
             if not row:
@@ -775,7 +813,6 @@ class HumanApprovalGate:
             if not row:
                 raise ValueError(f"Queue item '{queue_id}' not found.")
 
-            # Convert sqlite3.Row to dict for safe attribute access
             row = dict(row)
             row_owner = (row.get("owner_username") or "").strip().lower()
             row_op = (row.get("operator_id") or "").strip()
@@ -785,16 +822,89 @@ class HumanApprovalGate:
             effective_tid = t_id or (row.get("tenant_id") or "").strip() or target_op or target_owner
             self._assert_tenant_access(row, op_id, owner, action_label="dispatch outreach", tenant_id=effective_tid)
 
-            if row["status"] == "PENDING_APPROVAL":
-                # Auto-authorize on direct manual dispatch request
-                conn.execute("""
-                    UPDATE outreach_queue
-                    SET status = 'APPROVED', approved_by = ?, approved_at = CURRENT_TIMESTAMP
-                    WHERE id = ?
-                """, (owner or op_id or "operator", queue_id))
-                row["status"] = "APPROVED"
-            elif row["status"] not in ("APPROVED", "SCHEDULED", "FAILED"):
+            # Atomic Single-Send Idempotency Claim (MongoDB + SQLite)
+            if mongo_engine and mongo_engine.db is not None:
+                claim_res = mongo_engine.claim_outreach_dispatch_lock(
+                    queue_id=queue_id,
+                    owner_username=target_owner,
+                    operator_id=target_op,
+                    tenant_id=effective_tid,
+                    lock_id=lock_id,
+                )
+                if claim_res.get("claimed") and not claim_res.get("no_mongo"):
+                    mongo_claimed = True
+                elif not claim_res.get("not_found") and not claim_res.get("no_mongo"):
+                    c_stat = (claim_res.get("status") or "").upper()
+                    if c_stat == "SENT":
+                        return {
+                            "success": False,
+                            "already_dispatched": True,
+                            "status": "SENT",
+                            "reason": "ALREADY_DISPATCHED",
+                            "message": "This lead has already been dispatched.",
+                            "recipient": row.get("recipient", ""),
+                        }
+                    if c_stat == "DISPATCHING":
+                        return {
+                            "success": False,
+                            "status": "DISPATCHING",
+                            "reason": "DISPATCH_IN_PROGRESS",
+                            "message": "Dispatch already in progress for this lead.",
+                            "recipient": row.get("recipient", ""),
+                        }
+                    raise PermissionError(f"CANNOT DISPATCH: Item is in '{c_stat}' state. Manual approval required.")
+
+            cur_sql_status = (row.get("status") or "").upper()
+            if cur_sql_status == "SENT":
+                if mongo_claimed and mongo_engine:
+                    mongo_engine.release_outreach_dispatch_lock(queue_id, lock_id, restore_status="SENT", owner_username=target_owner, operator_id=target_op, tenant_id=effective_tid)
+                return {
+                    "success": False,
+                    "already_dispatched": True,
+                    "status": "SENT",
+                    "reason": "ALREADY_DISPATCHED",
+                    "message": "This lead has already been dispatched.",
+                    "recipient": row.get("recipient", ""),
+                }
+            if cur_sql_status == "DISPATCHING":
+                if mongo_claimed and mongo_engine:
+                    mongo_engine.release_outreach_dispatch_lock(queue_id, lock_id, restore_status="APPROVED", owner_username=target_owner, operator_id=target_op, tenant_id=effective_tid)
+                return {
+                    "success": False,
+                    "status": "DISPATCHING",
+                    "reason": "DISPATCH_IN_PROGRESS",
+                    "message": "Dispatch already in progress for this lead.",
+                    "recipient": row.get("recipient", ""),
+                }
+            if cur_sql_status not in ("PENDING_APPROVAL", "APPROVED", "SCHEDULED", "FAILED"):
+                if mongo_claimed and mongo_engine:
+                    mongo_engine.release_outreach_dispatch_lock(queue_id, lock_id, restore_status=cur_sql_status, owner_username=target_owner, operator_id=target_op, tenant_id=effective_tid)
                 raise PermissionError(f"CANNOT DISPATCH: Item is in '{row['status']}' state. Manual approval required.")
+
+            claim_cur = conn.execute(
+                "UPDATE outreach_queue SET status = 'DISPATCHING' WHERE id = ? AND status IN ('PENDING_APPROVAL', 'APPROVED', 'SCHEDULED', 'FAILED')",
+                (queue_id,),
+            )
+            if claim_cur.rowcount == 0:
+                if mongo_claimed and mongo_engine:
+                    mongo_engine.release_outreach_dispatch_lock(queue_id, lock_id, restore_status="APPROVED", owner_username=target_owner, operator_id=target_op, tenant_id=effective_tid)
+                return {
+                    "success": False,
+                    "reason": "DISPATCH_IN_PROGRESS",
+                    "message": "Dispatch already claimed by another worker.",
+                    "recipient": row.get("recipient", ""),
+                }
+            if cur_sql_status == "PENDING_APPROVAL":
+                conn.execute(
+                    "UPDATE outreach_queue SET approved_by = ?, approved_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (owner or op_id or "operator", queue_id),
+                )
+            conn.commit()
+
+        lock_committed = False
+        lock_restore_status = "APPROVED"
+        lock_failure_reason: Optional[str] = None
+        with self.db.get_connection() as conn:
 
             recip_clean = row["recipient"].strip().lower()
             recip_dom = recip_clean.split("@")[-1] if "@" in recip_clean else recip_clean
@@ -842,6 +952,8 @@ class HumanApprovalGate:
 
             if is_unsub or is_bl or suppressed_entry:
                 sup_reason = "UNSUBSCRIBE" if is_unsub else (bl_reason or suppressed_entry["reason"])
+                lock_restore_status = "SUPPRESSED"
+                lock_failure_reason = f"Suppressed: {sup_reason}"
                 conn.execute("""
                     UPDATE outreach_queue
                     SET status = 'SUPPRESSED', scheduled_for = NULL, bounce_reason = ?
@@ -876,6 +988,7 @@ class HumanApprovalGate:
                     bypass_window=False,
                     city=city_hint,
                 )
+                lock_restore_status = "SCHEDULED"
                 conn.execute("""
                     UPDATE outreach_queue
                     SET status = 'SCHEDULED', scheduled_for = ?
@@ -978,194 +1091,243 @@ class HumanApprovalGate:
 
             mb = dict(mb_record)
 
-            # Mailbox configuration
-            smtp_host = (mb.get("smtp_host") or "").strip() or "smtp.gmail.com"
-            smtp_port = int(mb.get("smtp_port") or 587)
-            sender_email = (mb.get("email_address") or "").strip()
-            smtp_user = (mb.get("smtp_username") or "").strip() or sender_email
-            raw_pwd = mb.get("smtp_password") or ""
-            # App Password Sanitization: strip all accidental whitespace
-            smtp_pwd = re.sub(r'\s+', '', raw_pwd)
-            display_name = (mb.get("display_name") or "").strip()
+        try:
 
-            # Anti-Spam Spintax + Link-Free Plain-Text Sanitization (FIX-SPAM):
-            raw_subj = self.template_manager.resolve_spintax(row["subject"] or "", seed=queue_id)
-            raw_body = self.template_manager.resolve_spintax(row["message_body"] or "", seed=queue_id)
-            msg_body = strip_links_and_html(raw_body)
-            opt_out_footer = '\n\n---\nIf you prefer not to receive future emails, please reply "STOP" to opt out.'
-            if 'reply "stop"' not in msg_body.lower() and "reply 'stop'" not in msg_body.lower():
-                msg_body = msg_body.rstrip() + opt_out_footer
+                # Mailbox configuration & Anti-Spam MIME Formatting
+                sender_email = (mb.get("email_address") or "").strip()
+                display_name = (mb.get("display_name") or "").strip()
 
-            clean_subject = self.template_manager.sanitize_content(raw_subj, msg_body)["subject"]
-            recip_actual = recip_clean
+                # Anti-Spam Spintax + Link-Free Plain-Text Sanitization (FIX-SPAM):
+                raw_subj = self.template_manager.resolve_spintax(row["subject"] or "", seed=queue_id)
+                raw_body = self.template_manager.resolve_spintax(row["message_body"] or "", seed=queue_id)
+                msg_body = strip_links_and_html(raw_body)
+                opt_out_footer = '\n\n---\nIf you prefer not to receive future emails, please reply "STOP" to opt out.'
+                if 'reply "stop"' not in msg_body.lower() and "reply 'stop'" not in msg_body.lower():
+                    msg_body = msg_body.rstrip() + opt_out_footer
 
-            # Build MIME Message with clean standard deliverability headers
-            # (MIMEText already sets Content-Type: text/plain; charset="utf-8" — never duplicate it)
-            msg = MIMEText(msg_body, "plain", "utf-8")
-            if display_name:
-                msg["From"] = f"{display_name} <{sender_email}>"
-                msg["Reply-To"] = f"{display_name} <{sender_email}>"
-            else:
-                msg["From"] = sender_email
-                msg["Reply-To"] = sender_email
-            msg["To"] = recip_actual
-            msg["Subject"] = clean_subject
-            msg["Date"] = formatdate(localtime=True)
-            sender_domain = sender_email.split("@")[-1] if "@" in sender_email else "gmail.com"
-            tracking_id = row["tracking_id"] or str(uuid.uuid4())
-            msg_id_val = f"<{tracking_id}@{sender_domain}>"
-            msg["Message-ID"] = msg_id_val
-
-            # Priority 1: Check if Mailbox has its own Webhook URL, or fall back to GMAIL_WEBHOOK_URL env
-            mailbox_webhook = (mb.get("webhook_url") or "").strip()
-            env_webhook = os.getenv("GMAIL_WEBHOOK_URL", "").strip()
-            active_webhook = mailbox_webhook or env_webhook
-
-            dispatched_successfully = False
-            dispatch_method = "SMTP"
-            webhook_err_msg = None
-
-            if active_webhook:
+                clean_subject = self.template_manager.sanitize_content(raw_subj, msg_body)["subject"]
+                recip_actual = recip_clean
+                tracking_id = row["tracking_id"] or str(uuid.uuid4())
+                env_webhook = (
+                    os.getenv("GMAIL_WEBHOOK_URL", "").strip()
+                    or os.getenv("OUTBOUND_RELAY_WEBHOOK_URL", "").strip()
+                )
                 webhook_secret = os.getenv("GMAIL_WEBHOOK_SECRET", "NEXUS_PULSE_2026")
-                payload = {
-                    "secret": webhook_secret,
-                    "to": recip_actual,
-                    "recipient": recip_actual,
-                    "subject": clean_subject,
-                    "body": msg_body,
-                    "sender_name": display_name or "H.Huddair"
-                }
-                try:
-                    logger.info(f"[WEBHOOK DISPATCH] Posting to Apps Script relay for {sender_email} -> {recip_actual}...")
-                    resp_json = _send_webhook_request(active_webhook, payload)
-                    is_success = False
-                    if isinstance(resp_json, dict):
-                        st = str(resp_json.get("status", "")).strip().lower()
-                        ok_val = resp_json.get("ok")
-                        succ_val = resp_json.get("success")
-                        if ok_val is False or succ_val is False or st in ("error", "failed", "unauthorized"):
-                            is_success = False
-                        elif (
-                            ok_val is True
-                            or succ_val is True
-                            or st in ("success", "ok", "delivered", "sent")
-                        ):
-                            is_success = True
-                        elif "raw" in resp_json:
-                            raw_low = str(resp_json["raw"]).lower()
-                            if "<html" not in raw_low and "<!doctype" not in raw_low and re.search(r"\b(ok|success|sent|delivered)\b", raw_low):
-                                is_success = True
 
-                    if is_success:
-                        dispatched_successfully = True
-                        dispatch_method = "WEBHOOK"
-                        logger.info(f"[WEBHOOK RELAY 200 OK] Dispatched outreach to {row['recipient']} via {sender_email}.")
-                    else:
-                        webhook_err_msg = resp_json.get("message") or resp_json.get("error") if isinstance(resp_json, dict) else str(resp_json)
-                        logger.warning(f"[WEBHOOK RELAY] Status: {webhook_err_msg}. Falling back to SMTP...")
-                except Exception as wh_ex:
-                    webhook_err_msg = f"{type(wh_ex).__name__}: {str(wh_ex)}"
-                    logger.warning(f"[WEBHOOK RELAY] {webhook_err_msg}. Falling back to SMTP...")
-
-            # Priority 2: Fallback to SMTP transmission if webhook was not active or failed
-            if not dispatched_successfully:
-                if not smtp_user or not smtp_pwd:
-                    err_msg = f"Mailbox '{sender_email}' is missing SMTP credentials (username or App Password)."
-                    if webhook_err_msg:
-                        err_msg += f" (Webhook attempt also failed: {webhook_err_msg})"
-                    logger.error(f"[DISPATCH FAILED] {err_msg}")
-                    conn.execute("""
-                        UPDATE outreach_queue
-                        SET status = 'APPROVED', bounce_reason = ?
-                        WHERE id = ?
-                    """, (f"Dispatch Error: {err_msg}", queue_id))
+                # Resolve optional Reply-To failover if primary mailbox's direct IMAP is blocked (e.g. M365 basic auth disabled)
+                smart_reply_to = ""
+                if mb.get("imap_ok") is False and (target_op or target_owner):
                     try:
-                        conn.execute("""
-                            INSERT INTO operator_sessions (user_id, username, action, detail, device_id)
-                            VALUES (?, ?, 'DISPATCH_ERROR', ?, 'CLOUD_RELAY')
-                        """, (
-                            target_op or "system",
-                            row.get("approved_by") or "operator",
-                            f"Missing credentials for {recip_clean} via {sender_email}: {err_msg}"
-                        ))
+                        sibs = self.rotator.find_fallback_mailboxes(
+                            exclude_ids=[str(mb.get("id") or ""), sender_email],
+                            operator_id=target_op,
+                            owner_username=target_owner,
+                            tenant_id=effective_tid,
+                            workspace_mode=row.get("workspace_mode"),
+                        )
+                        healthy_imap_sib = next((s for s in sibs if s.get("imap_ok") is True and s.get("email_address")), None)
+                        if healthy_imap_sib:
+                            smart_reply_to = healthy_imap_sib["email_address"].strip()
                     except Exception:
                         pass
-                    conn.commit()
-                    return {
-                        "success": False,
-                        "reason": "MISSING_CREDENTIALS",
-                        "message": err_msg,
-                        "recipient": row["recipient"],
-                        "dispatched_via": sender_email
+
+                def _build_mime(from_addr: str, disp: str, reply_addr: str) -> tuple[MIMEText, str]:
+                    m = MIMEText(msg_body, "plain", "utf-8")
+                    m["From"] = formataddr((disp, from_addr)) if disp else from_addr
+                    r_addr = reply_addr or from_addr
+                    m["Reply-To"] = formataddr((disp, r_addr)) if (disp and r_addr == from_addr) else r_addr
+                    m["To"] = recip_actual
+                    m["Subject"] = clean_subject
+                    m["Date"] = formatdate(localtime=True)
+                    dom_s = from_addr.split("@")[-1] if "@" in from_addr else "gmail.com"
+                    mid = f"<{tracking_id}@{dom_s}>"
+                    m["Message-ID"] = mid
+                    return m, mid
+
+                def _try_webhook(url_wh: str, from_addr: str, disp: str, prov_name: str, reply_addr: str) -> tuple[bool, Optional[str]]:
+                    payload = {
+                        "secret": webhook_secret,
+                        "to": recip_actual,
+                        "recipient": recip_actual,
+                        "subject": clean_subject,
+                        "body": msg_body,
+                        "sender_name": disp or "H.Huddair",
+                        "from_email": from_addr,
+                        "reply_to": reply_addr or from_addr,
+                        "provider": prov_name,
                     }
+                    try:
+                        logger.info(f"[WEBHOOK DISPATCH] Posting to relay for {from_addr} -> {recip_actual}...")
+                        resp_json = _send_webhook_request(url_wh, payload, max_retries=2)
+                        is_success = False
+                        if isinstance(resp_json, dict):
+                            st = str(resp_json.get("status", "")).strip().lower()
+                            ok_val = resp_json.get("ok")
+                            succ_val = resp_json.get("success")
+                            if ok_val is False or succ_val is False or st in ("error", "failed", "unauthorized"):
+                                is_success = False
+                            elif ok_val is True or succ_val is True or st in ("success", "ok", "delivered", "sent"):
+                                is_success = True
+                            elif "raw" in resp_json:
+                                raw_low = str(resp_json["raw"]).lower()
+                                if "<html" not in raw_low and "<!doctype" not in raw_low and re.search(r"\b(ok|success|sent|delivered)\b", raw_low):
+                                    is_success = True
+                        if is_success:
+                            return True, None
+                        err_m = resp_json.get("message") or resp_json.get("error") if isinstance(resp_json, dict) else str(resp_json)
+                        return False, str(err_m or "Webhook returned non-success status")
+                    except Exception as wh_ex:
+                        return False, f"{type(wh_ex).__name__}: {str(wh_ex)}"
 
-                try:
-                    from .inbox_rotator import build_smtp_candidates
-                    smtp_cands = build_smtp_candidates(
-                        sender_email,
-                        provider=mb.get("provider"),
-                        primary_host=smtp_host,
-                        primary_port=smtp_port,
-                    )
-                    last_smtp_ex: Optional[Exception] = None
-                    sent_ok = False
-                    for cand_host, cand_port in smtp_cands:
-                        server = None
-                        try:
-                            logger.info(f"[SMTP DISPATCH] Trying {cand_host}:{cand_port} for {sender_email} -> {row['recipient']}...")
-                            if cand_port == 465:
-                                server = smtplib.SMTP_SSL(cand_host, cand_port, timeout=12.0)
-                                server.ehlo()
-                            else:
-                                server = smtplib.SMTP(cand_host, cand_port, timeout=12.0)
-                                server.ehlo()
-                                server.starttls()
-                                server.ehlo()
+                def _try_mailbox_transport(cand_mb: Dict[str, Any], allow_env_wh_first: bool = True, smtp_budget_s: float = 14.0) -> tuple[bool, str, Optional[str], Optional[Exception], str]:
+                    c_sender = (cand_mb.get("email_address") or "").strip()
+                    c_disp = (cand_mb.get("display_name") or "").strip()
+                    c_host = (cand_mb.get("smtp_host") or "").strip() or "smtp.gmail.com"
+                    c_port = int(cand_mb.get("smtp_port") or 587)
+                    c_user = (cand_mb.get("smtp_username") or "").strip() or c_sender
+                    c_pwd = re.sub(r'\s+', '', cand_mb.get("smtp_password") or "")
+                    c_wh = (cand_mb.get("webhook_url") or "").strip()
+                    c_prov = (cand_mb.get("provider") or "google").strip().lower()
+                    c_reply_to = smart_reply_to or c_sender
+                    c_msg, c_mid = _build_mime(c_sender, c_disp, c_reply_to)
+                    c_wh_err: Optional[str] = None
 
-                            server.login(smtp_user, smtp_pwd)
-                            send_errs = server.sendmail(sender_email, [recip_actual], msg.as_string())
-                            server.quit()
-                            if send_errs:
-                                raise smtplib.SMTPException(f"Recipients refused by server: {send_errs}")
+                    # Priority 1: Explicit mailbox webhook (or env webhook for Google provider first)
+                    first_wh = c_wh or (env_webhook if (allow_env_wh_first and c_prov in ("google", "gmail", "")) else "")
+                    if first_wh:
+                        ok_w, w_err = _try_webhook(first_wh, c_sender, c_disp, c_prov, c_reply_to)
+                        if ok_w:
+                            return True, "WEBHOOK", None, None, c_mid
+                        c_wh_err = w_err
+                        logger.warning(f"[WEBHOOK RELAY] {c_wh_err}. Falling back to SMTP...")
 
-                            # Persist working fallback host/port if different from configured primary
-                            if (cand_host, cand_port) != (smtp_host, smtp_port):
+                    # Priority 2: Bounded SMTP transmission across MX/provider candidates
+                    last_ex: Optional[Exception] = None
+                    if c_user and c_pwd:
+                        from .inbox_rotator import build_smtp_candidates
+                        smtp_cands = build_smtp_candidates(c_sender, provider=c_prov, primary_host=c_host, primary_port=c_port)
+                        smtp_start = time.monotonic()
+                        for cand_h, cand_p in smtp_cands[:6]:
+                            if (time.monotonic() - smtp_start) >= smtp_budget_s:
+                                last_ex = TimeoutError(f"SMTP dispatch exceeded {int(smtp_budget_s)}s connection budget")
+                                break
+                            server = None
+                            try:
+                                logger.info(f"[SMTP DISPATCH] Trying {cand_h}:{cand_p} for {c_sender} -> {recip_actual}...")
+                                if cand_p == 465:
+                                    server = smtplib.SMTP_SSL(cand_h, cand_p, timeout=5.0)
+                                    server.ehlo()
+                                else:
+                                    server = smtplib.SMTP(cand_h, cand_p, timeout=5.0)
+                                    server.ehlo()
+                                    server.starttls()
+                                    server.ehlo()
+                                server.login(c_user, c_pwd)
+                                send_errs = server.sendmail(c_sender, [recip_actual], c_msg.as_string())
+                                server.quit()
+                                if send_errs:
+                                    raise smtplib.SMTPException(f"Recipients refused by server: {send_errs}")
+                                if (cand_h, cand_p) != (c_host, c_port) and cand_mb.get("id"):
+                                    try:
+                                        with self.db.get_connection() as uconn:
+                                            uconn.execute("UPDATE mailbox_rotator SET smtp_host = ?, smtp_port = ? WHERE id = ?", (cand_h, cand_p, cand_mb["id"]))
+                                            uconn.commit()
+                                        if mongo_engine and mongo_engine.db is not None:
+                                            mongo_engine.db.mailboxes.update_one(
+                                                {"$or": [{"id": cand_mb["id"]}, {"mailbox_id": cand_mb["id"]}]},
+                                                {"$set": {"smtp_host": cand_h, "smtp_port": cand_p}},
+                                            )
+                                    except Exception:
+                                        pass
+                                return True, "SMTP", c_wh_err, None, c_mid
+                            except Exception as cand_ex:
+                                last_ex = cand_ex
                                 try:
-                                    conn.execute(
-                                        "UPDATE mailbox_rotator SET smtp_host = ?, smtp_port = ? WHERE id = ?",
-                                        (cand_host, cand_port, mb["id"]),
-                                    )
-                                    from database.mongo_engine import get_mongo_engine
-                                    _mx_u = get_mongo_engine()
-                                    if _mx_u and _mx_u.db is not None:
-                                        _mx_u.db.mailboxes.update_one(
-                                            {"$or": [{"id": mb["id"]}, {"mailbox_id": mb["id"]}]},
-                                            {"$set": {"smtp_host": cand_host, "smtp_port": cand_port}},
-                                        )
+                                    if server:
+                                        server.close()
                                 except Exception:
                                     pass
-                            sent_ok = True
-                            break
-                        except Exception as cand_ex:
-                            last_smtp_ex = cand_ex
-                            try:
-                                if server:
-                                    server.close()
-                            except Exception:
-                                pass
-                            # Only retry alternate ports/hosts on network/timeout/connection failures
-                            if isinstance(cand_ex, (TimeoutError, ConnectionRefusedError, OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)):
-                                continue
-                            raise
+                                if isinstance(cand_ex, (TimeoutError, ConnectionRefusedError, OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)):
+                                    continue
+                                break
+                    elif not first_wh:
+                        last_ex = RuntimeError(f"Mailbox '{c_sender}' is missing SMTP credentials and has no Webhook configured.")
 
-                    if not sent_ok:
-                        raise last_smtp_ex or smtplib.SMTPException("All SMTP fallback routes failed.")
+                    # Priority 3: Graceful Relay Auto-Fallback for M365 / Custom SMTP when Basic Auth disabled or SMTP blocked
+                    if not c_wh and env_webhook and env_webhook != first_wh:
+                        ok_rel, rel_err = _try_webhook(env_webhook, c_sender, c_disp, c_prov, c_reply_to)
+                        if ok_rel:
+                            return True, "WEBHOOK_RELAY", None, None, c_mid
+                        c_wh_err = rel_err or c_wh_err
 
-                    dispatched_successfully = True
-                    dispatch_method = "SMTP"
-                    logger.info(f"[SMTP DISPATCH SUCCESS 250 OK] Email dispatched to {row['recipient']} via {sender_email}.")
+                    return False, "SMTP", c_wh_err, last_ex, c_mid
 
-                except Exception as smtp_ex:
+                used_mb = mb
+                dispatched_successfully, dispatch_method, webhook_err_msg, last_smtp_ex, msg_id_val = _try_mailbox_transport(mb)
+
+                # Priority 4: Auto-failover to another healthy mailbox owned by the SAME operator/tenant
+                if not dispatched_successfully and (target_op or target_owner):
+                    is_recip_bounce_check = bool(
+                        last_smtp_ex and (
+                            isinstance(last_smtp_ex, smtplib.SMTPRecipientsRefused)
+                            or any(code in str(last_smtp_ex) for code in ("550", "551", "552", "553", "554", "user unknown", "no such user"))
+                        )
+                    )
+                    if not is_recip_bounce_check:
+                        try:
+                            alt_mbs = self.rotator.find_fallback_mailboxes(
+                                exclude_ids=[str(mb.get("id") or ""), sender_email],
+                                operator_id=target_op,
+                                owner_username=target_owner,
+                                tenant_id=effective_tid,
+                                workspace_mode=row.get("workspace_mode"),
+                            )
+                            for alt_mb in alt_mbs[:2]:
+                                ok_a, meth_a, wh_e_a, ex_a, mid_a = _try_mailbox_transport(alt_mb, smtp_budget_s=8.0)
+                                if ok_a:
+                                    used_mb = alt_mb
+                                    dispatched_successfully = True
+                                    dispatch_method = f"{meth_a}_FAILOVER"
+                                    msg_id_val = mid_a
+                                    logger.info(f"[AUTO-FAILOVER] Primary {sender_email} blocked; dispatched cleanly via {alt_mb.get('email_address')}")
+                                    break
+                        except Exception:
+                            pass
+
+                if not dispatched_successfully:
+                    if last_smtp_ex is None and not (mb.get("smtp_username") or mb.get("email_address")) or (last_smtp_ex and "missing SMTP credentials" in str(last_smtp_ex) and not mb.get("webhook_url")):
+                        err_msg = f"Mailbox '{sender_email}' is missing SMTP credentials (username or App Password)."
+                        if webhook_err_msg:
+                            err_msg += f" (Webhook attempt also failed: {webhook_err_msg})"
+                        logger.error(f"[DISPATCH FAILED] {err_msg}")
+                        lock_restore_status = "APPROVED"
+                        lock_failure_reason = f"Dispatch Error: {err_msg}"
+                        with self.db.get_connection() as fconn:
+                            fconn.execute(
+                                "UPDATE outreach_queue SET status = 'APPROVED', bounce_reason = ? WHERE id = ?",
+                                (lock_failure_reason, queue_id),
+                            )
+                            fconn.commit()
+                        if mongo_engine and mongo_engine.db is not None:
+                            mongo_engine.record_dispatch_failure(
+                                queue_id=queue_id,
+                                recipient_email=recip_clean,
+                                failure_reason=lock_failure_reason,
+                                owner_username=target_owner,
+                                operator_id=target_op,
+                                tenant_id=effective_tid,
+                                lead_id=row.get("lead_id"),
+                            )
+                        return {
+                            "success": False,
+                            "reason": "MISSING_CREDENTIALS",
+                            "message": err_msg,
+                            "retryable": True,
+                            "recipient": row["recipient"],
+                            "dispatched_via": sender_email,
+                        }
+
+                    smtp_ex = last_smtp_ex or RuntimeError("All SMTP and relay routes failed.")
                     err_details = f"{type(smtp_ex).__name__}: {str(smtp_ex)}"
                     if webhook_err_msg:
                         err_details += f" (Webhook also failed: {webhook_err_msg})"
@@ -1174,150 +1336,176 @@ class HumanApprovalGate:
                         isinstance(smtp_ex, smtplib.SMTPRecipientsRefused)
                         or any(code in str(smtp_ex) for code in ("550", "551", "552", "553", "554", "user unknown", "no such user"))
                     )
-                    conn.execute("""
-                        UPDATE outreach_queue
-                        SET status = ?, bounce_reason = ?
-                        WHERE id = ?
-                    """, ("BOUNCED" if is_recipient_bounce else "APPROVED", f"Dispatch Error: {err_details}", queue_id))
+                    lock_restore_status = "BOUNCED" if is_recipient_bounce else "APPROVED"
+                    lock_failure_reason = f"Dispatch Error: {err_details}"
+                    with self.db.get_connection() as fconn:
+                        fconn.execute(
+                            "UPDATE outreach_queue SET status = ?, bounce_reason = ? WHERE id = ?",
+                            (lock_restore_status, lock_failure_reason, queue_id),
+                        )
+                        try:
+                            fconn.execute("""
+                                INSERT INTO operator_sessions (user_id, username, action, detail, device_id)
+                                VALUES (?, ?, 'DISPATCH_ERROR', ?, 'CLOUD_RELAY')
+                            """, (
+                                target_op or "system",
+                                row.get("approved_by") or "operator",
+                                f"Dispatch failed for {recip_clean} via {sender_email}: {err_details}"
+                            ))
+                        except Exception:
+                            pass
+                        fconn.commit()
                     try:
-                        conn.execute("""
-                            INSERT INTO operator_sessions (user_id, username, action, detail, device_id)
-                            VALUES (?, ?, 'DISPATCH_ERROR', ?, 'CLOUD_RELAY')
-                        """, (
-                            target_op or "system",
-                            row.get("approved_by") or "operator",
-                            f"Dispatch failed for {recip_clean} via {sender_email}: {err_details}"
-                        ))
+                        if mongo_engine and mongo_engine.db is not None:
+                            if is_recipient_bounce:
+                                mongo_engine.record_bounce(
+                                    queue_id=queue_id,
+                                    recipient_email=recip_clean,
+                                    bounce_reason=err_details,
+                                    owner_username=target_owner,
+                                    operator_id=target_op,
+                                    tenant_id=effective_tid,
+                                    lead_id=row.get("lead_id"),
+                                )
+                            else:
+                                mongo_engine.record_dispatch_failure(
+                                    queue_id=queue_id,
+                                    recipient_email=recip_clean,
+                                    failure_reason=err_details,
+                                    owner_username=target_owner,
+                                    operator_id=target_op,
+                                    tenant_id=effective_tid,
+                                    lead_id=row.get("lead_id"),
+                                )
                     except Exception:
                         pass
-                    try:
-                        from database.mongo_engine import get_mongo_engine
-                        mongo = get_mongo_engine()
-                        if is_recipient_bounce:
-                            mongo.record_bounce(
-                                queue_id=queue_id,
-                                recipient_email=recip_clean,
-                                bounce_reason=err_details,
-                                owner_username=target_owner,
-                                operator_id=target_op,
-                                tenant_id=effective_tid,
-                                lead_id=row.get("lead_id"),
-                            )
-                        else:
-                            mongo.record_dispatch_failure(
-                                queue_id=queue_id,
-                                recipient_email=recip_clean,
-                                failure_reason=err_details,
-                                owner_username=target_owner,
-                                operator_id=target_op,
-                                tenant_id=effective_tid,
-                                lead_id=row.get("lead_id"),
-                            )
-                    except Exception:
-                        pass
-                    conn.commit()
                     return {
                         "success": False,
                         "reason": "DISPATCH_FAILED",
                         "message": f"Dispatch failed: {err_details}",
+                        "retryable": not is_recipient_bounce,
                         "recipient": row["recipient"],
-                        "dispatched_via": sender_email
+                        "dispatched_via": sender_email,
                     }
 
-            # Increment daily send counter ONLY for this user's active mailbox upon verified dispatch
-            updated_mb = self.rotator.record_email_dispatched(
-                mb["id"],
-                operator_id=target_op,
-                owner_username=target_owner,
-                conn=conn,
-                tenant_id=effective_tid,
-            )
-            if quota_uid:
+                used_sender_email = (used_mb.get("email_address") or sender_email).strip()
+
+                # Increment daily send counter ONCE ONLY for the mailbox that succeeded
+                with self.db.get_connection() as conn:
+                    updated_mb = self.rotator.record_email_dispatched(
+                        used_mb["id"],
+                        operator_id=target_op,
+                        owner_username=target_owner,
+                        conn=conn,
+                        tenant_id=effective_tid,
+                    )
+                    if quota_uid:
+                        try:
+                            from auth.user_manager import get_user_manager
+                            get_user_manager().check_and_consume_quota(quota_uid, quota_type="send", amount=1, consume=True)
+                        except Exception:
+                            pass
+                    new_sent_today = updated_mb["sent_today"] if updated_mb else (int(used_mb.get("sent_today", 0)) + 1)
+                    remaining_quota = max(0, int(used_mb.get("daily_limit", 45)) - new_sent_today)
+
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    conn.execute("""
+                        UPDATE outreach_queue
+                        SET status = 'SENT',
+                            recipient = ?,
+                            subject = ?,
+                            sent_at = CURRENT_TIMESTAMP,
+                            dispatched_at = CURRENT_TIMESTAMP,
+                            scheduled_for = NULL,
+                            mailbox_used = ?,
+                            message_body = ?,
+                            bounce_reason = NULL,
+                            message_id = ?
+                        WHERE id = ?
+                    """, (recip_actual, clean_subject, used_sender_email, msg_body, msg_id_val, queue_id))
+
+                    # Record in operator_sessions audit log
+                    try:
+                        conn.execute("""
+                            INSERT INTO operator_sessions (user_id, username, action, detail, device_id)
+                            VALUES (?, ?, 'DISPATCH_EMAIL', ?, 'CLOUD_RELAY')
+                        """, (
+                            target_op or "system",
+                            row.get("approved_by") or "operator",
+                            f"Dispatched {dispatch_method} outreach to {recip_clean} via {used_sender_email} (queue_id: {queue_id})"
+                        ))
+                    except Exception:
+                        pass
+
+                    # Initialize 7-Day Follow-Up Sequence
+                    followup_id = str(uuid.uuid4())
+                    conn.execute("""
+                        INSERT INTO followup_sequences (
+                            id, lead_id, initial_outreach_id, recipient_email,
+                            initial_sent_at, followup_due_at, status
+                        ) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, datetime(CURRENT_TIMESTAMP, '+7 days'), 'PENDING')
+                    """, (followup_id, row["lead_id"] or queue_id, queue_id, recip_actual))
+
+                    conn.commit()
+                    lock_committed = True
+
+                # Sync dispatched state strictly for this user-owned lead in MongoDB
                 try:
-                    from auth.user_manager import get_user_manager
-                    get_user_manager().check_and_consume_quota(quota_uid, quota_type="send", amount=1, consume=True)
+                    if mongo_engine:
+                        mongo_engine.mark_lead_dispatched(
+                            queue_id=queue_id,
+                            lead_id=row.get("lead_id"),
+                            recipient_email=recip_actual,
+                            mailbox_used=used_sender_email,
+                            owner_username=target_owner,
+                            operator_id=target_op,
+                            delivery_method=dispatch_method,
+                            dispatched_at=now_iso,
+                            message_id=msg_id_val,
+                            tenant_id=effective_tid,
+                            subject=clean_subject,
+                            company_name=row.get("company_name"),
+                            message_body=msg_body,
+                        )
+                except Exception as ex:
+                    logger.warning(f"[DISPATCH] MongoDB dispatched sync notice: {ex}")
+
+                return {
+                    "success": True,
+                    "queue_id": queue_id,
+                    "status": "SENT",
+                    "recipient": recip_actual,
+                    "subject": clean_subject,
+                    "channel": row["channel"],
+                    "dispatched_via": used_sender_email,
+                    "sent_at": now_iso,
+                    "followup_scheduled_for_days": 7,
+                    "delivery_method": dispatch_method,
+                    "mailbox_daily_limit": int(used_mb.get("daily_limit", 45)),
+                    "sent_today": new_sent_today,
+                    "remaining_daily_quota": remaining_quota
+                }
+        finally:
+            if not lock_committed:
+                try:
+                    with self.db.get_connection() as rel_conn:
+                        rel_conn.execute(
+                            "UPDATE outreach_queue SET status = ? WHERE id = ? AND status = 'DISPATCHING'",
+                            (lock_restore_status, queue_id),
+                        )
+                        rel_conn.commit()
                 except Exception:
                     pass
-            new_sent_today = updated_mb["sent_today"] if updated_mb else (mb["sent_today"] + 1)
-            remaining_quota = max(0, mb["daily_limit"] - new_sent_today)
-
-            now_iso = datetime.now(timezone.utc).isoformat()
-            conn.execute("""
-                UPDATE outreach_queue
-                SET status = 'SENT',
-                    recipient = ?,
-                    subject = ?,
-                    sent_at = CURRENT_TIMESTAMP,
-                    dispatched_at = CURRENT_TIMESTAMP,
-                    scheduled_for = NULL,
-                    mailbox_used = ?,
-                    message_body = ?,
-                    bounce_reason = NULL,
-                    message_id = ?
-                WHERE id = ?
-            """, (recip_actual, clean_subject, sender_email, msg_body, msg_id_val, queue_id))
-
-            # Record in operator_sessions audit log
-            try:
-                conn.execute("""
-                    INSERT INTO operator_sessions (user_id, username, action, detail, device_id)
-                    VALUES (?, ?, 'DISPATCH_EMAIL', ?, 'CLOUD_RELAY')
-                """, (
-                    target_op or "system",
-                    row.get("approved_by") or "operator",
-                    f"Dispatched {dispatch_method} outreach to {recip_clean} via {sender_email} (queue_id: {queue_id})"
-                ))
-            except Exception:
-                pass
-
-            # Initialize 7-Day Follow-Up Sequence
-            followup_id = str(uuid.uuid4())
-            conn.execute("""
-                INSERT INTO followup_sequences (
-                    id, lead_id, initial_outreach_id, recipient_email,
-                    initial_sent_at, followup_due_at, status
-                ) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, datetime(CURRENT_TIMESTAMP, '+7 days'), 'PENDING')
-            """, (followup_id, row["lead_id"] or queue_id, queue_id, recip_actual))
-
-            conn.commit()
-
-            # Sync dispatched state strictly for this user-owned lead in MongoDB
-            try:
-                from database.mongo_engine import get_mongo_engine
-                mongo = get_mongo_engine()
-                mongo.mark_lead_dispatched(
-                    queue_id=queue_id,
-                    lead_id=row.get("lead_id"),
-                    recipient_email=recip_actual,
-                    mailbox_used=sender_email,
-                    owner_username=target_owner,
-                    operator_id=target_op,
-                    delivery_method=dispatch_method,
-                    dispatched_at=now_iso,
-                    message_id=msg_id_val,
-                    tenant_id=effective_tid,
-                    subject=clean_subject,
-                    company_name=row.get("company_name"),
-                    message_body=msg_body,
-                )
-            except Exception as ex:
-                logger.warning(f"[DISPATCH] MongoDB dispatched sync notice: {ex}")
-
-            return {
-                "success": True,
-                "queue_id": queue_id,
-                "status": "SENT",
-                "recipient": recip_actual,
-                "subject": clean_subject,
-                "channel": row["channel"],
-                "dispatched_via": sender_email,
-                "sent_at": now_iso,
-                "followup_scheduled_for_days": 7,
-                "delivery_method": dispatch_method,
-                "mailbox_daily_limit": mb["daily_limit"],
-                "sent_today": new_sent_today,
-                "remaining_daily_quota": remaining_quota
-            }
+                if mongo_claimed and mongo_engine:
+                    mongo_engine.release_outreach_dispatch_lock(
+                        queue_id=queue_id,
+                        lock_id=lock_id,
+                        restore_status=lock_restore_status,
+                        failure_reason=lock_failure_reason,
+                        owner_username=target_owner,
+                        operator_id=target_op,
+                        tenant_id=effective_tid,
+                    )
 
     def dispatch_ready_queue(
         self,
@@ -1495,7 +1683,12 @@ class HumanApprovalGate:
         except Exception as q_ex:
             logger.warning(f"[DISPATCH GATE] Quota check notice: {q_ex}")
 
+        batch_start = time.monotonic()
+        batch_budget_s = 42.0
         for idx, r in enumerate(rows):
+            if (time.monotonic() - batch_start) >= batch_budget_s:
+                logger.info(f"[DISPATCH_READY_QUEUE] Reached {int(batch_budget_s)}s interactive batch budget after {len(dispatched)} sent; remaining stay retryable.")
+                break
             q_id = r["id"]
             country = r["target_country"]
             recipient = r["recipient"]
@@ -1511,7 +1704,7 @@ class HumanApprovalGate:
             )
 
             if tz_eval["is_in_send_window"]:
-                # Human-like jitter pacing between consecutive dispatches (FIX-SPAM; skipped in test runs)
+                # Fast interactive jitter pacing (avoids HTTP/Gateway TimeoutError on manual Dispatch Now)
                 is_test_env = bool(os.getenv("PYTEST_CURRENT_TEST") or os.getenv("NEXUS_TEST_MODE") or os.getenv("TESTING"))
                 if idx > 0 and not is_test_env:
                     import random
@@ -1530,11 +1723,8 @@ class HumanApprovalGate:
                             "recipient": recipient,
                             "dispatched_via": res.get("dispatched_via")
                         })
-                        # Randomized human-like pacing delay (30-90s in production, 0.05-0.1s in tests)
-                        if idx < len(rows) - 1:
-                            is_test = bool(os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("TESTING") or os.environ.get("NEXUS_TEST_MODE"))
-                            delay = random.uniform(0.05, 0.1) if is_test else random.uniform(30.0, 90.0)
-                            logger.info(f"[HUMAN PACING] Staggering {delay:.1f}s before dispatching next queued email...")
+                        if idx < len(rows) - 1 and (time.monotonic() - batch_start) < (batch_budget_s - 5.0):
+                            delay = random.uniform(0.05, 0.1) if is_test_env else (random.uniform(0.4, 1.1) if bypass_window else random.uniform(3.0, 8.0))
                             time.sleep(delay)
                     else:
                         errors.append({

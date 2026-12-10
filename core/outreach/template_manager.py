@@ -28,16 +28,18 @@ class TemplateManager:
 
     def analyze_spam_triggers(self, subject: str, body: str) -> Dict[str, Any]:
         """
-        Lightweight spam-trigger analyzer:
-        Detects high-risk spam words, excessive exclamation marks, and ALL-CAPS subjects
-        to maximize inbox deliverability for cold outreach.
+        Primary-Inbox spam-trigger analyzer:
+        Detects high-risk promotional words, ALL-CAPS words/subjects, excessive punctuation,
+        dollar/currency hype, and embedded URLs that trigger Spam/Promotions tabs.
         """
         warnings: List[str] = []
         high_risk_words = [
             "100% free", "make money", "guaranteed profit", "risk-free", "buy now",
             "act now", "urgent response", "wire transfer", "no catch", "click here",
             "double your income", "winner", "cash bonus", "congratulations", "pure profit",
-            "risk free", "free money", "earn $"
+            "risk free", "free money", "earn $", "limited time", "exclusive offer",
+            "special promotion", "order now", "lowest price", "dear sir/madam",
+            "100% satisfied", "no obligation", "call immediately", "act immediately",
         ]
         sub_lower = (subject or "").lower()
         body_lower = (body or "").lower()
@@ -49,13 +51,21 @@ class TemplateManager:
         if re.search(r'https?://|www\.', subject or "", re.IGNORECASE):
             warnings.append("Subject contains URL/link. Never include links in subject lines.")
 
+        if re.search(r'(?:bit\.ly|tinyurl\.com|t\.co|goo\.gl|ow\.ly)/', body_lower):
+            warnings.append("URL shortener detected in body — strongly penalized by spam filters.")
+
         if (subject or "").count("!") > 1:
             warnings.append("Subject contains multiple exclamation marks (!). Reduces inbox placement.")
         elif (subject or "").endswith("!"):
             warnings.append("Subject ends with '!'. Recommended: Professional period or no punctuation.")
 
-        if (body or "").count("!") > 3:
-            warnings.append("Body contains excessive exclamation marks (>3). Use conversational tone.")
+        if (body or "").count("!") > 2:
+            warnings.append("Body contains excessive exclamation marks (>2). Use conversational tone.")
+
+        _allowed_caps = {"B2B", "MEP", "HVAC", "USA", "UK", "UAE", "API", "SAAS", "ROI", "PDF", "RFQ", "RFP", "BOQ", "LLC", "INC", "LTD", "BIM", "CAD", "AI", "CRM", "ERP", "STOP"}
+        caps_words = [w for w in re.findall(r'\b[A-Z]{3,}\b', body or "") if w not in _allowed_caps]
+        if len(caps_words) >= 3:
+            warnings.append(f"Body contains multiple ALL-CAPS words ({', '.join(caps_words[:3])}). Avoid shouting.")
 
         letters = [c for c in (subject or "") if c.isalpha()]
         if len(letters) >= 8:
@@ -63,7 +73,14 @@ class TemplateManager:
             if (upper_count / len(letters)) >= 0.6:
                 warnings.append("Subject line is in ALL-CAPS. Cold filters block heavily capitalized headers.")
 
-        score = max(0, 100 - (len(found_triggers) * 20) - (15 if (subject or "").count("!") > 1 else 0) - (25 if (len(letters) >= 8 and (upper_count / len(letters)) >= 0.6) else 0))
+        score = max(
+            0,
+            100
+            - (len(found_triggers) * 20)
+            - (15 if (subject or "").count("!") > 1 else 0)
+            - (10 if len(caps_words) >= 3 else 0)
+            - (25 if (len(letters) >= 8 and (upper_count / len(letters)) >= 0.6) else 0),
+        )
 
         return {
             "score": score,
@@ -735,8 +752,8 @@ class TemplateManager:
             subject_tpl = row["subject_template"]
             body_tpl = row["body_template"]
         else:
-            # Fallback dynamic copy without hardcoded names (Link-Free Plain-Text by default)
-            subject_tpl = "Commercial Inquiry - {{company_name}}"
+            # Conversational link-free plain-text default template tuned for Primary Inbox placement
+            subject_tpl = "Quick question regarding {{niche}} - {{company_name}}"
             body_tpl = (
                 "Hello Estimating & Project Management Team at {{company_name}},\n\n"
                 "We are reaching out to share our commercial capacity for upcoming {{niche}} projects in {{country}}.\n\n"
@@ -748,13 +765,14 @@ class TemplateManager:
                 "If you prefer not to receive future emails, please reply 'STOP' to opt out."
             )
 
+        clean_company = re.sub(r'^(?:contact\s+us\s*[:\-–—]?\s*|contact\s+)', '', str(company_name or ""), flags=re.IGNORECASE).strip() or (company_name or "")
         country_display = (country or "Europe").strip()
         if country_display.upper() in ("UK", "US", "USA", "UAE"):
             country_display = f"the {country_display.upper()}"
 
         # Interpolate variables
         replacements = {
-            "{{company_name}}": company_name,
+            "{{company_name}}": clean_company,
             "{{recipient_email}}": recipient_email,
             "{{niche}}": clean_niche or "Commercial Projects",
             "{{country}}": country_display,

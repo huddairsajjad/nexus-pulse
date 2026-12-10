@@ -89,6 +89,10 @@ DISCARD_DOMAINS = {
     "wixpress.com", "sentry-next.wixpress.com", "sentry.io",
     "lexisnexis.com", "m-w.com", "f6s.com", "imdb.com", "rottentomatoes.com",
     "yellowpages.", "houzz.", "checkatrade.", "bark.com",
+    "buildzoom.", "blockrenovation.", "govdelivery.", "homeadvisor.",
+    "angi.com", "angieslist.", "thumbtack.", "porch.com", "networx.",
+    "expertise.com", "upcity.", "goodfirms.", "thomasnet.", "manta.com",
+    "kompass.", "bizapedia.", "opencorporates.",
     "clutch.co", "trustpilot.", "glassdoor.", "indeed.", "example.com",
     "aeroleads.", "hunter.io", "apollo.io", "openai.", "chatgpt.",
     "slideshare.", "scribd.", "baidu.", "carigold.", "meta.com", "threads.net",
@@ -339,16 +343,28 @@ def resolve_serper_hl(country: str) -> str:
 # ===========================================================================
 # SearchDiscoveryAgent — Serper.dev Fast Lead Discovery Engine
 # ===========================================================================
+def _normalize_phone(raw_phone: Optional[str]) -> str:
+    """Decodes URL-encoded phone strings (e.g. %2B61...) and strips tel: prefixes cleanly."""
+    if not raw_phone:
+        return ""
+    p = urllib.parse.unquote(str(raw_phone).strip())
+    if p.lower().startswith("tel:"):
+        p = p[4:].strip()
+    p = p.split("?")[0].strip()
+    p = re.sub(r"\s+", " ", p).strip()
+    return p
+
+
 def _dedupe_phones(phones: List[str]) -> List[str]:
-    """Deduplicates phone numbers by normalized trailing digits while preserving clean formatting."""
+    """Decodes, normalizes, and deduplicates phone numbers by normalized trailing digits."""
     seen: Set[str] = set()
     cleaned: List[str] = []
     for raw in phones or []:
-        p = str(raw or "").strip()
+        p = _normalize_phone(str(raw or ""))
         if not p or p.upper() == "N/A":
             continue
         digits = re.sub(r"\D", "", p)
-        if len(digits) < 7:
+        if len(digits) < 7 or len(digits) > 15:
             continue
         key = digits[-10:] if len(digits) >= 10 else digits
         if key not in seen:
@@ -363,6 +379,8 @@ _LINKEDIN_NON_COMPANY_DOMAINS = (
     "reddit.com", "bloomberg.com", "apollo.io", "rocketreach.", "lusha.com",
     "signalhire.com", "contactout.com", "thebluebook.com", "linkedin.com", "facebook.com",
     "instagram.com", "x.com", "twitter.com", "youtube.com",
+    "buildzoom.", "blockrenovation.", "govdelivery.", "homeadvisor.", "angi.", "angieslist.",
+    "thumbtack.", "porch.com", "networx.", "expertise.com", "upcity.", "thomasnet.", "manta.com",
 )
 
 
@@ -523,7 +541,12 @@ class SearchDiscoveryAgent:
     # URL cleaning & validation helpers
     # ------------------------------------------------------------------
     @classmethod
-    def clean_candidate_url(cls, raw_url: str, workspace_mode: str = "google") -> Optional[str]:
+    def clean_candidate_url(
+        cls,
+        raw_url: str,
+        workspace_mode: str = "google",
+        linkedin_target_type: str = "",
+    ) -> Optional[str]:
         """Validates, unpacks, and normalises a raw search result URL for the target workspace_mode."""
         if not raw_url:
             return None
@@ -580,6 +603,9 @@ class SearchDiscoveryAgent:
             clean_path = (parsed.path or "").rstrip("/")
             low_p = clean_path.lower()
             if "/in/" not in low_p and "/company/" not in low_p:
+                return None
+            lt = (linkedin_target_type or "").strip().lower()
+            if lt in ("company", "companies", "organization", "business", "agency", "general contractor", "subcontractor", "contractor") and "/company/" not in low_p:
                 return None
             # Trim extra subpaths like /about, /posts, /jobs, /people so canonical profile/company URL is preserved
             m_li = re.match(r'^/(in|company)/([^/?#]+)', clean_path, flags=re.IGNORECASE)
@@ -1008,7 +1034,7 @@ class SearchDiscoveryAgent:
         def _register_candidate(raw_url: str, title: str = "", phone: str = "", address: str = "", source: str = "", snippet: str = "") -> bool:
             if not raw_url:
                 return False
-            clean_u = self.clean_candidate_url(raw_url, workspace_mode=mode)
+            clean_u = self.clean_candidate_url(raw_url, workspace_mode=mode, linkedin_target_type=linkedin_target_type)
             if not clean_u:
                 return False
             u_low = clean_u.lower().rstrip("/")
@@ -1369,6 +1395,9 @@ class DeepScraperAgent:
             r"\bsite\s*map\b",
         ]
 
+        def _strip_contact(val: str) -> str:
+            return re.sub(r'^(?:contact\s+us\s*[:\-–—]?\s*|contact\s+)', '', str(val or "").strip(), flags=re.IGNORECASE).strip()
+
         def is_generic_phrase(text: str) -> bool:
             if not text or len(text.strip()) <= 2:
                 return True
@@ -1387,8 +1416,22 @@ class DeepScraperAgent:
                 return True
             if any(re.search(pat, t_lower) for pat in GENERIC_SEO_PATTERNS):
                 return True
+            if any(re.search(pat, t_lower) for pat in (
+                r"\byour\s+trusted\s+(?:partner|choice|team|source|contractor)\b",
+                r"\bbuilding\s+(?:your|the)\s+(?:dreams|future|vision)\b",
+                r"\bquality\s+you\s+can\s+trust\b",
+                r"\bwhere\s+quality\s+meets\b",
+                r"\bmaking\s+your\s+vision\b",
+                r"\bdelivering\s+excellence\b",
+                r"\btransforming\s+the\s+way\b",
+                r"\bthe\s+future\s+of\b",
+                r"\byour\s+one[- ]stop\b",
+                r"\bserving\s+.+\s+since\s+\d{4}\b",
+                r"\bwe\s+(?:build|deliver|provide|create|specialize)\b",
+            )):
+                return True
             words = text.strip().split()
-            if len(words) > 7:
+            if len(words) > 6:
                 return True
             return False
 
@@ -1412,9 +1455,9 @@ class DeepScraperAgent:
                             continue
                         schema_type = str(item.get("@type", "")).lower()
                         if any(target in schema_type for target in ("organization", "business", "contractor", "corporation")):
-                            name_val = item.get("name") or item.get("legalName")
-                            if isinstance(name_val, str) and name_val.strip() and not is_generic_phrase(name_val):
-                                return name_val.strip()
+                            name_val = _strip_contact(item.get("name") or item.get("legalName") or "")
+                            if name_val and not is_generic_phrase(name_val):
+                                return name_val
             except Exception:
                 pass
 
@@ -1423,13 +1466,13 @@ class DeepScraperAgent:
             try:
                 og_site = soup.find("meta", property=re.compile(r"^og:site_name$", re.I)) or soup.find("meta", attrs={"name": re.compile(r"^og:site_name$", re.I)})
                 if og_site and og_site.get("content"):
-                    site_name = og_site["content"].strip()
+                    site_name = _strip_contact(og_site["content"])
                     if site_name and not is_generic_phrase(site_name) and len(site_name) >= 2:
                         return site_name
 
                 app_name = soup.find("meta", attrs={"name": re.compile(r"^application-name$", re.I)})
                 if app_name and app_name.get("content"):
-                    app_name_val = app_name["content"].strip()
+                    app_name_val = _strip_contact(app_name["content"])
                     if app_name_val and not is_generic_phrase(app_name_val) and len(app_name_val) >= 2:
                         return app_name_val
             except Exception:
@@ -1446,7 +1489,7 @@ class DeepScraperAgent:
                 "", raw_title, flags=re.IGNORECASE
             ).strip()
 
-            parts = [p.strip() for p in re.split(r'[\|\-\–\—•:]', cleaned) if p.strip()]
+            parts = [_strip_contact(p) for p in re.split(r'[\|\-\–\—•:]', cleaned) if p.strip()]
             valid_candidates = []
             for p in parts:
                 if len(p) >= 2 and not is_generic_phrase(p):
@@ -1659,7 +1702,7 @@ class DeepScraperAgent:
         for a_tag in soup.find_all("a", href=True):
             href = a_tag["href"].strip()
             if href.lower().startswith("tel:"):
-                phone_num = href[4:].strip()
+                phone_num = _normalize_phone(href[4:])
                 digits_only = re.sub(r'\D', '', phone_num)
                 if 7 <= len(digits_only) <= 15:
                     phones.add(phone_num)
@@ -1856,8 +1899,8 @@ class DeepScraperAgent:
                     if known_metadata:
                         k_title = (known_metadata.get("title") or "").strip()
                         if k_title and (not lead.company_name or len(lead.company_name) <= 3 or lead.company_name.lower() == base_domain.split('.')[0]):
-                            lead.company_name = k_title
-                        k_phone = (known_metadata.get("phone") or "").strip()
+                            lead.company_name = self.extract_clean_company_name(None, k_title, base_domain) or k_title
+                        k_phone = _normalize_phone(known_metadata.get("phone") or "")
                         if k_phone:
                             lead.phone_numbers = _dedupe_phones(list(lead.phone_numbers) + [k_phone])
                     return lead
@@ -2005,8 +2048,8 @@ class DeepScraperAgent:
                     if known_metadata:
                         k_title = (known_metadata.get("title") or "").strip()
                         if k_title and (not lead.company_name or len(lead.company_name) <= 3 or lead.company_name.lower() == base_domain.split('.')[0]):
-                            lead.company_name = k_title
-                        k_phone = (known_metadata.get("phone") or "").strip()
+                            lead.company_name = self.extract_clean_company_name(None, k_title, base_domain) or k_title
+                        k_phone = _normalize_phone(known_metadata.get("phone") or "")
                         if k_phone:
                             lead.phone_numbers = _dedupe_phones(list(lead.phone_numbers) + [k_phone])
                     logger.info(
@@ -2044,6 +2087,7 @@ class DeepScraperAgent:
         niche: str = "Commercial Construction",
         is_cancelled: Optional[Any] = None,
         known_metadata: Optional[Dict[str, Any]] = None,
+        linkedin_target_type: str = "",
     ) -> Optional[Lead]:
         """
         Mode-aware candidate scraper supporting:
@@ -2071,6 +2115,7 @@ class DeepScraperAgent:
             return await self._scrape_linkedin_candidate(
                 url=url, discovery_agent=discovery_agent, country=country, city=city, niche=niche,
                 is_cancelled=is_cancelled, known_metadata=known_metadata,
+                linkedin_target_type=linkedin_target_type,
             )
 
         return None
@@ -2106,6 +2151,7 @@ class DeepScraperAgent:
             return None
         meta_title = re.split(r'\s*[\|\-]\s*The Blue Book', raw_title, flags=re.IGNORECASE)[0].split("|")[0].strip()
         meta_title = re.sub(r'\s+in\s+[A-Za-z\s]+,\s*[A-Z]{2}$', '', meta_title).strip()
+        meta_title = re.sub(r'^(?:contact\s+us\s*[:\-–—]?\s*|contact\s+)', '', meta_title, flags=re.IGNORECASE).strip()
         meta_phone = (meta.get("phone") or "").strip()
         meta_snippet = (meta.get("snippet") or "").strip()
 
@@ -2132,7 +2178,7 @@ class DeepScraperAgent:
                             if em and not self._is_junk_email(em):
                                 emails_found.add(em)
                         elif href.lower().startswith("tel:"):
-                            ph = href[4:].strip()
+                            ph = _normalize_phone(href[4:])
                             if ph and len(re.sub(r"\D", "", ph)) >= 7:
                                 phones.append(ph)
                         elif href.startswith("http") and "thebluebook.com" not in href.lower():
@@ -2283,11 +2329,14 @@ class DeepScraperAgent:
         niche: str = "",
         is_cancelled: Optional[Any] = None,
         known_metadata: Optional[Dict[str, Any]] = None,
+        linkedin_target_type: str = "",
     ) -> Optional[Lead]:
         """Resolves accurate organization/domain/contact details from LinkedIn while preserving canonical LinkedIn URLs."""
         if is_cancelled and is_cancelled():
             return None
-        canon_li_url = SearchDiscoveryAgent.clean_candidate_url(url, workspace_mode="linkedin")
+        canon_li_url = SearchDiscoveryAgent.clean_candidate_url(
+            url, workspace_mode="linkedin", linkedin_target_type=linkedin_target_type
+        )
         if not canon_li_url:
             return None
         url = canon_li_url
@@ -2420,12 +2469,13 @@ class DeepScraperAgent:
         prim = PriorityEmailFinder.pick_primary_email(ranked) or ranked[0]
         dom_fallback = prim.email.split("@")[-1]
         _pub_webmail = {"gmail.com", "googlemail.com", "yahoo.com", "hotmail.com", "outlook.com", "live.com", "icloud.com", "aol.com", "proton.me", "protonmail.com"}
-        resolved_org = company_name
+        resolved_org = re.sub(r'^(?:contact\s+us\s*[:\-–—]?\s*|contact\s+)', '', str(company_name or ""), flags=re.IGNORECASE).strip()
         if (not resolved_org) or (person_name and resolved_org.strip().lower() == person_name.strip().lower()):
             if dom_fallback and dom_fallback.lower() not in _pub_webmail:
                 resolved_org = LeadValidationFilter.extract_brand_name_from_domain(dom_fallback)
             else:
                 resolved_org = "Commercial Partner"
+        resolved_org = LeadValidationFilter.clean_company_name(resolved_org, dom_fallback)
         return Lead(
             company_name=resolved_org,
             domain=dom_fallback,

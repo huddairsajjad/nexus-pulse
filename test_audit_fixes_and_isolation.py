@@ -452,6 +452,7 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
         cls.mongo = get_mongo_engine()
         cls.gate = get_approval_gate()
         cls.rotator = get_inbox_rotator()
+        cls.listener = get_reply_listener()
         cls.tpl_mgr = get_template_manager()
 
     def setUp(self):
@@ -1342,6 +1343,314 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
                 for coll in ("outreach", "leads"):
                     self.mongo.db[coll].delete_many({"operator_id": op_id})
                 self.mongo.db["scrape_jobs"].delete_many({"job_id": jid36})
+
+    def test_17_dispatch_single_send_lock_timeout_rollback_and_zero_sqlite_file(self):
+        """
+        Verifies:
+        1. Zero nexus_vault.db SQLite file exists on disk.
+        2. TimeoutError on dispatch keeps lead retryable without false increment.
+        3. Retry dispatch succeeds once (+1 increment), and duplicate dispatch is idempotently blocked.
+        """
+        import asyncio
+        from concurrent.futures import ThreadPoolExecutor
+
+        # 1. Zero SQLite file on disk
+        self.assertFalse((PROJECT_ROOT / "database" / "nexus_vault.db").exists())
+
+        from auth.user_manager import get_user_manager
+        um = get_user_manager()
+        op_res = um.create_operator_account(
+            username=f"op_lock_{self.tag}",
+            password="StrongPassword!99",
+            full_name="Lock Test Operator",
+            email=f"oplock_{self.tag}@company.com",
+            daily_scrape_quota=100,
+            daily_send_quota=50,
+        )
+        op_id = op_res["user_id"]
+        op_user = f"op_lock_{self.tag}"
+        op_tok = create_access_token(op_id, op_user, "operator", "Lock Test Operator")
+        op_headers = {"Authorization": f"Bearer {op_tok}"}
+
+        try:
+            mb = self.rotator.enroll_mailbox(
+                email_address=f"sender_{self.tag}@lock-test.io",
+                display_name="H.Huddair Team",
+                daily_limit=45,
+                operator_id=op_id,
+                owner_username=op_user,
+                smtp_host="smtp.office365.com",
+                smtp_port=587,
+                smtp_username=f"sender_{self.tag}@lock-test.io",
+                smtp_password="SecretPassword!1",
+                provider="microsoft365",
+            )
+            q_res = self.gate.queue_outreach(
+                lead_id=f"lead_lock_{self.tag}",
+                company_name="Contact Apex Builders",
+                recipient=f"prospect_{self.tag}@clientcorp.com",
+                country="United States",
+                niche="Commercial Construction",
+                operator_id=op_id,
+                owner_username=op_user,
+                tenant_id=op_id,
+                phone_number="%2B61412345678",
+            )
+            q_id = q_res["queue_id"]
+            self.assertEqual(q_res["company_name"], "Apex Builders")
+
+            # Approve first
+            self.gate.approve_outreach_item(q_id, approver=op_user, operator_id=op_id, owner_username=op_user, tenant_id=op_id)
+
+            # Simulate TimeoutError during SMTP dispatch: must roll back cleanly, 0 sent, retryable
+            with patch("smtplib.SMTP", side_effect=TimeoutError("timed out")):
+                with patch("smtplib.SMTP_SSL", side_effect=TimeoutError("timed out")):
+                    fail_res = self.client.post(
+                        "/api/outreach/dispatch-now",
+                        headers=op_headers,
+                        json={"bypass_window": True, "queue_id": q_id},
+                    )
+                    self.assertEqual(fail_res.status_code, 400)
+
+            prof_after_fail = um.get_user_profile(op_id)
+            self.assertEqual(prof_after_fail["daily_sends_today"], 0)
+            mbs_after_fail = self.rotator.get_all_mailboxes_status(operator_id=op_id, owner_username=op_user)
+            self.assertEqual(mbs_after_fail[0]["sent_today"], 0)
+            q_doc = self.mongo.db.outreach.find_one({"id": q_id})
+            self.assertEqual(q_doc["status"], "APPROVED")
+            self.assertTrue(q_doc.get("retryable"))
+
+            # Concurrent retry: 1 send succeeds (+1 increment), duplicate blocked cleanly
+            with patch("smtplib.SMTP") as mock_smtp:
+                inst = mock_smtp.return_value
+                inst.sendmail.return_value = {}
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f1 = pool.submit(self.gate.dispatch_approved_outreach, q_id, op_id, True, op_user, op_id)
+                    f2 = pool.submit(self.gate.dispatch_approved_outreach, q_id, op_id, True, op_user, op_id)
+                    r1, r2 = f1.result(), f2.result()
+                success_count = sum(1 for r in (r1, r2) if r.get("success"))
+                self.assertEqual(success_count, 1)
+                self.assertEqual(inst.sendmail.call_count, 1)
+
+            prof_after_ok = um.get_user_profile(op_id)
+            self.assertEqual(prof_after_ok["daily_sends_today"], 1)
+            mbs_after_ok = self.rotator.get_all_mailboxes_status(operator_id=op_id, owner_username=op_user)
+            self.assertEqual(mbs_after_ok[0]["sent_today"], 1)
+        finally:
+            um.delete_operator_account(op_id)
+            with self.db.get_connection() as conn:
+                for tbl in ("outreach_queue", "mailbox_rotator", "vault_leads"):
+                    conn.execute(f"DELETE FROM {tbl} WHERE operator_id = ?", (op_id,))
+                conn.execute("DELETE FROM followup_sequences WHERE recipient_email LIKE ?", (f"%{self.tag}%",))
+                conn.commit()
+            if self.mongo and self.mongo.db is not None:
+                for coll in ("outreach", "leads", "mailboxes", "users", "logs"):
+                    self.mongo.db[coll].delete_many({"$or": [{"operator_id": op_id}, {"id": op_id}]})
+
+    def test_18_m365_custom_smtp_fallback_honest_health_and_e2e_lifecycle(self):
+        """
+        Verifies:
+        1. Zero-config Custom SMTP & M365 enrollment auto-configures hosts/ports.
+        2. M365 Basic Auth failure auto-falls back to healthy relay/sibling mailbox for Admin & Operator.
+        3. Connection failure / missing DNS never reports misleading HEALTHY badge.
+        4. Short positive reply advances lead -> Hot Lead -> 1-Click AI Response -> Converted.
+        """
+        admin_tok = create_access_token(f"adm_m365_{self.tag}", f"admm365_{self.tag}", "admin", "H.Huddair")
+        admin_hdrs = {"Authorization": f"Bearer {admin_tok}"}
+
+        # 1. Zero-config Custom SMTP (Email + Password only)
+        r_cust = self.client.post(
+            "/api/mailboxes",
+            headers=admin_hdrs,
+            json={
+                "email_address": f"Jason_{self.tag}@professionalestimate.com",
+                "display_name": "Jason",
+                "provider": "custom_smtp",
+                "smtp_password": "Pro1123!?",
+            },
+        )
+        self.assertEqual(r_cust.status_code, 200, r_cust.text)
+        cust_mb = r_cust.json()
+        self.assertEqual(cust_mb["provider"], "custom_smtp")
+        self.assertTrue(cust_mb["smtp_host"].startswith(("mail.", "smtp.")))
+        self.assertNotEqual(cust_mb["health_state"], "HEALTHY")
+
+        # 2. M365 mailbox + Test failure ("Basic authentication is disabled" / AccountNotFound) -> honest status
+        r_m365 = self.client.post(
+            "/api/mailboxes",
+            headers=admin_hdrs,
+            json={
+                "email_address": f"m365_{self.tag}@contoso-client.com",
+                "display_name": "M365 Sender",
+                "provider": "microsoft365",
+                "smtp_password": "M365Password!",
+            },
+        )
+        self.assertEqual(r_m365.status_code, 200, r_m365.text)
+        m365_mb = r_m365.json()
+        self.assertEqual(m365_mb["smtp_host"], "smtp.office365.com")
+        self.assertEqual(m365_mb["imap_host"], "outlook.office365.com")
+
+        with patch("imaplib.IMAP4_SSL", side_effect=Exception("[AUTHENTICATIONFAILED] Basic authentication is disabled")), \
+             patch("smtplib.SMTP", side_effect=Exception("535 5.7.139 Authentication unsuccessful, basic authentication is disabled")), \
+             patch("core.outreach.mx_verifier.check_sender_dns_health", return_value={
+                 "domain": "contoso-client.com", "spf": True, "dkim": False, "dmarc": False,
+                 "score": 40, "grade": "C", "status": "DNS_WARNING", "critical_missing": True,
+                 "warnings": ["DMARC record missing on _dmarc.contoso-client.com"], "details": [],
+             }):
+            t_resp = self.client.post(f"/api/mailboxes/{m365_mb['id']}/test", headers=admin_hdrs)
+            self.assertEqual(t_resp.status_code, 200)
+            t_data = t_resp.json()
+            self.assertFalse(t_data["success"])
+            self.assertEqual(t_data["health_state"], "ACTION_REQUIRED")
+            self.assertTrue(t_data["dns_health"]["critical_missing"])
+
+        # 3. Healthy sibling Google webhook relay auto-fallback when M365 SMTP fails
+        r_wh = self.client.post(
+            "/api/mailboxes",
+            headers=admin_hdrs,
+            json={
+                "email_address": f"relay_{self.tag}@gmail.com",
+                "display_name": "Gmail Fallback Relay",
+                "provider": "gmail",
+                "webhook_url": "https://script.google.com/macros/s/fallback_test/exec",
+            },
+        )
+        self.assertEqual(r_wh.status_code, 200)
+
+        try:
+            q_m = self.gate.queue_outreach(
+                lead_id=f"lead_m365_{self.tag}",
+                company_name="Contact Summit Contractors",
+                recipient=f"buyer_{self.tag}@summitbuild.com",
+                country="United States",
+                niche="Commercial Construction",
+                operator_id=f"adm_m365_{self.tag}",
+                owner_username=f"admm365_{self.tag}",
+                tenant_id=f"adm_m365_{self.tag}",
+            )
+            qid = q_m["queue_id"]
+            # Force primary mailbox to M365
+            with self.db.get_connection() as conn:
+                conn.execute("UPDATE outreach_queue SET mailbox_used = ?, status = 'APPROVED' WHERE id = ?", (m365_mb["email_address"], qid))
+                conn.commit()
+            self.mongo.db.outreach.update_one({"id": qid}, {"$set": {"mailbox_used": m365_mb["email_address"], "status": "APPROVED"}})
+
+            with patch("smtplib.SMTP", side_effect=Exception("Basic authentication is disabled")), \
+                 patch("smtplib.SMTP_SSL", side_effect=Exception("Basic authentication is disabled")), \
+                 patch("core.outreach.approval_gate._send_webhook_request", return_value={"status": "success"}) as mock_wh:
+                disp = self.gate.dispatch_approved_outreach(
+                    qid,
+                    operator_id=f"adm_m365_{self.tag}",
+                    bypass_window=True,
+                    owner_username=f"admm365_{self.tag}",
+                    tenant_id=f"adm_m365_{self.tag}",
+                )
+                self.assertTrue(disp.get("success"), f"Expected auto-fallback dispatch success: {disp}")
+                self.assertIn("FAILOVER", disp.get("delivery_method", ""))
+                self.assertTrue(mock_wh.called)
+
+            # 4. Simulate short positive reply -> Hot Lead -> 1-Click AI Reply -> Converted
+            rep = self.listener.process_incoming_reply(
+                sender_email=f"buyer_{self.tag}@summitbuild.com",
+                subject="Re: Quick question",
+                body="Sounds good, send details",
+                operator_id=f"adm_m365_{self.tag}",
+                owner_username=f"admm365_{self.tag}",
+                tenant_id=f"adm_m365_{self.tag}",
+            )
+            self.assertTrue(rep.get("is_hot_lead"))
+            self.assertNotIn("Contact ", rep.get("ai_suggested_reply", ""))
+
+            with patch("core.outreach.approval_gate._send_webhook_request", return_value={"status": "success"}):
+                hr = self.client.post(
+                    "/api/outreach/send-hot-reply",
+                    headers=admin_hdrs,
+                    json={
+                        "reply_id": rep["reply_id"],
+                        "recipient": f"buyer_{self.tag}@summitbuild.com",
+                        "response_body": rep["ai_suggested_reply"],
+                    },
+                )
+                self.assertEqual(hr.status_code, 200, hr.text)
+                self.assertEqual(hr.json()["stage"], "Converted")
+        finally:
+            with self.db.get_connection() as conn:
+                for tbl in ("outreach_queue", "mailbox_rotator", "inbox_replies", "vault_leads"):
+                    conn.execute(f"DELETE FROM {tbl} WHERE operator_id = ?", (f"adm_m365_{self.tag}",))
+                conn.execute("DELETE FROM followup_sequences WHERE recipient_email LIKE ?", (f"%{self.tag}%",))
+                conn.commit()
+            if self.mongo and self.mongo.db is not None:
+                for coll in ("outreach", "leads", "mailboxes", "inbox_replies", "logs"):
+                    self.mongo.db[coll].delete_many({"operator_id": f"adm_m365_{self.tag}"})
+
+    def test_19_unified_quotas_contact_strip_phone_decode_and_directory_filters(self):
+        """
+        Verifies unified global quotas across modes, 'Contact ' prefix removal,
+        %2B phone decoding, slogan/directory filtering (BuildZoom/BlockRenovation/govdelivery),
+        and personal LinkedIn filtering when company leads are expected.
+        """
+        from core.agents.scraper_agent import SearchDiscoveryAgent, DeepScraperAgent, _dedupe_phones
+        from core.hygiene.lead_validator import LeadValidationFilter
+
+        # 1. Phone decode
+        self.assertEqual(_dedupe_phones(["%2B61412345678", "tel:%2B61412345678"]), ["+61412345678"])
+
+        # 2. Contact prefix & slogan cleanup
+        self.assertEqual(LeadValidationFilter.clean_company_name("Contact Apex Roofing LLC", "apexroofing.com"), "Apex Roofing LLC")
+        self.assertEqual(
+            LeadValidationFilter.clean_company_name("Your Trusted Partner For Commercial Roofing Since 1995", "summitbuild.com"),
+            "Summitbuild",
+        )
+
+        # 3. Directories & govdelivery filtered, real sites kept
+        self.assertIsNone(SearchDiscoveryAgent.clean_candidate_url("https://www.buildzoom.com/contractor/abc"))
+        self.assertIsNone(SearchDiscoveryAgent.clean_candidate_url("https://www.blockrenovation.com/pros/xyz"))
+        self.assertIsNone(SearchDiscoveryAgent.clean_candidate_url("https://public.govdelivery.com/accounts/tx"))
+        self.assertIsNotNone(SearchDiscoveryAgent.clean_candidate_url("https://www.summitbuild.com/contact"))
+
+        # 4. LinkedIn personal /in/ rejected when target_type == 'company', /company/ kept
+        self.assertIsNone(
+            SearchDiscoveryAgent.clean_candidate_url("https://www.linkedin.com/in/john-doe-99", workspace_mode="linkedin", linkedin_target_type="company")
+        )
+        self.assertIsNotNone(
+            SearchDiscoveryAgent.clean_candidate_url("https://www.linkedin.com/company/summit-builders", workspace_mode="linkedin", linkedin_target_type="company")
+        )
+        self.assertIsNotNone(
+            SearchDiscoveryAgent.clean_candidate_url("https://www.linkedin.com/in/john-doe-99", workspace_mode="linkedin", linkedin_target_type="people")
+        )
+
+        # 5. Unified quota shared across google, bluebook, and linkedin
+        from auth.user_manager import get_user_manager
+        um = get_user_manager()
+        op_res = um.create_operator_account(
+            username=f"op_uq_{self.tag}",
+            password="StrongPassword!99",
+            full_name="Unified Quota Op",
+            email=f"opuq_{self.tag}@company.com",
+            daily_scrape_quota=5,
+            daily_send_quota=2,
+            bluebook_access=True,
+            linkedin_access=True,
+        )
+        op_id = op_res["user_id"]
+        op_tok = create_access_token(op_id, f"op_uq_{self.tag}", "operator", "Unified Quota Op")
+        op_hdrs = {"Authorization": f"Bearer {op_tok}"}
+        try:
+            um.check_and_consume_quota(op_id, "scrape", 3, consume=True)
+            an_resp = self.client.get("/api/analytics/deliverability?workspace_mode=bluebook", headers=op_hdrs)
+            self.assertEqual(an_resp.status_code, 200)
+            an_data = an_resp.json()
+            self.assertEqual(an_data["global_daily_scrape_used"], 3)
+            self.assertEqual(an_data["global_daily_scrape_limit"], 5)
+
+            um.check_and_consume_quota(op_id, "scrape", 2, consume=True)
+            with self.assertRaises(PermissionError):
+                um.check_and_consume_quota(op_id, "scrape", 1, consume=False)
+        finally:
+            um.delete_operator_account(op_id)
+            if self.mongo and self.mongo.db is not None:
+                self.mongo.db.users.delete_many({"id": op_id})
 
 
 if __name__ == "__main__":

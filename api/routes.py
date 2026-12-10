@@ -212,6 +212,10 @@ def get_current_user(
                 payload["subscription_expires_at"] = live_prof.get("subscription_expires_at")
                 payload["daily_scrape_quota"] = live_prof.get("daily_scrape_quota")
                 payload["daily_send_quota"] = live_prof.get("daily_send_quota")
+                payload["daily_scrapes_today"] = live_prof.get("daily_scrapes_today", 0)
+                payload["daily_sends_today"] = live_prof.get("daily_sends_today", 0)
+                payload["remaining_scrapes_today"] = live_prof.get("remaining_scrapes_today")
+                payload["remaining_sends_today"] = live_prof.get("remaining_sends_today")
     except HTTPException:
         raise
     except Exception:
@@ -1249,6 +1253,14 @@ def get_kanban_leads(
             item.setdefault("website_url", "")
             if not str(item.get("phone_number") or "").strip():
                 item["phone_number"] = "N/A"
+            else:
+                import urllib.parse as _up_kb
+                _ph_clean = _up_kb.unquote(str(item["phone_number"]).strip())
+                if _ph_clean.lower().startswith("tel:"):
+                    _ph_clean = _ph_clean[4:].strip()
+                item["phone_number"] = _ph_clean or "N/A"
+            if item.get("company_name"):
+                item["company_name"] = re.sub(r'^(?:contact\s+us\s*[:\-–—]?\s*|contact\s+)', '', str(item["company_name"]).strip(), flags=re.IGNORECASE).strip() or item["company_name"]
             if not str(item.get("workspace_mode") or "").strip():
                 item["workspace_mode"] = "google"
         return items
@@ -2067,15 +2079,19 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
         except Exception as we:
             webhook_res = {"configured": True, "ok": False, "detail": f"{type(we).__name__}: {str(we)}"}
 
-    imap_res: Dict[str, Any] = {"ok": False, "detail": "Missing IMAP credentials"}
+    imap_res: Dict[str, Any] = {"ok": False, "detail": "Missing IMAP credentials", "host": imap_host, "port": imap_port}
     if imap_user and imap_pwd:
         last_ie = None
-        for c_host, c_port in build_imap_candidates(email_addr, provider=prov_defs["provider"], primary_host=imap_host, primary_port=imap_port):
+        imap_deadline = time.monotonic() + 10.0
+        for c_host, c_port in build_imap_candidates(email_addr, provider=prov_defs["provider"], primary_host=imap_host, primary_port=imap_port)[:4]:
+            if time.monotonic() >= imap_deadline:
+                last_ie = TimeoutError("IMAP connection test exceeded 10s budget")
+                break
             try:
-                m = imaplib.IMAP4_SSL(c_host, c_port, timeout=7)
+                m = imaplib.IMAP4_SSL(c_host, c_port, timeout=5)
                 m.login(imap_user, imap_pwd)
                 m.logout()
-                imap_res = {"ok": True, "detail": f"Authenticated {c_host}:{c_port} (SSL/TLS)"}
+                imap_res = {"ok": True, "host": c_host, "port": c_port, "detail": f"Authenticated {c_host}:{c_port} (SSL/TLS)"}
                 if (c_host, c_port) != (mb.get("imap_host"), mb.get("imap_port")):
                     try:
                         with db.get_connection() as uconn:
@@ -2090,25 +2106,29 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
             except Exception as ie:
                 last_ie = ie
         if not imap_res["ok"] and last_ie:
-            imap_res = {"ok": False, "detail": f"{type(last_ie).__name__}: {str(last_ie)}"}
+            imap_res = {"ok": False, "host": imap_host, "port": imap_port, "detail": f"{type(last_ie).__name__}: {str(last_ie)}"}
 
-    smtp_res: Dict[str, Any] = {"ok": False, "detail": "Missing SMTP credentials"}
+    smtp_res: Dict[str, Any] = {"ok": False, "detail": "Missing SMTP credentials", "host": smtp_host, "port": smtp_port}
     if smtp_user and smtp_pwd:
         last_se = None
-        for s_host, s_port in build_smtp_candidates(email_addr, provider=prov_defs["provider"], primary_host=smtp_host, primary_port=smtp_port):
+        smtp_deadline = time.monotonic() + 10.0
+        for s_host, s_port in build_smtp_candidates(email_addr, provider=prov_defs["provider"], primary_host=smtp_host, primary_port=smtp_port)[:4]:
+            if time.monotonic() >= smtp_deadline:
+                last_se = TimeoutError("SMTP connection test exceeded 10s budget")
+                break
             s = None
             try:
                 if s_port == 465:
-                    s = smtplib.SMTP_SSL(s_host, s_port, timeout=6)
+                    s = smtplib.SMTP_SSL(s_host, s_port, timeout=5)
                     s.ehlo()
                 else:
-                    s = smtplib.SMTP(s_host, s_port, timeout=6)
+                    s = smtplib.SMTP(s_host, s_port, timeout=5)
                     s.ehlo()
                     s.starttls()
                     s.ehlo()
                 s.login(smtp_user, smtp_pwd)
                 s.quit()
-                smtp_res = {"ok": True, "detail": f"Authenticated {s_host}:{s_port}"}
+                smtp_res = {"ok": True, "host": s_host, "port": s_port, "detail": f"Authenticated {s_host}:{s_port}"}
                 if (s_host, s_port) != (mb.get("smtp_host"), mb.get("smtp_port")):
                     try:
                         with db.get_connection() as uconn:
@@ -2130,7 +2150,7 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
                 if not isinstance(se, (TimeoutError, ConnectionRefusedError, OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)):
                     break
         if not smtp_res["ok"] and last_se:
-            smtp_res = {"ok": False, "detail": f"{type(last_se).__name__}: {str(last_se)} (Try HTTPS Webhook if port blocked)"}
+            smtp_res = {"ok": False, "host": smtp_host, "port": smtp_port, "detail": f"{type(last_se).__name__}: {str(last_se)} (Try HTTPS Webhook if port blocked)"}
 
     dns_health: Dict[str, Any] = {}
     try:
@@ -2139,15 +2159,59 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
     except Exception:
         pass
 
+    env_relay = bool(
+        (os.getenv("GMAIL_WEBHOOK_URL") or "").strip()
+        or (os.getenv("OUTBOUND_RELAY_WEBHOOK_URL") or "").strip()
+    )
+    now_iso = datetime.now(timezone.utc).isoformat()
+    err_summary = " | ".join(
+        part for part in (
+            "" if smtp_res["ok"] else f"SMTP: {smtp_res['detail']}",
+            "" if imap_res["ok"] else f"IMAP: {imap_res['detail']}",
+            "" if (not webhook_url or webhook_res["ok"]) else f"Webhook: {webhook_res['detail']}",
+        ) if part
+    )
+    from core.outreach.inbox_rotator import compute_mailbox_health
+    health_snapshot = compute_mailbox_health({
+        "webhook_url": webhook_url,
+        "webhook_ok": webhook_res["ok"] if webhook_url else None,
+        "smtp_ok": bool(smtp_res["ok"]),
+        "imap_ok": bool(imap_res["ok"]),
+        "dns_health": dns_health,
+        "last_tested_at": now_iso,
+        "last_test_error": err_summary,
+    })
+    try:
+        _mx_persist = get_mongo_engine()
+        if _mx_persist and _mx_persist.db is not None:
+            _mx_persist.db.mailboxes.update_one(
+                {"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]},
+                {"$set": {
+                    "smtp_ok": bool(smtp_res["ok"]),
+                    "imap_ok": bool(imap_res["ok"]),
+                    "webhook_ok": webhook_res["ok"] if webhook_url else None,
+                    "dns_health": dns_health,
+                    "last_tested_at": now_iso,
+                    "last_test_error": err_summary,
+                    "health_state": health_snapshot["health_state"],
+                    "health_label": health_snapshot["health_label"],
+                    "fallback_active": health_snapshot["fallback_active"],
+                    "provider": prov_defs["provider"],
+                }},
+            )
+    except Exception:
+        pass
+
     return {
         "success": bool(imap_res["ok"] and (webhook_res["ok"] or smtp_res["ok"])),
         "mailbox": email_addr,
         "provider": prov_defs["provider"],
-        "recommended_relay": "WEBHOOK" if webhook_res["ok"] else ("SMTP" if smtp_res["ok"] else "CONFIGURE_WEBHOOK"),
+        "recommended_relay": "WEBHOOK" if webhook_res["ok"] else ("SMTP" if smtp_res["ok"] else ("ENV_RELAY_FALLBACK" if env_relay else "CONFIGURE_WEBHOOK")),
         "webhook": webhook_res,
         "imap": imap_res,
         "smtp": smtp_res,
         "dns_health": dns_health,
+        **health_snapshot,
     }
 
 
@@ -2252,12 +2316,21 @@ def get_hot_leads(
     target_op = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
     is_admin = current_user.get("role") == "admin"
-    return listener.get_hot_lead_alerts(
+    items = listener.get_hot_lead_alerts(
         operator_id=target_op,
         owner_username=owner_u,
         is_admin=is_admin,
         workspace_mode=workspace_mode,
     )
+    for it in items:
+        if isinstance(it, dict) and it.get("company_name"):
+            it["company_name"] = re.sub(
+                r'^(?:contact\s+us\s*[:\-–—]?\s*|contact\s+)',
+                '',
+                str(it["company_name"]).strip(),
+                flags=re.IGNORECASE,
+            ).strip() or it["company_name"]
+    return items
 
 
 @router.post("/outreach/send-hot-reply")
@@ -2265,7 +2338,7 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
     """Dispatches a live response to a Hot Lead inquiry via webhook/SMTP and transitions lead cleanly to Converted (CLOSED)."""
     import smtplib
     from email.mime.text import MIMEText
-    from email.utils import formatdate, make_msgid
+    from email.utils import formataddr, formatdate, make_msgid
 
     db = get_db_engine()
     rotator = get_inbox_rotator()
@@ -2356,55 +2429,13 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
 
     display_name = (mb.get("display_name") or "").strip()
 
-    # Webhook Relay Check
+    # Webhook Relay Check + Bounded SMTP + Sibling Fallback (for M365/Custom SMTP resilience)
     mailbox_webhook = (mb.get("webhook_url") or "").strip()
-    env_webhook = os.getenv("GMAIL_WEBHOOK_URL", "").strip()
-    active_webhook = mailbox_webhook or env_webhook
-
-    dispatched = False
-    webhook_err = None
-
-    if active_webhook:
-        from core.outreach.approval_gate import _send_webhook_request
-        payload = {
-            "secret": os.getenv("GMAIL_WEBHOOK_SECRET", "NEXUS_PULSE_2026"),
-            "to": req.recipient.strip(),
-            "recipient": req.recipient.strip(),
-            "subject": subject,
-            "body": req.response_body,
-            "sender_name": display_name or "H.Huddair"
-        }
-        try:
-            resp_json = _send_webhook_request(active_webhook, payload)
-            if isinstance(resp_json, dict) and str(resp_json.get("status", "")).strip().lower() in ("success", "ok", "sent", "delivered"):
-                dispatched = True
-                logger.info(f"[HOT REPLY WEBHOOK SUCCESS] Response sent via webhook to {req.recipient}")
-            else:
-                webhook_err = resp_json.get("message") or resp_json.get("error") if isinstance(resp_json, dict) else str(resp_json)
-                logger.warning(f"[HOT REPLY WEBHOOK NON-SUCCESS] {webhook_err}. Falling back to SMTP...")
-        except Exception as wh_e:
-            webhook_err = str(wh_e)
-            logger.warning(f"[HOT REPLY WEBHOOK ERROR] {webhook_err}. Falling back to SMTP...")
-
-    if not dispatched:
-        if not smtp_user or not smtp_pwd:
-            err_detail = f"Mailbox '{sender}' is missing SMTP credentials (username or App Password)."
-            if webhook_err:
-                err_detail += f" (Webhook attempt also failed: {webhook_err})"
-            raise HTTPException(status_code=400, detail=err_detail)
-
-        msg = MIMEText(req.response_body, "plain", "utf-8")
-        msg["From"] = f"{display_name} <{sender}>" if display_name else sender
-        msg["Reply-To"] = f"{display_name} <{sender}>" if display_name else sender
-        msg["To"] = req.recipient.strip()
-        msg["Subject"] = subject
-        msg["Date"] = formatdate(localtime=True)
-        sender_domain = sender.split("@")[-1] if "@" in sender else "gmail.com"
-        msg["Message-ID"] = make_msgid(domain=sender_domain)
-        # Thread continuity headers for proper email threading (reduces spam score)
-        if orig_msg_id:
-            msg["In-Reply-To"] = orig_msg_id
-            msg["References"] = orig_msg_id
+    env_webhook = (
+        os.getenv("GMAIL_WEBHOOK_URL", "").strip()
+        or os.getenv("OUTBOUND_RELAY_WEBHOOK_URL", "").strip()
+    )
+    active_webhook = mailbox_webhook or (env_webhook if (mb.get("provider") or "google").lower() in ("google", "gmail", "") else "")
 
     enforce_active_plan(current_user)
     try:
@@ -2414,39 +2445,166 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
     except Exception:
         pass
 
-    # Live SMTP Transmission with multi-provider port/host fallback
-        from core.outreach.inbox_rotator import build_smtp_candidates
+    dispatched = False
+    dispatched_via_str = "SMTP"
+    webhook_err = None
+    used_mb = mb
+
+    def _try_hr_webhook(wh_url: str, from_addr: str, disp: str) -> tuple[bool, Optional[str]]:
+        from core.outreach.approval_gate import _send_webhook_request
+        payload = {
+            "secret": os.getenv("GMAIL_WEBHOOK_SECRET", "NEXUS_PULSE_2026"),
+            "to": req.recipient.strip(),
+            "recipient": req.recipient.strip(),
+            "subject": subject,
+            "body": req.response_body,
+            "sender_name": disp or "H.Huddair",
+            "from_email": from_addr,
+            "reply_to": from_addr,
+        }
+        try:
+            resp_json = _send_webhook_request(wh_url, payload, max_retries=2)
+            if isinstance(resp_json, dict) and str(resp_json.get("status", "")).strip().lower() in ("success", "ok", "sent", "delivered"):
+                return True, None
+            err_w = resp_json.get("message") or resp_json.get("error") if isinstance(resp_json, dict) else str(resp_json)
+            return False, str(err_w)
+        except Exception as wh_e:
+            return False, str(wh_e)
+
+    def _build_hr_mime(from_addr: str, disp: str) -> MIMEText:
+        m = MIMEText(req.response_body, "plain", "utf-8")
+        m["From"] = formataddr((disp, from_addr)) if disp else from_addr
+        m["Reply-To"] = formataddr((disp, from_addr)) if disp else from_addr
+        m["To"] = req.recipient.strip()
+        m["Subject"] = subject
+        m["Date"] = formatdate(localtime=True)
+        sender_domain = from_addr.split("@")[-1] if "@" in from_addr else "gmail.com"
+        m["Message-ID"] = make_msgid(domain=sender_domain)
+        if orig_msg_id:
+            m["In-Reply-To"] = orig_msg_id
+            m["References"] = orig_msg_id
+        return m
+
+    if active_webhook:
+        ok_hw, err_hw = _try_hr_webhook(active_webhook, sender, display_name)
+        if ok_hw:
+            dispatched = True
+            dispatched_via_str = "WEBHOOK"
+            logger.info(f"[HOT REPLY WEBHOOK SUCCESS] Response sent via webhook to {req.recipient}")
+        else:
+            webhook_err = err_hw
+            logger.warning(f"[HOT REPLY WEBHOOK NON-SUCCESS] {webhook_err}. Falling back to SMTP...")
+
+    if not dispatched:
         last_hr_err = None
         sent_hr = False
-        for h_host, h_port in build_smtp_candidates(sender, provider=mb.get("provider"), primary_host=smtp_host, primary_port=smtp_port):
-            server = None
-            try:
-                if h_port == 465:
-                    server = smtplib.SMTP_SSL(h_host, h_port, timeout=12.0)
-                    server.ehlo()
-                else:
-                    server = smtplib.SMTP(h_host, h_port, timeout=12.0)
-                    server.ehlo()
-                    server.starttls()
-                    server.ehlo()
-
-                server.login(smtp_user, smtp_pwd)
-                send_errs = server.sendmail(sender, [req.recipient.strip()], msg.as_string())
-                server.quit()
-                if send_errs:
-                    raise smtplib.SMTPException(f"Recipients refused by server: {send_errs}")
-                sent_hr = True
-                break
-            except Exception as e:
-                last_hr_err = e
+        if smtp_user and smtp_pwd:
+            msg = _build_hr_mime(sender, display_name)
+            from core.outreach.inbox_rotator import build_smtp_candidates
+            smtp_deadline = time.monotonic() + 14.0
+            for h_host, h_port in build_smtp_candidates(sender, provider=mb.get("provider"), primary_host=smtp_host, primary_port=smtp_port)[:5]:
+                if time.monotonic() >= smtp_deadline:
+                    last_hr_err = TimeoutError("SMTP hot-reply exceeded 14s budget")
+                    break
+                server = None
                 try:
-                    if server:
-                        server.close()
-                except Exception:
-                    pass
-                if isinstance(e, (TimeoutError, ConnectionRefusedError, OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)):
-                    continue
-                break
+                    if h_port == 465:
+                        server = smtplib.SMTP_SSL(h_host, h_port, timeout=5.0)
+                        server.ehlo()
+                    else:
+                        server = smtplib.SMTP(h_host, h_port, timeout=5.0)
+                        server.ehlo()
+                        server.starttls()
+                        server.ehlo()
+
+                    server.login(smtp_user, smtp_pwd)
+                    send_errs = server.sendmail(sender, [req.recipient.strip()], msg.as_string())
+                    server.quit()
+                    if send_errs:
+                        raise smtplib.SMTPException(f"Recipients refused by server: {send_errs}")
+                    sent_hr = True
+                    dispatched_via_str = "SMTP"
+                    break
+                except Exception as e:
+                    last_hr_err = e
+                    try:
+                        if server:
+                            server.close()
+                    except Exception:
+                        pass
+                    if isinstance(e, (TimeoutError, ConnectionRefusedError, OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)):
+                        continue
+                    break
+
+        if not sent_hr and env_webhook and env_webhook != active_webhook:
+            ok_rel, err_rel = _try_hr_webhook(env_webhook, sender, display_name)
+            if ok_rel:
+                sent_hr = True
+                dispatched = True
+                dispatched_via_str = "WEBHOOK"
+            elif err_rel:
+                webhook_err = err_rel
+
+        if not sent_hr:
+            for alt_mb in rotator.find_fallback_mailboxes(
+                exclude_ids=[str(mb_id or ""), sender],
+                operator_id=target_op,
+                owner_username=owner_u,
+                tenant_id=tenant_id,
+            )[:2]:
+                alt_wh = (alt_mb.get("webhook_url") or "").strip()
+                alt_sender = (alt_mb.get("email_address") or "").strip()
+                alt_disp = (alt_mb.get("display_name") or "").strip()
+                if alt_wh:
+                    ok_aw, _ = _try_hr_webhook(alt_wh, alt_sender, alt_disp)
+                    if ok_aw:
+                        used_mb = alt_mb
+                        mb_id = alt_mb.get("id") or alt_mb.get("mailbox_id")
+                        sender = alt_sender
+                        sent_hr = True
+                        dispatched = True
+                        dispatched_via_str = "WEBHOOK"
+                        break
+                alt_pwd = re.sub(r'\s+', '', alt_mb.get("smtp_password") or "")
+                alt_user = (alt_mb.get("smtp_username") or alt_sender).strip()
+                if alt_user and alt_pwd:
+                    from core.outreach.inbox_rotator import build_smtp_candidates
+                    alt_msg = _build_hr_mime(alt_sender, alt_disp)
+                    for ah, ap in build_smtp_candidates(alt_sender, provider=alt_mb.get("provider"), primary_host=alt_mb.get("smtp_host", ""), primary_port=int(alt_mb.get("smtp_port") or 587))[:3]:
+                        srv = None
+                        try:
+                            if ap == 465:
+                                srv = smtplib.SMTP_SSL(ah, ap, timeout=5.0)
+                                srv.ehlo()
+                            else:
+                                srv = smtplib.SMTP(ah, ap, timeout=5.0)
+                                srv.ehlo()
+                                srv.starttls()
+                                srv.ehlo()
+                            srv.login(alt_user, alt_pwd)
+                            srv.sendmail(alt_sender, [req.recipient.strip()], alt_msg.as_string())
+                            srv.quit()
+                            used_mb = alt_mb
+                            mb_id = alt_mb.get("id") or alt_mb.get("mailbox_id")
+                            sender = alt_sender
+                            sent_hr = True
+                            dispatched_via_str = "SMTP"
+                            break
+                        except Exception:
+                            try:
+                                if srv:
+                                    srv.close()
+                            except Exception:
+                                pass
+                    if sent_hr:
+                        break
+
+        if not sent_hr and not smtp_user or (not sent_hr and not smtp_pwd and not active_webhook and not last_hr_err):
+            err_detail = f"Mailbox '{sender}' is missing SMTP credentials (username or App Password)."
+            if webhook_err:
+                err_detail += f" (Webhook attempt also failed: {webhook_err})"
+            raise HTTPException(status_code=400, detail=err_detail)
+
         if not sent_hr:
             e = last_hr_err or RuntimeError("SMTP hot-reply failed.")
             err_msg = f"{type(e).__name__}: {str(e)}"
@@ -2462,7 +2620,6 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
         pass
 
     now_iso = datetime.now(timezone.utc).isoformat()
-    dispatched_via_str = "WEBHOOK" if dispatched else "SMTP"
     with db.get_connection() as conn:
         sq_scope = " AND (lower(owner_username) = ? OR operator_id = ? OR tenant_id = ?)" if (owner_u or target_op or tenant_id) else ""
         sq_scope_params = [owner_u, target_op, tenant_id] if sq_scope else []
@@ -2803,6 +2960,28 @@ def get_deliverability_analytics(
     except Exception as ex:
         logger.warning(f"[ANALYTICS] MongoDB deliverability query notice: {ex}")
 
+    # Sync unified global daily quotas & rotator send telemetry across all modes
+    _uid_q = effective_op_id or op_id
+    _quota_prof = get_user_manager().get_user_profile(_uid_q) or {}
+    _global_scrape_used = int(_quota_prof.get("daily_scrapes_today", 0) or 0)
+    _global_scrape_lim = int(_quota_prof.get("daily_scrape_quota", 5000 if is_admin else 200) or 200)
+    _global_send_used = int(_quota_prof.get("daily_sends_today", 0) or 0)
+    _global_send_lim = int(_quota_prof.get("daily_send_quota", 1000 if is_admin else 50) or 50)
+    _rotator_sent_today = 0
+    try:
+        _mb_list = get_inbox_rotator().get_all_mailboxes_status(
+            operator_id=_uid_q,
+            owner_username=effective_owner,
+            tenant_id=current_user.get("tenant_id") or _uid_q,
+            is_admin=is_admin and not operator_id,
+            current_user=current_user,
+            workspace_mode=None,
+        )
+        _rotator_sent_today = sum(int(m.get("sent_today", 0) or 0) for m in _mb_list)
+        _global_send_used = max(_global_send_used, _rotator_sent_today)
+    except Exception:
+        pass
+
     if live_mongo_active:
         delivered = max(0, mongo_sent - mongo_bounced)
         open_rate = min(100.0, max(0.0, round((min(mongo_opened, delivered) / delivered) * 100.0, 1))) if delivered > 0 else 0.0
@@ -2820,6 +2999,11 @@ def get_deliverability_analytics(
             "open_rate_percent": open_rate,
             "bounce_rate_percent": bounce_rate,
             "conversion_rate_percent": conversion_rate,
+            "rotator_sent_today": _rotator_sent_today,
+            "global_daily_scrape_used": _global_scrape_used,
+            "global_daily_scrape_limit": _global_scrape_lim,
+            "global_daily_send_used": _global_send_used,
+            "global_daily_send_limit": _global_send_lim,
         }
 
     # 2. Local SQLite queries
@@ -2891,14 +3075,19 @@ def get_deliverability_analytics(
         "total_suppressed": total_suppressed,
         "open_rate_percent": open_rate,
         "bounce_rate_percent": bounce_rate,
-        "conversion_rate_percent": conversion_rate
+        "conversion_rate_percent": conversion_rate,
+        "rotator_sent_today": _rotator_sent_today,
+        "global_daily_scrape_used": _global_scrape_used,
+        "global_daily_scrape_limit": _global_scrape_lim,
+        "global_daily_send_used": _global_send_used,
+        "global_daily_send_limit": _global_send_lim,
     }
 
 
 @router.get("/track/open/{queue_id}.png")
 def track_email_open(queue_id: str):
     """Tracking pixel endpoint: increments open metrics upon receipt rendering."""
-    _opened_now = __import__("datetime").datetime.utcnow().isoformat()
+    _opened_now = datetime.now(timezone.utc).isoformat()
     db = get_db_engine()
     with db.get_connection() as conn:
         conn.execute("UPDATE outreach_queue SET opened_at = CURRENT_TIMESTAMP WHERE id = ? OR tracking_id = ?", (queue_id, queue_id))
@@ -3312,6 +3501,18 @@ async def _run_scrape_job(
     owner = (owner_username or "").strip().lower()
     op_id = (op_id or "").strip()
 
+    # Enforce global daily scrape quota dynamically across all 3 workspace modes
+    try:
+        _q_scrape = get_user_manager().check_and_consume_quota(op_id, "scrape", 1, consume=False)
+        _rem_scrape = int(_q_scrape.get("remaining", limit))
+        if _rem_scrape > 0:
+            limit = min(limit, _rem_scrape)
+    except PermissionError as _q_err:
+        _update_job(job_id, status="ERROR", completed_at=datetime.now(timezone.utc).isoformat(), error=str(_q_err))
+        return
+    except Exception:
+        pass
+
     logger.info(
         f"[HUNT:{job_id}] Launching scrape pipeline: mode='{mode}', region='{region}', country='{country}', "
         f"city='{city_override}', state='{state_str}', niche='{niche}', limit={limit}, operator='{op_id}', owner='{owner}'"
@@ -3524,6 +3725,7 @@ async def _run_scrape_job(
                         niche=niche,
                         is_cancelled=_stop_check,
                         known_metadata=known_meta,
+                        linkedin_target_type=linkedin_type,
                     )
 
             if _cancelled():
@@ -3592,7 +3794,17 @@ async def _run_scrape_job(
                     )
                     contact_lead.website_url = lead_site_url
                     lead_phones = getattr(contact_lead, "phone_numbers", None) or []
-                    lead_phone = (lead_phones[0] if lead_phones else "").strip() or "N/A"
+                    import urllib.parse as _up_sc
+                    _raw_ph = (lead_phones[0] if lead_phones else "").strip()
+                    lead_phone = _up_sc.unquote(_raw_ph).replace("tel:", "").strip() if _raw_ph else "N/A"
+                    if not lead_phone:
+                        lead_phone = "N/A"
+                    contact_lead.company_name = re.sub(
+                        r'^(?:contact\s+us\s*[:\-–—]?\s*|contact\s+)',
+                        '',
+                        str(contact_lead.company_name or "").strip(),
+                        flags=re.IGNORECASE,
+                    ).strip() or contact_lead.company_name
                     eff_city_save = (getattr(contact_lead, "target_city", None) or city_override or "").strip()
                     if eff_city_save.lower() == country.lower():
                         eff_city_save = ""

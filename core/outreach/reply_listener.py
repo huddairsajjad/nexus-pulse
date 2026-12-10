@@ -5,7 +5,9 @@ Monitors inbound responses, classifies sentiment, issues instant Hot Lead alerts
 flags delivery bounces with lead suppression, and enforces CAN-SPAM / GDPR opt-out compliance.
 """
 
+import os
 import re
+import time
 import uuid
 import imaplib
 import email
@@ -213,6 +215,7 @@ class ReplyClassifier:
         the logged-in user) TO the interested prospect who replied, contextualized to their latest reply.
         Always signs as the outreach sender, never as the prospect company.
         """
+        company_name = re.sub(r'^(?:contact\s+us\s*[:\-–—]?\s*|contact\s+)', '', str(company_name or ""), flags=re.IGNORECASE).strip() or "your organization"
         clean_inquiry = cls.clean_incoming_inquiry_body(incoming_body)
         inq_low = (clean_inquiry or "").lower().strip()
         n = (niche or "").strip().lower()
@@ -1069,7 +1072,9 @@ class IMAPReplyListener:
         with self.db.get_connection() as conn:
             if t_id_filter or owner or op_id_filter:
                 sql_mbs = conn.execute("""
-                    SELECT id, email_address, imap_host, imap_port, imap_username, imap_password, smtp_password, operator_id, owner_username, COALESCE(tenant_id, operator_id) as tenant_id
+                    SELECT id, email_address, imap_host, imap_port, imap_username, imap_password, smtp_password,
+                           operator_id, owner_username, COALESCE(tenant_id, operator_id) as tenant_id,
+                           COALESCE(provider, '') as provider, COALESCE(webhook_url, '') as webhook_url
                     FROM mailbox_rotator
                     WHERE is_active = 1 AND (lower(owner_username) = ? OR operator_id = ? OR tenant_id = ?)
                 """, (owner, op_id_filter, t_id_filter)).fetchall()
@@ -1079,7 +1084,9 @@ class IMAPReplyListener:
                 """, (owner, op_id_filter, t_id_filter)).fetchall()
             else:
                 sql_mbs = conn.execute("""
-                    SELECT id, email_address, imap_host, imap_port, imap_username, imap_password, smtp_password, operator_id, owner_username, COALESCE(tenant_id, operator_id) as tenant_id
+                    SELECT id, email_address, imap_host, imap_port, imap_username, imap_password, smtp_password,
+                           operator_id, owner_username, COALESCE(tenant_id, operator_id) as tenant_id,
+                           COALESCE(provider, '') as provider, COALESCE(webhook_url, '') as webhook_url
                     FROM mailbox_rotator
                     WHERE is_active = 1
                 """).fetchall()
@@ -1129,6 +1136,8 @@ class IMAPReplyListener:
                         "operator_id": doc.get("operator_id") or op_id_filter,
                         "owner_username": (doc.get("owner_username") or owner or "").strip().lower(),
                         "tenant_id": doc.get("tenant_id") or t_id_filter,
+                        "provider": (doc.get("provider") or "").strip().lower(),
+                        "webhook_url": (doc.get("webhook_url") or "").strip(),
                     }
                     if not existing_mb:
                         mailboxes_by_email[em] = m_rec
@@ -1181,17 +1190,79 @@ class IMAPReplyListener:
                 imap_cands = build_imap_candidates(mb_email, provider=mb.get("provider"), primary_host=host, primary_port=port)
                 mail = None
                 last_imap_err = None
-                for cand_host, cand_port in imap_cands:
+                imap_deadline = time.monotonic() + 12.0
+                for cand_host, cand_port in imap_cands[:5]:
+                    if time.monotonic() >= imap_deadline:
+                        last_imap_err = TimeoutError("IMAP connection check timed out")
+                        break
                     try:
-                        mail = imaplib.IMAP4_SSL(cand_host, cand_port, timeout=10)
+                        mail = imaplib.IMAP4_SSL(cand_host, cand_port, timeout=6)
                         mail.login(user, pwd)
                         host, port = cand_host, cand_port
                         break
                     except Exception as _ce:
                         last_imap_err = _ce
                         mail = None
+                        if not isinstance(_ce, (TimeoutError, ConnectionRefusedError, OSError, imaplib.IMAP4.error)):
+                            break
                 if mail is None:
-                    raise last_imap_err or RuntimeError(f"Could not connect to any IMAP server for {mb_email}")
+                    # Persist IMAP auth/network diagnostic on mailbox without halting sibling mailbox polling
+                    try:
+                        from database.mongo_engine import get_mongo_engine as _mge_imf
+                        _mimf = _mge_imf()
+                        if _mimf and _mimf.db is not None and mb.get("id"):
+                            _mimf.db.mailboxes.update_one(
+                                {"$or": [{"id": mb["id"]}, {"mailbox_id": mb["id"]}]},
+                                {"$set": {"imap_ok": False, "last_tested_at": datetime.now(timezone.utc).isoformat(), "last_test_error": f"{type(last_imap_err).__name__}: {str(last_imap_err)}"}},
+                            )
+                    except Exception:
+                        pass
+                    # Check optional webhook inbound sync fallback (e.g. M365 basic auth disabled / Cloud IMAP blocked)
+                    inb_wh = (mb.get("inbound_webhook_url") or mb.get("webhook_url") or os.getenv("INBOUND_REPLY_WEBHOOK_URL", "")).strip()
+                    synced_via_wh = False
+                    if inb_wh:
+                        try:
+                            import httpx
+                            wh_sec = os.getenv("GMAIL_WEBHOOK_SECRET", "NEXUS_PULSE_2026")
+                            with httpx.Client(timeout=8.0, follow_redirects=True) as hcl:
+                                r_in = hcl.get(inb_wh, params={"action": "sync_replies", "secret": wh_sec, "email": mb_email})
+                                if r_in.status_code == 200:
+                                    j_in = r_in.json()
+                                    if isinstance(j_in, dict) and isinstance(j_in.get("replies"), list):
+                                        synced_via_wh = True
+                                        for rep_item in j_in["replies"]:
+                                            s_addr = (rep_item.get("from") or rep_item.get("sender_email") or "").strip().lower()
+                                            if s_addr:
+                                                proc = self.process_incoming_reply(
+                                                    sender_email=s_addr,
+                                                    subject=rep_item.get("subject", "Re: Inquiry"),
+                                                    body=rep_item.get("body", ""),
+                                                    operator_id=op_id,
+                                                    in_reply_to=rep_item.get("in_reply_to", ""),
+                                                    references=rep_item.get("references", ""),
+                                                    message_id=rep_item.get("message_id", ""),
+                                                    owner_username=mb_owner,
+                                                    require_lead_match=True,
+                                                    tenant_id=mb_tid,
+                                                )
+                                                if not proc.get("skipped"):
+                                                    results.append(proc)
+                        except Exception:
+                            pass
+                    if not synced_via_wh:
+                        raise last_imap_err or RuntimeError(f"Could not connect to any IMAP server for {mb_email}")
+                    continue
+
+                try:
+                    from database.mongo_engine import get_mongo_engine as _mge_imok
+                    _mimok = _mge_imok()
+                    if _mimok and _mimok.db is not None and mb.get("id"):
+                        _mimok.db.mailboxes.update_one(
+                            {"$or": [{"id": mb["id"]}, {"mailbox_id": mb["id"]}]},
+                            {"$set": {"imap_ok": True, "imap_host": host, "imap_port": port, "last_tested_at": datetime.now(timezone.utc).isoformat()}},
+                        )
+                except Exception:
+                    pass
                 mail.select("INBOX")
 
                 # Robust 7-day scan: look for messages SINCE cutoff_date (both read and unread)

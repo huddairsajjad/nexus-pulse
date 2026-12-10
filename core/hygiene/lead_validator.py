@@ -49,11 +49,15 @@ DUMMY_PLACEHOLDER_DOMAINS = {
     "yourdomain.com", "mydomain.com", "acme.com", "test.com", "email.com", "sample.com",
 }
 
-# Off-niche domain keywords — media, magazine, directory, blog sources never valid B2B leads
+# Off-niche domain keywords — media, magazine, directory, aggregator, blog sources never valid B2B leads
 OFF_NICHE_DOMAIN_PATTERNS = (
     "magazine", "sqmagazine", "fashionmagazine",
     "directory", "listings", "classifieds",
     "advertise", "advertising",
+    "buildzoom", "blockrenovation", "govdelivery",
+    "homeadvisor", "angi.com", "angieslist", "thumbtack", "porch.com", "networx",
+    "expertise.com", "upcity", "goodfirms", "thomasnet", "manta.com", "kompass",
+    "bizapedia", "opencorporates",
 )
 _OFF_NICHE_TOKEN_RE = re.compile(
     r'(?:^|[-.])(?:mag|news|journal|press|blog|blogs|media|forum|forums|ads|reviews?)(?:[-.]|$)'
@@ -65,7 +69,8 @@ _OFF_NICHE_TOKEN_RE = re.compile(
 RESTRICTED_GOV_EDU_TLDS = (".gov", ".edu", ".mil")
 SYSTEM_TRACKER_DOMAINS = {
     "wixpress.com", "sentry-next.wixpress.com", "sentry.io",
-    "lexisnexis.com", "m-w.com", "f6s.com"
+    "lexisnexis.com", "m-w.com", "f6s.com",
+    "govdelivery.com", "buildzoom.com", "blockrenovation.com",
 }
 
 # Layer 3: Junk, HTTP error, and bot-shield page title phrases (case-insensitive)
@@ -439,12 +444,35 @@ class LeadValidationFilter:
     @classmethod
     def clean_company_name(cls, name: str, domain: str = "") -> str:
         """
-        Cleans an extracted company name by removing HTML title separators (|, -, –, :)
-        and generic words ('Home', 'Welcome to', 'Official Site').
+        Cleans an extracted company name by stripping 'Contact ' prefixes, HTML title separators (|, -, –, :),
+        generic words ('Home', 'Welcome to', 'Official Site'), and long marketing slogans/taglines.
         Normalizes short raw fragments like 'AI' into clean brand names from domain/title/metadata.
         """
         if not name or not isinstance(name, str):
             return cls.extract_brand_name_from_domain(domain) if domain else ""
+
+        def _strip_contact(s: str) -> str:
+            return re.sub(r'^(?:contact\s+us\s*[:\-–—]?\s*|contact\s+)', '', s.strip(), flags=re.IGNORECASE).strip()
+
+        def _is_slogan_or_tagline(s: str) -> bool:
+            low = s.strip().lower()
+            words = low.split()
+            if len(words) > 6:
+                return True
+            slogan_pats = (
+                r"\byour\s+trusted\s+(?:partner|choice|team|source|contractor)\b",
+                r"\bbuilding\s+(?:your|the)\s+(?:dreams|future|vision)\b",
+                r"\bquality\s+you\s+can\s+trust\b",
+                r"\bwhere\s+quality\s+meets\b",
+                r"\bmaking\s+your\s+vision\b",
+                r"\bdelivering\s+excellence\b",
+                r"\btransforming\s+the\s+way\b",
+                r"\bthe\s+future\s+of\b",
+                r"\byour\s+one[- ]stop\b",
+                r"\bserving\s+.+\s+since\s+\d{4}\b",
+                r"\bwe\s+(?:build|deliver|provide|create|specialize)\b",
+            )
+            return any(re.search(pat, low) for pat in slogan_pats)
 
         # Inspect all segments of title to find valid company brand (e.g. 'AI | Acme Platform' -> 'Acme Platform')
         segments = TITLE_SEPARATORS_PATTERN.split(name)
@@ -452,7 +480,13 @@ class LeadValidationFilter:
         for seg in segments:
             seg_clean = GENERIC_WORDS_PATTERN.sub('', seg)
             seg_clean = re.sub(r'\s+', ' ', seg_clean).strip(' -–—:|•.,\t\r\n"\'')
-            if len(seg_clean) > 2 and seg_clean.upper() not in GENERIC_SHORT_FRAGMENTS and seg_clean.lower() not in GENERIC_NAV_TITLES:
+            seg_clean = _strip_contact(seg_clean)
+            if (
+                len(seg_clean) > 2
+                and seg_clean.upper() not in GENERIC_SHORT_FRAGMENTS
+                and seg_clean.lower() not in GENERIC_NAV_TITLES
+                and not _is_slogan_or_tagline(seg_clean)
+            ):
                 valid_candidates.append(seg_clean)
 
         if valid_candidates:
@@ -463,10 +497,10 @@ class LeadValidationFilter:
                         return c
             return valid_candidates[0]
 
-        cleaned = TITLE_SEPARATORS_PATTERN.split(name)[0]
+        cleaned = _strip_contact(TITLE_SEPARATORS_PATTERN.split(name)[0])
         cleaned = GENERIC_WORDS_PATTERN.sub('', cleaned)
-        cleaned = re.sub(r'\s+', ' ', cleaned).strip(' -–—:|•.,\t\r\n"\'')
-        if (len(cleaned) <= 2 or cleaned.upper() in GENERIC_SHORT_FRAGMENTS) and domain:
+        cleaned = _strip_contact(re.sub(r'\s+', ' ', cleaned).strip(' -–—:|•.,\t\r\n"\''))
+        if (len(cleaned) <= 2 or cleaned.upper() in GENERIC_SHORT_FRAGMENTS or cleaned.lower() in GENERIC_NAV_TITLES or _is_slogan_or_tagline(cleaned)) and domain:
             dom_brand = cls.extract_brand_name_from_domain(domain)
             if dom_brand and dom_brand.upper() not in GENERIC_SHORT_FRAGMENTS and len(dom_brand) > 2:
                 return dom_brand

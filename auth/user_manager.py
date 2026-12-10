@@ -1114,10 +1114,34 @@ class UserManager:
         res["bluebook_access"] = acc["bluebook_access"]
         res["linkedin_access"] = acc["linkedin_access"]
         res["default_mode"] = acc["default_mode"]
-        res.setdefault("daily_scrape_quota", int(res.get("daily_scrape_quota", 5000 if res.get("role") == "admin" else 200)))
-        res.setdefault("daily_send_quota", int(res.get("daily_send_quota", 1000 if res.get("role") == "admin" else 50)))
-        res.setdefault("daily_scrapes_today", int(res.get("daily_scrapes_today", 0)))
-        res.setdefault("daily_sends_today", int(res.get("daily_sends_today", 0)))
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        scrape_limit = int(res.get("daily_scrape_quota", 5000 if res.get("role") == "admin" else 200))
+        send_limit = int(res.get("daily_send_quota", 1000 if res.get("role") == "admin" else 50))
+        if str(res.get("usage_reset_date") or "") != today_str:
+            scrapes_used = 0
+            sends_used = 0
+        else:
+            scrapes_used = int(res.get("daily_scrapes_today", 0) or 0)
+            sends_used = int(res.get("daily_sends_today", 0) or 0)
+        try:
+            from database.mongo_engine import get_mongo_engine
+            _mg_u = get_mongo_engine()
+            if _mg_u and _mg_u.db is not None:
+                _mg_sends = _mg_u.get_operator_daily_sends(
+                    operator_id=res.get("id"),
+                    owner_username=res.get("username"),
+                    tenant_id=res.get("tenant_id") or res.get("id"),
+                )
+                sends_used = max(sends_used, int(_mg_sends or 0))
+        except Exception:
+            pass
+        res["daily_scrape_quota"] = scrape_limit
+        res["daily_send_quota"] = send_limit
+        res["daily_scrapes_today"] = scrapes_used
+        res["daily_sends_today"] = sends_used
+        res["remaining_scrapes_today"] = max(0, scrape_limit - scrapes_used)
+        res["remaining_sends_today"] = max(0, send_limit - sends_used)
+        res["usage_reset_date"] = today_str
         return res
 
     def update_admin_profile(
@@ -1904,6 +1928,16 @@ class UserManager:
             if stored_date != today_str:
                 scrapes_today = 0
                 sends_today = 0
+            if q_type == "send" and m_eng and m_eng.db is not None:
+                try:
+                    _out_sends = m_eng.get_operator_daily_sends(
+                        operator_id=target_uid,
+                        owner_username=user_data.get("username"),
+                        tenant_id=user_data.get("tenant_id") or target_uid,
+                    )
+                    sends_today = max(sends_today, int(_out_sends or 0))
+                except Exception:
+                    pass
 
             default_lim = (5000 if q_type == "scrape" else 1000) if user_data.get("role") == "admin" else (200 if q_type == "scrape" else 50)
             lim_field = "daily_scrape_quota" if q_type == "scrape" else "daily_send_quota"

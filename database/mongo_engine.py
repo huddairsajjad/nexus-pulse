@@ -565,6 +565,115 @@ class MongoDatabaseEngine:
 
         return {"success": True, "leads_modified": leads_modified}
 
+    def claim_outreach_dispatch_lock(
+        self,
+        queue_id: str,
+        owner_username: Optional[str] = None,
+        operator_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        lock_id: str = "",
+    ) -> Dict[str, Any]:
+        """
+        Atomically claims an outreach item for single-send execution in MongoDB.
+        Prevents duplicate concurrent dispatches from sending >1 email or double-counting quota.
+        """
+        self._ensure_connected()
+        if self.db is None:
+            return {"claimed": True, "no_mongo": True}
+
+        from datetime import timedelta
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        stale_cutoff_iso = (now_dt - timedelta(seconds=90)).isoformat()
+        owner = (owner_username or "").strip().lower()
+        op_id = (operator_id or "").strip()
+        t_id = (tenant_id or "").strip() or op_id or owner
+        tenant_filter = self._build_tenant_filter(owner_username=owner, operator_id=op_id, tenant_id=t_id)
+
+        id_filter: Dict[str, Any] = {"$or": [{"id": queue_id}, {"queue_id": queue_id}]}
+        if tenant_filter:
+            id_filter = {"$and": [id_filter, tenant_filter]}
+
+        claim_query: Dict[str, Any] = {
+            "$and": [
+                id_filter,
+                {
+                    "$or": [
+                        {"status": {"$in": ["PENDING_APPROVAL", "APPROVED", "SCHEDULED", "FAILED"]}},
+                        {"status": "DISPATCHING", "dispatching_at": {"$lt": stale_cutoff_iso}},
+                    ]
+                },
+            ]
+        }
+
+        try:
+            claimed_doc = self.db.outreach.find_one_and_update(
+                claim_query,
+                {
+                    "$set": {
+                        "status": "DISPATCHING",
+                        "dispatch_lock_id": lock_id,
+                        "dispatching_at": now_iso,
+                        "updated_at": now_iso,
+                    }
+                },
+                return_document=pymongo.ReturnDocument.AFTER if pymongo else True,
+            )
+        except Exception:
+            claimed_doc = None
+
+        if claimed_doc:
+            d = dict(claimed_doc)
+            d.pop("_id", None)
+            return {"claimed": True, "doc": d}
+
+        existing = self.db.outreach.find_one(id_filter)
+        if not existing:
+            return {"claimed": False, "not_found": True}
+
+        cur_status = str(existing.get("status") or "").upper().strip()
+        return {"claimed": False, "status": cur_status, "doc": {k: v for k, v in existing.items() if k != "_id"}}
+
+    def release_outreach_dispatch_lock(
+        self,
+        queue_id: str,
+        lock_id: str = "",
+        restore_status: str = "APPROVED",
+        failure_reason: Optional[str] = None,
+        owner_username: Optional[str] = None,
+        operator_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> None:
+        """Releases a dispatch lock back to a clean retryable state (no false increments)."""
+        self._ensure_connected()
+        if self.db is None:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        owner = (owner_username or "").strip().lower()
+        op_id = (operator_id or "").strip()
+        t_id = (tenant_id or "").strip() or op_id or owner
+        tenant_filter = self._build_tenant_filter(owner_username=owner, operator_id=op_id, tenant_id=t_id)
+        q: Dict[str, Any] = {"$or": [{"id": queue_id}, {"queue_id": queue_id}]}
+        if lock_id:
+            q = {"$and": [q, {"dispatch_lock_id": lock_id}]}
+        if tenant_filter:
+            q = {"$and": [q, tenant_filter]}
+        set_doc: Dict[str, Any] = {
+            "status": restore_status,
+            "dispatch_lock_id": None,
+            "dispatching_at": None,
+            "updated_at": now_iso,
+        }
+        if failure_reason is not None:
+            set_doc["bounce_reason"] = failure_reason
+            set_doc["delivery_failure_reason"] = failure_reason
+            set_doc["delivery_outcome"] = "failed"
+            set_doc["retryable"] = True
+        try:
+            self.db.outreach.update_one(q, {"$set": set_doc})
+        except Exception:
+            pass
+
     def mark_lead_dispatched(
         self,
         queue_id: str,
@@ -1242,6 +1351,7 @@ class MongoDatabaseEngine:
             return {"success": False, "reason": "NO_MONGO_CONNECTION"}
 
         now_iso = datetime.now(timezone.utc).isoformat()
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         clean_email = (email_address or "").strip().lower()
         owner = (owner_username or "").strip().lower()
         op_id = (operator_id or "").strip()
@@ -1251,6 +1361,7 @@ class MongoDatabaseEngine:
         mb_clauses: List[Dict[str, Any]] = []
         if mailbox_id:
             mb_clauses.append({"mailbox_id": mailbox_id})
+            mb_clauses.append({"id": mailbox_id})
         if clean_email:
             mb_clauses.append({"email_address": clean_email})
         if not mb_clauses:
@@ -1262,6 +1373,7 @@ class MongoDatabaseEngine:
 
         set_fields: Dict[str, Any] = {
             "email_address": clean_email,
+            "last_reset_date": today_str,
             "updated_at": now_iso,
         }
         if mailbox_id:
@@ -1275,19 +1387,24 @@ class MongoDatabaseEngine:
         if daily_limit is not None:
             set_fields["daily_limit"] = int(daily_limit)
 
-        update_op: Dict[str, Any] = {"$set": set_fields}
-        if sent_today is not None:
-            set_fields["sent_today"] = int(sent_today)
-        else:
-            update_op["$inc"] = {"sent_today": 1}
-
         try:
-            self.db.mailboxes.update_one(mb_filter, update_op, upsert=True)
+            existing_mb = self.db.mailboxes.find_one(mb_filter)
+            if sent_today is not None:
+                set_fields["sent_today"] = int(sent_today)
+                self.db.mailboxes.update_one(mb_filter, {"$set": set_fields}, upsert=True)
+                new_val = int(sent_today)
+            elif existing_mb and str(existing_mb.get("last_reset_date") or "") != today_str:
+                set_fields["sent_today"] = 1
+                self.db.mailboxes.update_one(mb_filter, {"$set": set_fields}, upsert=True)
+                new_val = 1
+            else:
+                self.db.mailboxes.update_one(mb_filter, {"$set": set_fields, "$inc": {"sent_today": 1}}, upsert=True)
+                new_val = int((existing_mb or {}).get("sent_today", 0)) + 1
         except Exception as ex:
             logger.warning(f"[MONGO] increment_mailbox_sent_today notice: {ex}")
             return {"success": False, "error": str(ex)}
 
-        return {"success": True, "sent_today": sent_today}
+        return {"success": True, "sent_today": new_val}
 
     def find_user(self, query: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Finds a single user document in MongoDB."""
@@ -1563,9 +1680,12 @@ class MongoDatabaseEngine:
                 except Exception:
                     pass
 
-        # 4. Check Daily Send Quota
+        # 4. Check Unified Daily Send Quota (global across google, bluebook, linkedin)
         daily_send_quota = int(user_doc.get("daily_send_quota", 1000 if is_admin else 50))
-        sent_today = self.get_operator_daily_sends(operator_id=clean_op, owner_username=clean_owner, tenant_id=tenant_id)
+        today_str = now_utc.strftime("%Y-%m-%d")
+        stored_sends = int(user_doc.get("daily_sends_today") or 0) if str(user_doc.get("usage_reset_date") or "") == today_str else 0
+        outreach_sends = self.get_operator_daily_sends(operator_id=clean_op, owner_username=clean_owner, tenant_id=tenant_id)
+        sent_today = max(stored_sends, outreach_sends)
         remaining = max(0, daily_send_quota - sent_today)
 
         if remaining <= 0:
@@ -1937,6 +2057,7 @@ class MongoDatabaseEngine:
         final_q = {"$and": [scope_filter, mf]} if (scope_filter and mf) else (mf or scope_filter)
         try:
             cursor = self.db.mailboxes.find(final_q)
+            today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             items = []
             for doc in cursor:
                 d = dict(doc)
@@ -1948,7 +2069,18 @@ class MongoDatabaseEngine:
                 d.setdefault("display_name", d.get("display_name", ""))
                 d.setdefault("domain", d.get("domain", ""))
                 daily = int(d.get("daily_limit", 45))
-                sent = int(d.get("sent_today", 0))
+                if d.get("last_reset_date") and str(d.get("last_reset_date")) != today_str:
+                    sent = 0
+                    d["last_reset_date"] = today_str
+                    try:
+                        self.db.mailboxes.update_one(
+                            {"$or": [{"id": mb_id}, {"mailbox_id": mb_id}]},
+                            {"$set": {"sent_today": 0, "last_reset_date": today_str}},
+                        )
+                    except Exception:
+                        pass
+                else:
+                    sent = int(d.get("sent_today", 0))
                 d["daily_limit"] = daily
                 d["sent_today"] = sent
                 d["remaining_quota"] = max(0, daily - sent)
