@@ -1014,7 +1014,7 @@ class HumanApprovalGate:
                     mb_record = conn.execute("""
                         SELECT id, email_address, display_name, domain, daily_limit, sent_today,
                                operator_id, owner_username, smtp_host, smtp_port, smtp_username, smtp_password,
-                               COALESCE(webhook_url, '') as webhook_url
+                               COALESCE(webhook_url, '') as webhook_url, COALESCE(provider, '') as provider
                         FROM mailbox_rotator
                         WHERE (email_address = ? OR id = ?)
                           AND is_active = 1
@@ -1029,7 +1029,7 @@ class HumanApprovalGate:
                     mb_record = conn.execute("""
                         SELECT id, email_address, display_name, domain, daily_limit, sent_today,
                                operator_id, owner_username, smtp_host, smtp_port, smtp_username, smtp_password,
-                               COALESCE(webhook_url, '') as webhook_url
+                               COALESCE(webhook_url, '') as webhook_url, COALESCE(provider, '') as provider
                         FROM mailbox_rotator
                         WHERE (email_address = ? OR id = ?) AND is_active = 1 AND sent_today < daily_limit
                     """, (row["mailbox_used"], row["mailbox_used"])).fetchone()
@@ -1090,6 +1090,25 @@ class HumanApprovalGate:
                     }
 
             mb = dict(mb_record)
+            if mongo_engine and mongo_engine.db is not None:
+                try:
+                    _mg_mb = mongo_engine.db.mailboxes.find_one({
+                        "$or": [
+                            {"id": mb.get("id")},
+                            {"mailbox_id": mb.get("id")},
+                            {"email_address": (mb.get("email_address") or "").strip().lower()},
+                        ]
+                    })
+                    if _mg_mb:
+                        for _mk in (
+                            "provider", "smtp_security", "imap_security", "oauth_access_token",
+                            "oauth_refresh_token", "oauth_expires_at", "oauth_client_id",
+                            "oauth_client_secret", "oauth_tenant_id", "m365_auth_mode",
+                        ):
+                            if _mg_mb.get(_mk):
+                                mb[_mk] = _mg_mb[_mk]
+                except Exception:
+                    pass
 
         try:
 
@@ -1184,16 +1203,35 @@ class HumanApprovalGate:
                     c_disp = (cand_mb.get("display_name") or "").strip()
                     c_host = (cand_mb.get("smtp_host") or "").strip() or "smtp.gmail.com"
                     c_port = int(cand_mb.get("smtp_port") or 587)
+                    c_sec = (cand_mb.get("smtp_security") or "").strip().lower()
                     c_user = (cand_mb.get("smtp_username") or "").strip() or c_sender
                     c_pwd = re.sub(r'\s+', '', cand_mb.get("smtp_password") or "")
                     c_wh = (cand_mb.get("webhook_url") or "").strip()
                     c_prov = (cand_mb.get("provider") or "google").strip().lower()
+                    if c_prov == "gmail":
+                        c_prov = "google"
                     c_reply_to = smart_reply_to or c_sender
                     c_msg, c_mid = _build_mime(c_sender, c_disp, c_reply_to)
                     c_wh_err: Optional[str] = None
 
-                    # Priority 1: Explicit mailbox webhook (or env webhook for Google provider first)
-                    first_wh = c_wh or (env_webhook if (allow_env_wh_first and c_prov in ("google", "gmail", "")) else "")
+                    # Microsoft 365: strictly HTTPS Port 443 (Graph API / EWS HTTPS), zero SMTP 587 / zero webhook
+                    if c_prov == "microsoft365":
+                        from .m365_graph import send_m365_https_mail
+                        m365_res = send_m365_https_mail(
+                            cand_mb,
+                            to_email=recip_actual,
+                            subject=clean_subject,
+                            body_text=msg_body,
+                            reply_to=c_reply_to,
+                            in_reply_to="",
+                        )
+                        if m365_res.get("ok"):
+                            return True, m365_res.get("transport", "M365_GRAPH_443"), None, None, m365_res.get("message_id") or c_mid
+                        return False, m365_res.get("transport", "M365_GRAPH_443"), None, RuntimeError(m365_res.get("detail") or "Microsoft 365 HTTPS 443 send failed."), c_mid
+
+                    # Google / Gmail ONLY: preserve existing Webhook Priority 1 & SMTP fallback intact
+                    is_google_prov = c_prov in ("google", "")
+                    first_wh = (c_wh or (env_webhook if allow_env_wh_first else "")) if is_google_prov else ""
                     if first_wh:
                         ok_w, w_err = _try_webhook(first_wh, c_sender, c_disp, c_prov, c_reply_to)
                         if ok_w:
@@ -1201,33 +1239,40 @@ class HumanApprovalGate:
                         c_wh_err = w_err
                         logger.warning(f"[WEBHOOK RELAY] {c_wh_err}. Falling back to SMTP...")
 
-                    # Priority 2: Bounded SMTP transmission across MX/provider candidates
+                    # Priority 2: Bounded SMTP auto-port & security discovery across candidates
                     last_ex: Optional[Exception] = None
+                    last_host, last_port = c_host, c_port
                     if c_user and c_pwd:
-                        from .inbox_rotator import build_smtp_candidates
-                        smtp_cands = build_smtp_candidates(c_sender, provider=c_prov, primary_host=c_host, primary_port=c_port)
+                        from .inbox_rotator import build_smtp_transport_candidates, classify_mail_error
+                        smtp_cands = build_smtp_transport_candidates(
+                            c_sender, provider=c_prov, primary_host=c_host, primary_port=c_port, primary_security=c_sec
+                        )
                         smtp_start = time.monotonic()
-                        for cand_h, cand_p in smtp_cands[:6]:
+                        max_cands = 10 if c_prov == "custom_smtp" else 6
+                        conn_timeout = 3.5 if c_prov == "custom_smtp" else 5.0
+                        for cand_h, cand_p, cand_sec in smtp_cands[:max_cands]:
                             if (time.monotonic() - smtp_start) >= smtp_budget_s:
                                 last_ex = TimeoutError(f"SMTP dispatch exceeded {int(smtp_budget_s)}s connection budget")
                                 break
+                            last_host, last_port = cand_h, cand_p
                             server = None
                             try:
-                                logger.info(f"[SMTP DISPATCH] Trying {cand_h}:{cand_p} for {c_sender} -> {recip_actual}...")
-                                if cand_p == 465:
-                                    server = smtplib.SMTP_SSL(cand_h, cand_p, timeout=5.0)
+                                logger.info(f"[SMTP DISPATCH] Trying {cand_h}:{cand_p} ({cand_sec}) for {c_sender} -> {recip_actual}...")
+                                if cand_sec == "ssl" or cand_p == 465:
+                                    server = smtplib.SMTP_SSL(cand_h, cand_p, timeout=conn_timeout)
                                     server.ehlo()
                                 else:
-                                    server = smtplib.SMTP(cand_h, cand_p, timeout=5.0)
+                                    server = smtplib.SMTP(cand_h, cand_p, timeout=conn_timeout)
                                     server.ehlo()
-                                    server.starttls()
-                                    server.ehlo()
+                                    if cand_sec != "plain":
+                                        server.starttls()
+                                        server.ehlo()
                                 server.login(c_user, c_pwd)
                                 send_errs = server.sendmail(c_sender, [recip_actual], c_msg.as_string())
                                 server.quit()
                                 if send_errs:
                                     raise smtplib.SMTPException(f"Recipients refused by server: {send_errs}")
-                                if (cand_h, cand_p) != (c_host, c_port) and cand_mb.get("id"):
+                                if (cand_h, cand_p, cand_sec) != (c_host, c_port, c_sec) and cand_mb.get("id"):
                                     try:
                                         with self.db.get_connection() as uconn:
                                             uconn.execute("UPDATE mailbox_rotator SET smtp_host = ?, smtp_port = ? WHERE id = ?", (cand_h, cand_p, cand_mb["id"]))
@@ -1235,7 +1280,7 @@ class HumanApprovalGate:
                                         if mongo_engine and mongo_engine.db is not None:
                                             mongo_engine.db.mailboxes.update_one(
                                                 {"$or": [{"id": cand_mb["id"]}, {"mailbox_id": cand_mb["id"]}]},
-                                                {"$set": {"smtp_host": cand_h, "smtp_port": cand_p}},
+                                                {"$set": {"smtp_host": cand_h, "smtp_port": cand_p, "smtp_security": cand_sec}},
                                             )
                                     except Exception:
                                         pass
@@ -1247,18 +1292,22 @@ class HumanApprovalGate:
                                         server.close()
                                 except Exception:
                                     pass
-                                if isinstance(cand_ex, (TimeoutError, ConnectionRefusedError, OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)):
+                                if isinstance(cand_ex, (TimeoutError, ConnectionRefusedError, OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)) or "starttls" in str(cand_ex).lower() or "ssl" in str(cand_ex).lower():
                                     continue
                                 break
                     elif not first_wh:
-                        last_ex = RuntimeError(f"Mailbox '{c_sender}' is missing SMTP credentials and has no Webhook configured.")
+                        last_ex = RuntimeError(f"Mailbox '{c_sender}' is missing SMTP credentials.")
 
-                    # Priority 3: Graceful Relay Auto-Fallback for M365 / Custom SMTP when Basic Auth disabled or SMTP blocked
-                    if not c_wh and env_webhook and env_webhook != first_wh:
+                    # Google ONLY: env webhook fallback if Gmail SMTP failed (never for Custom SMTP or M365)
+                    if is_google_prov and not c_wh and env_webhook and env_webhook != first_wh:
                         ok_rel, rel_err = _try_webhook(env_webhook, c_sender, c_disp, c_prov, c_reply_to)
                         if ok_rel:
                             return True, "WEBHOOK_RELAY", None, None, c_mid
                         c_wh_err = rel_err or c_wh_err
+
+                    if c_prov == "custom_smtp" and last_ex is not None:
+                        _, err_cat_msg = classify_mail_error(last_ex, last_host, last_port)
+                        return False, "SMTP", c_wh_err, RuntimeError(err_cat_msg), c_mid
 
                     return False, "SMTP", c_wh_err, last_ex, c_mid
 

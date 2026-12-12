@@ -12,7 +12,12 @@ from typing import Dict, Any, List, Optional
 from database.db_engine import get_db_engine
 
 
-def detect_mailbox_provider(email_address: str, explicit_provider: Optional[str] = None, smtp_host: str = "") -> str:
+def detect_mailbox_provider(
+    email_address: str,
+    explicit_provider: Optional[str] = None,
+    smtp_host: str = "",
+    webhook_url: str = "",
+) -> str:
     """Normalizes provider to 'google', 'microsoft365', or 'custom_smtp'."""
     p = (explicit_provider or "").strip().lower()
     if p in ("google", "gmail"):
@@ -28,6 +33,8 @@ def detect_mailbox_provider(email_address: str, explicit_provider: Optional[str]
         return "google"
     if dom in ("outlook.com", "hotmail.com", "live.com", "msn.com") or "office365" in sh or "outlook." in sh:
         return "microsoft365"
+    if (webhook_url or "").strip():
+        return "google"
     return "custom_smtp"
 
 
@@ -52,11 +59,12 @@ def resolve_provider_defaults(
     smtp_port: Optional[int] = None,
     imap_host: str = "",
     imap_port: Optional[int] = None,
+    webhook_url: str = "",
 ) -> Dict[str, Any]:
     """Resolves smart SMTP/IMAP defaults via provider + MX inspection for Google, M365, and Custom SMTP."""
     email = (email_address or "").strip().lower()
     dom = email.split("@")[-1] if "@" in email else ""
-    prov = detect_mailbox_provider(email, provider, smtp_host)
+    prov = detect_mailbox_provider(email, provider, smtp_host, webhook_url=webhook_url)
 
     sh = (smtp_host or "").strip()
     ih = (imap_host or "").strip()
@@ -75,10 +83,10 @@ def resolve_provider_defaults(
         ih = ih or "imap.gmail.com"
         ip = ip or 993
     elif prov == "microsoft365":
-        sh = sh or "smtp.office365.com"
-        sp = sp or 587
-        ih = ih or "outlook.office365.com"
-        ip = ip or 993
+        sh = sh or "graph.microsoft.com"
+        sp = sp or 443
+        ih = ih or "graph.microsoft.com"
+        ip = ip or 443
     else:
         sh = sh or mx_hint.get("smtp_host") or (f"mail.{dom}" if dom else "")
         sp = sp or int(mx_hint.get("smtp_port") or 465)
@@ -96,103 +104,245 @@ def resolve_provider_defaults(
     }
 
 
-def build_smtp_candidates(email_address: str, provider: Optional[str] = None, primary_host: str = "", primary_port: int = 587) -> List[tuple]:
-    """Builds ordered unique (host, port) SMTP fallback candidates with MX prioritization."""
+def classify_mail_error(exc: Exception, host: str = "", port: int = 0) -> tuple:
+    """
+    Distinguishes outbound firewall/port blocking from credential rejection or TLS handshake failures.
+    Returns (error_category, human_readable_detail).
+    """
+    raw = str(exc or "").strip()
+    low = f"{type(exc).__name__} {raw}".lower()
+    hp = f"{host}:{port}" if (host and port) else (host or "mail server")
+
+    auth_tokens = (
+        "smtpauthenticationerror",
+        "authenticationfailed",
+        "authentication unsuccessful",
+        "basic authentication is disabled",
+        "535 ",
+        "534 ",
+        "5.7.8",
+        "5.7.139",
+        "invalid credentials",
+        "incorrect authentication data",
+        "login failed",
+        "username and password not accepted",
+        "accountnotfound",
+    )
+    if any(t in low for t in auth_tokens):
+        return (
+            "AUTH_FAILED",
+            f"Connected to {hp}, but credentials were rejected ({type(exc).__name__}: {raw or 'Authentication failed'}).",
+        )
+
+    net_tokens = (
+        "timeouterror",
+        "timed out",
+        "connectionrefusederror",
+        "connection refused",
+        "network is unreachable",
+        "no route to host",
+        "name or service not known",
+        "getaddrinfo failed",
+        "winerror 10060",
+        "winerror 10061",
+        "errno 110",
+        "errno 111",
+        "errno 113",
+        "smtpconnecterror",
+        "smtpserverdisconnected",
+    )
+    if any(t in low for t in net_tokens) or isinstance(exc, (TimeoutError, ConnectionRefusedError, OSError)):
+        return (
+            "PORT_BLOCKED",
+            f"Outbound mail port {port or 'SMTP/IMAP'} on {host or 'server'} is blocked or unreachable ({type(exc).__name__}: {raw}).",
+        )
+
+    if any(t in low for t in ("ssl", "tls", "certificate", "wrong version number", "starttls")):
+        return (
+            "TLS_ERROR",
+            f"TLS/SSL negotiation failed on {hp} ({type(exc).__name__}: {raw}).",
+        )
+
+    return ("MAIL_ERROR", f"{type(exc).__name__}: {raw}")
+
+
+def build_smtp_transport_candidates(
+    email_address: str,
+    provider: Optional[str] = None,
+    primary_host: str = "",
+    primary_port: int = 587,
+    primary_security: str = "",
+) -> List[tuple]:
+    """
+    Builds ordered unique (host, port, security) SMTP candidates where security is 'ssl', 'starttls', or 'plain'.
+    Custom SMTP automatically probes 465 (SSL), 587 (STARTTLS), 2525 (STARTTLS), and 25 (STARTTLS/plain).
+    """
     email = (email_address or "").strip().lower()
     dom = email.split("@")[-1] if "@" in email else ""
     prov = detect_mailbox_provider(email, provider, primary_host)
     candidates: List[tuple] = []
 
-    def _add(h: str, p: int):
+    def _add(h: str, p: int, sec: str):
         h_c = (h or "").strip()
-        if h_c and (h_c, int(p)) not in candidates:
-            candidates.append((h_c, int(p)))
+        sec_c = (sec or "").strip().lower() or ("ssl" if int(p) == 465 else "starttls")
+        item = (h_c, int(p), sec_c)
+        if h_c and item not in candidates:
+            candidates.append(item)
 
-    if primary_host:
-        _add(primary_host, int(primary_port or 587))
-        _add(primary_host, 465 if int(primary_port or 587) != 465 else 587)
+    if primary_host and primary_host.lower() not in ("graph.microsoft.com",):
+        pp = int(primary_port or 587)
+        if primary_security:
+            _add(primary_host, pp, primary_security)
+        if pp == 465:
+            _add(primary_host, 465, "ssl")
+            _add(primary_host, 587, "starttls")
+            _add(primary_host, 2525, "starttls")
+            _add(primary_host, 25, "starttls")
+        else:
+            _add(primary_host, pp, "starttls")
+            _add(primary_host, 465, "ssl")
+            _add(primary_host, 587, "starttls")
+            _add(primary_host, 2525, "starttls")
+            _add(primary_host, 25, "starttls")
+            _add(primary_host, 25, "plain")
 
     mx_hint = _safe_mx_hints(dom) if dom else {}
     if mx_hint.get("smtp_host"):
         mh = mx_hint["smtp_host"]
-        mp = int(mx_hint.get("smtp_port") or 587)
-        _add(mh, mp)
-        _add(mh, 465 if mp != 465 else 587)
+        mp = int(mx_hint.get("smtp_port") or 465)
+        if mp == 465:
+            _add(mh, 465, "ssl")
+            _add(mh, 587, "starttls")
+            _add(mh, 2525, "starttls")
+        else:
+            _add(mh, mp, "starttls")
+            _add(mh, 465, "ssl")
+            _add(mh, 2525, "starttls")
 
     if prov == "google":
-        _add("smtp.gmail.com", 587)
-        _add("smtp.gmail.com", 465)
+        _add("smtp.gmail.com", 587, "starttls")
+        _add("smtp.gmail.com", 465, "ssl")
     elif prov == "microsoft365":
-        _add("smtp.office365.com", 587)
-        _add("smtp-mail.outlook.com", 587)
-        _add("smtp.office365.com", 465)
+        _add("smtp.office365.com", 587, "starttls")
+        _add("smtp-mail.outlook.com", 587, "starttls")
+        _add("smtp.office365.com", 465, "ssl")
     else:
         if dom:
-            _add(f"mail.{dom}", 465)
-            _add(f"mail.{dom}", 587)
-            _add(f"smtp.{dom}", 587)
-            _add(f"smtp.{dom}", 465)
-        for relay_h, relay_p in (
-            ("smtpout.secureserver.net", 465),
-            ("smtp.zoho.com", 465),
-            ("smtp.hostinger.com", 465),
-            ("smtp.titan.email", 465),
-        ):
-            _add(relay_h, relay_p)
-    return candidates[:8]
+            for host_c in (f"mail.{dom}", f"smtp.{dom}"):
+                _add(host_c, 465, "ssl")
+                _add(host_c, 587, "starttls")
+                _add(host_c, 2525, "starttls")
+                _add(host_c, 25, "starttls")
+                _add(host_c, 25, "plain")
+        for relay_h in ("smtpout.secureserver.net", "smtp.zoho.com", "smtp.hostinger.com", "smtp.titan.email", "mail.privateemail.com"):
+            _add(relay_h, 465, "ssl")
+            _add(relay_h, 587, "starttls")
+    return candidates[:14]
 
 
-def build_imap_candidates(email_address: str, provider: Optional[str] = None, primary_host: str = "", primary_port: int = 993) -> List[tuple]:
-    """Builds ordered unique (host, port) IMAP SSL fallback candidates with MX prioritization."""
+def build_smtp_candidates(email_address: str, provider: Optional[str] = None, primary_host: str = "", primary_port: int = 587) -> List[tuple]:
+    """Builds ordered unique (host, port) SMTP fallback candidates with MX prioritization."""
+    seen: List[tuple] = []
+    for h, p, _ in build_smtp_transport_candidates(email_address, provider=provider, primary_host=primary_host, primary_port=primary_port):
+        if (h, p) not in seen:
+            seen.append((h, p))
+    return seen[:10]
+
+
+def build_imap_transport_candidates(
+    email_address: str,
+    provider: Optional[str] = None,
+    primary_host: str = "",
+    primary_port: int = 993,
+    primary_security: str = "",
+) -> List[tuple]:
+    """Builds ordered unique (host, port, security) IMAP candidates including 993 SSL and 143 STARTTLS/plain for Custom SMTP."""
     email = (email_address or "").strip().lower()
     dom = email.split("@")[-1] if "@" in email else ""
     prov = detect_mailbox_provider(email, provider, primary_host)
     candidates: List[tuple] = []
 
-    def _add(h: str, p: int):
+    def _add(h: str, p: int, sec: str):
         h_c = (h or "").strip()
-        if h_c and (h_c, int(p)) not in candidates:
-            candidates.append((h_c, int(p)))
+        sec_c = (sec or "").strip().lower() or ("ssl" if int(p) == 993 else "starttls")
+        item = (h_c, int(p), sec_c)
+        if h_c and item not in candidates:
+            candidates.append(item)
 
-    if primary_host:
-        _add(primary_host, int(primary_port or 993))
+    if primary_host and primary_host.lower() not in ("graph.microsoft.com",):
+        pp = int(primary_port or 993)
+        if primary_security:
+            _add(primary_host, pp, primary_security)
+        if pp == 993:
+            _add(primary_host, 993, "ssl")
+            _add(primary_host, 143, "starttls")
+            _add(primary_host, 143, "plain")
+        else:
+            _add(primary_host, pp, "starttls")
+            _add(primary_host, 993, "ssl")
+            _add(primary_host, 143, "plain")
 
     mx_hint = _safe_mx_hints(dom) if dom else {}
     if mx_hint.get("imap_host"):
-        _add(mx_hint["imap_host"], int(mx_hint.get("imap_port") or 993))
+        ih = mx_hint["imap_host"]
+        ip = int(mx_hint.get("imap_port") or 993)
+        _add(ih, ip, "ssl" if ip == 993 else "starttls")
+        if prov == "custom_smtp":
+            _add(ih, 143 if ip == 993 else 993, "starttls" if ip == 993 else "ssl")
 
     if prov == "google":
-        _add("imap.gmail.com", 993)
+        _add("imap.gmail.com", 993, "ssl")
     elif prov == "microsoft365":
-        _add("outlook.office365.com", 993)
-        _add("imap-mail.outlook.com", 993)
+        _add("outlook.office365.com", 993, "ssl")
+        _add("imap-mail.outlook.com", 993, "ssl")
     else:
         if dom:
-            _add(f"mail.{dom}", 993)
-            _add(f"imap.{dom}", 993)
-        for relay_h in ("imap.secureserver.net", "imap.zoho.com", "imap.hostinger.com", "imap.titan.email"):
-            _add(relay_h, 993)
-    return candidates[:7]
+            for host_c in (f"mail.{dom}", f"imap.{dom}"):
+                _add(host_c, 993, "ssl")
+                _add(host_c, 143, "starttls")
+                _add(host_c, 143, "plain")
+        for relay_h in ("imap.secureserver.net", "imap.zoho.com", "imap.hostinger.com", "imap.titan.email", "mail.privateemail.com"):
+            _add(relay_h, 993, "ssl")
+    return candidates[:12]
+
+
+def build_imap_candidates(email_address: str, provider: Optional[str] = None, primary_host: str = "", primary_port: int = 993) -> List[tuple]:
+    """Builds ordered unique (host, port) IMAP SSL fallback candidates with MX prioritization."""
+    seen: List[tuple] = []
+    for h, p, _ in build_imap_transport_candidates(email_address, provider=provider, primary_host=primary_host, primary_port=primary_port):
+        if (h, p) not in seen:
+            seen.append((h, p))
+    return seen[:8]
 
 
 def compute_mailbox_health(mb: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Computes an honest health status from live SMTP/IMAP/Webhook connectivity and DNS (SPF/DKIM/DMARC).
+    Computes an honest health status from live transport connectivity and DNS (SPF/DKIM/DMARC).
+    - Google/Gmail: supports Apps Script Webhook + SMTP + IMAP (unchanged).
+    - Microsoft 365: strictly HTTPS Port 443 Graph API / EWS (zero webhook fallback).
+    - Custom SMTP: strictly direct auto-port SMTP/IMAP (zero webhook fallback).
     Never reports HEALTHY when connection checks failed or critical DNS records fail.
     """
+    prov = (mb.get("provider") or "google").strip().lower()
+    if prov == "gmail":
+        prov = "google"
     smtp_ok = mb.get("smtp_ok")
     imap_ok = mb.get("imap_ok")
+    graph_ok = mb.get("graph_ok")
     webhook_ok = mb.get("webhook_ok")
-    webhook_url = (mb.get("webhook_url") or "").strip()
+    webhook_url = (mb.get("webhook_url") or "").strip() if prov == "google" else ""
     dns_health = mb.get("dns_health") if isinstance(mb.get("dns_health"), dict) else {}
     last_tested = mb.get("last_tested_at") or ""
     last_error = (mb.get("last_test_error") or "").strip()
 
     has_env_relay = bool(
-        (os.getenv("GMAIL_WEBHOOK_URL") or "").strip()
-        or (os.getenv("OUTBOUND_RELAY_WEBHOOK_URL") or "").strip()
+        prov == "google"
+        and (
+            (os.getenv("GMAIL_WEBHOOK_URL") or "").strip()
+            or (os.getenv("OUTBOUND_RELAY_WEBHOOK_URL") or "").strip()
+        )
     )
-    relay_ready = bool((webhook_url and webhook_ok is not False) or has_env_relay)
+    relay_ready = bool(prov == "google" and ((webhook_url and webhook_ok is not False) or has_env_relay))
     warnings: List[str] = []
     if isinstance(dns_health.get("warnings"), list):
         warnings.extend(str(w) for w in dns_health["warnings"] if w)
@@ -202,6 +352,83 @@ def compute_mailbox_health(mb: Dict[str, Any]) -> Dict[str, Any]:
     crit_dns_missing = bool(dns_health.get("critical_missing")) or (
         dns_health.get("dmarc") is False or dns_health.get("spf") is False
     )
+
+    if prov == "microsoft365":
+        https_ok = bool(graph_ok is True or mb.get("ews_ok") is True or (smtp_ok is True and imap_ok is True))
+        has_oauth = bool(mb.get("has_oauth_token") or mb.get("oauth_access_token") or mb.get("oauth_refresh_token"))
+        if last_tested and not https_ok:
+            return {
+                "health_state": "ACTION_REQUIRED",
+                "health_label": "M365 AUTH / HTTPS ERR",
+                "badge_class": "badge-danger",
+                "fallback_active": False,
+                "warnings": warnings or ["Microsoft 365 HTTPS (Port 443) Graph/EWS test failed; verify password or connect OAuth."],
+            }
+        if crit_dns_missing:
+            return {
+                "health_state": "DNS_WARNING",
+                "health_label": "DNS WARNING",
+                "badge_class": "badge-warning",
+                "fallback_active": False,
+                "warnings": warnings or ["Critical DNS record (SPF or DMARC) missing."],
+            }
+        if (last_tested and https_ok) or has_oauth:
+            return {
+                "health_state": "HEALTHY",
+                "health_label": "GRAPH 443 READY" if has_oauth or graph_ok else "HTTPS 443 READY",
+                "badge_class": "badge-success",
+                "fallback_active": False,
+                "warnings": warnings,
+            }
+        return {
+            "health_state": "UNVERIFIED",
+            "health_label": "NEEDS TEST",
+            "badge_class": "badge-muted",
+            "fallback_active": False,
+            "warnings": warnings or ["Run Test to verify Microsoft 365 HTTPS (Port 443) Graph/EWS and DNS."],
+        }
+
+    if prov == "custom_smtp":
+        if last_tested:
+            if smtp_ok is False and imap_ok is False:
+                return {
+                    "health_state": "ACTION_REQUIRED",
+                    "health_label": "PORT / AUTH FAILED",
+                    "badge_class": "badge-danger",
+                    "fallback_active": False,
+                    "warnings": warnings or ["Both SMTP and IMAP auto-port checks failed."],
+                }
+            if smtp_ok is False or imap_ok is False:
+                return {
+                    "health_state": "DEGRADED",
+                    "health_label": "PARTIAL CONN ERR",
+                    "badge_class": "badge-warning",
+                    "fallback_active": False,
+                    "warnings": warnings or ["Partial connectivity issue detected on Custom SMTP/IMAP."],
+                }
+        if crit_dns_missing:
+            return {
+                "health_state": "DNS_WARNING",
+                "health_label": "DNS WARNING",
+                "badge_class": "badge-warning",
+                "fallback_active": False,
+                "warnings": warnings or ["Critical DNS record (SPF or DMARC) missing."],
+            }
+        if last_tested and smtp_ok is True and imap_ok is True:
+            return {
+                "health_state": "HEALTHY",
+                "health_label": "HEALTHY",
+                "badge_class": "badge-success",
+                "fallback_active": False,
+                "warnings": warnings,
+            }
+        return {
+            "health_state": "UNVERIFIED",
+            "health_label": "NEEDS TEST",
+            "badge_class": "badge-muted",
+            "fallback_active": False,
+            "warnings": warnings or ["Run Test to auto-detect SMTP/IMAP ports and verify DNS deliverability."],
+        }
 
     if last_tested:
         if (smtp_ok is False and not relay_ready) and imap_ok is False:
@@ -714,8 +941,14 @@ class InboxRotator:
                 safe_mb = dict(mb)
                 safe_mb["has_smtp_password"] = bool(safe_mb.get("smtp_password"))
                 safe_mb["has_imap_password"] = bool(safe_mb.get("imap_password"))
+                safe_mb["has_oauth_token"] = bool(safe_mb.get("oauth_access_token") or safe_mb.get("oauth_refresh_token"))
                 safe_mb["smtp_password"] = ""
                 safe_mb["imap_password"] = ""
+                safe_mb["oauth_access_token"] = ""
+                safe_mb["oauth_refresh_token"] = ""
+                safe_mb["oauth_client_secret"] = ""
+                if (safe_mb.get("provider") or "").lower() in ("microsoft365", "custom_smtp"):
+                    safe_mb["webhook_url"] = ""
                 safe_mb.update(compute_mailbox_health(mb))
                 final_mb.append(safe_mb)
 
@@ -741,6 +974,11 @@ class InboxRotator:
         tenant_id: Optional[str] = None,
         provider: Optional[str] = None,
         workspace_mode: str = "google",
+        oauth_client_id: str = "",
+        oauth_client_secret: str = "",
+        oauth_tenant_id: str = "",
+        smtp_security: str = "",
+        imap_security: str = "",
     ) -> Dict[str, Any]:
         """Enrolls a new multi-provider SMTP/IMAP mailbox profile bound to tenant_id, operator, and workspace_mode."""
         email = email_address.strip().lower()
@@ -763,13 +1001,17 @@ class InboxRotator:
             smtp_port=smtp_port,
             imap_host=imap_host,
             imap_port=imap_port,
+            webhook_url=webhook_url,
         )
         eff_provider = prov_defs["provider"]
+        eff_webhook = webhook_url.strip() if eff_provider == "google" else ""
         eff_smtp_host = prov_defs["smtp_host"]
         eff_smtp_port = int(prov_defs["smtp_port"] or 587)
+        eff_smtp_sec = (smtp_security or "").strip().lower() or ("ssl" if eff_smtp_port == 465 else ("https" if eff_smtp_port == 443 else "starttls"))
         eff_smtp_user = smtp_username.strip() or email
         eff_imap_host = prov_defs["imap_host"]
         eff_imap_port = int(prov_defs["imap_port"] or 993)
+        eff_imap_sec = (imap_security or "").strip().lower() or ("ssl" if eff_imap_port == 993 else ("https" if eff_imap_port == 443 else "starttls"))
         eff_imap_user = imap_username.strip() or eff_smtp_user or email
         eff_imap_pwd = imap_password or smtp_password
 
@@ -799,7 +1041,7 @@ class InboxRotator:
                 operator_id, owner, t_id,
                 eff_smtp_host, eff_smtp_port, eff_smtp_user, smtp_password,
                 eff_imap_host, eff_imap_port, eff_imap_user, eff_imap_pwd,
-                webhook_url.strip(), eff_provider, w_mode
+                eff_webhook, eff_provider, w_mode
             ))
             conn.commit()
 
@@ -837,13 +1079,19 @@ class InboxRotator:
                         "workspace_mode": w_mode,
                         "smtp_host": eff_smtp_host,
                         "smtp_port": eff_smtp_port,
+                        "smtp_security": eff_smtp_sec,
                         "smtp_username": eff_smtp_user,
                         "smtp_password": smtp_password,
                         "imap_host": eff_imap_host,
                         "imap_port": eff_imap_port,
+                        "imap_security": eff_imap_sec,
                         "imap_username": eff_imap_user,
                         "imap_password": eff_imap_pwd,
-                        "webhook_url": webhook_url.strip(),
+                        "webhook_url": eff_webhook,
+                        "oauth_client_id": (oauth_client_id or "").strip(),
+                        "oauth_client_secret": (oauth_client_secret or "").strip(),
+                        "oauth_tenant_id": (oauth_tenant_id or "").strip(),
+                        "transport_mode": "M365_HTTPS_443" if eff_provider == "microsoft365" else ("AUTO_SMTP_IMAP" if eff_provider == "custom_smtp" else "GMAIL_WEBHOOK_OR_SMTP"),
                         "dns_health": dns_health,
                         "created_at": datetime.now(timezone.utc).isoformat()
                     }},
@@ -867,9 +1115,12 @@ class InboxRotator:
             "workspace_mode": w_mode,
             "smtp_host": eff_smtp_host,
             "smtp_port": eff_smtp_port,
+            "smtp_security": eff_smtp_sec,
             "imap_host": eff_imap_host,
             "imap_port": eff_imap_port,
-            "webhook_url": webhook_url.strip(),
+            "imap_security": eff_imap_sec,
+            "webhook_url": eff_webhook,
+            "transport_mode": "M365_HTTPS_443" if eff_provider == "microsoft365" else ("AUTO_SMTP_IMAP" if eff_provider == "custom_smtp" else "GMAIL_WEBHOOK_OR_SMTP"),
             "dns_health": dns_health,
         }
         res_payload.update(compute_mailbox_health(res_payload))

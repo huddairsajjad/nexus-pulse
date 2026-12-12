@@ -1137,13 +1137,24 @@ class IMAPReplyListener:
                         "owner_username": (doc.get("owner_username") or owner or "").strip().lower(),
                         "tenant_id": doc.get("tenant_id") or t_id_filter,
                         "provider": (doc.get("provider") or "").strip().lower(),
-                        "webhook_url": (doc.get("webhook_url") or "").strip(),
+                        "webhook_url": (doc.get("webhook_url") or "").strip() if (doc.get("provider") or "").strip().lower() in ("google", "gmail", "") else "",
+                        "imap_security": (doc.get("imap_security") or "").strip().lower(),
+                        "oauth_access_token": doc.get("oauth_access_token") or "",
+                        "oauth_refresh_token": doc.get("oauth_refresh_token") or "",
+                        "oauth_expires_at": doc.get("oauth_expires_at") or "",
+                        "oauth_client_id": doc.get("oauth_client_id") or "",
+                        "oauth_client_secret": doc.get("oauth_client_secret") or "",
+                        "oauth_tenant_id": doc.get("oauth_tenant_id") or "",
+                        "m365_auth_mode": doc.get("m365_auth_mode") or "",
                     }
                     if not existing_mb:
                         mailboxes_by_email[em] = m_rec
-                    elif not (existing_mb.get("imap_password") or existing_mb.get("smtp_password")):
-                        # Prefer MongoDB credentials if SQLite cache lacked passwords
-                        mailboxes_by_email[em] = m_rec
+                    else:
+                        merged_mb = dict(existing_mb)
+                        for mk, mv in m_rec.items():
+                            if mv or mk in ("provider", "webhook_url", "imap_security"):
+                                merged_mb[mk] = mv
+                        mailboxes_by_email[em] = merged_mb
 
                 # Also collect target lead emails from MongoDB outreach scoped to this user
                 if _mb_scope:
@@ -1171,6 +1182,9 @@ class IMAPReplyListener:
 
         for mb in mailboxes:
             mb_email = mb["email_address"]
+            mb_prov = (mb.get("provider") or "").strip().lower()
+            if mb_prov == "gmail":
+                mb_prov = "google"
             host = (mb["imap_host"] or "").strip() or "imap.gmail.com"
             port = int(mb["imap_port"] or 993)
             user = (mb["imap_username"] or mb["email_address"] or "").strip()
@@ -1180,25 +1194,114 @@ class IMAPReplyListener:
             op_id = mb["operator_id"] or operator_id
             mb_tid = mb.get("tenant_id") or t_id_filter
 
+            # Microsoft 365: strictly HTTPS Port 443 reply sync via Graph Mail.Read / EWS HTTPS
+            if mb_prov == "microsoft365":
+                try:
+                    from .m365_graph import fetch_m365_https_replies
+                    m365_rep = fetch_m365_https_replies(mb, since_days=7, limit=50)
+                    try:
+                        from database.mongo_engine import get_mongo_engine as _mge_m365
+                        _mm365 = _mge_m365()
+                        if _mm365 and _mm365.db is not None and mb.get("id"):
+                            _mm365.db.mailboxes.update_one(
+                                {"$or": [{"id": mb["id"]}, {"mailbox_id": mb["id"]}]},
+                                {"$set": {
+                                    "imap_ok": bool(m365_rep.get("ok")),
+                                    "graph_ok": bool(m365_rep.get("ok")),
+                                    "transport_mode": m365_rep.get("transport", "M365_GRAPH_443"),
+                                    "last_tested_at": datetime.now(timezone.utc).isoformat(),
+                                    "last_test_error": "" if m365_rep.get("ok") else (m365_rep.get("detail") or "M365 HTTPS 443 sync failed"),
+                                }},
+                            )
+                    except Exception:
+                        pass
+                    if not m365_rep.get("ok"):
+                        errors.append(f"{mb_email}: {m365_rep.get('detail') or 'Microsoft 365 HTTPS 443 reply sync failed'}")
+                        continue
+                    for item in m365_rep.get("messages") or []:
+                        clean_sender = (item.get("sender_email") or "").strip().lower()
+                        if not clean_sender or clean_sender in (mb_email.lower(), user.lower()):
+                            continue
+                        if clean_sender in mailboxes_by_email and clean_sender not in active_targets:
+                            continue
+                        subject_raw = item.get("subject") or "Re: Inquiry"
+                        body_text = item.get("body") or ""
+                        raw_message_id = (item.get("message_id") or "").strip()
+                        system_noise = (
+                            "no-reply@", "noreply@", "notifications@", "googlecommunityteam",
+                            "mail-noreply@", "donotreply@", "do-not-reply@", "newsletter@"
+                        )
+                        if any(sn in clean_sender for sn in system_noise):
+                            if not any(re.search(bp, f"{subject_raw} {body_text}", re.IGNORECASE) for bp in BOUNCE_PATTERNS):
+                                continue
+                        if raw_message_id:
+                            _seen_m365 = False
+                            try:
+                                from database.mongo_engine import get_mongo_engine as _mge_mdd
+                                _mdb_mdd = _mge_mdd()
+                                if _mdb_mdd and _mdb_mdd.db is not None:
+                                    _dd_q: Dict[str, Any] = {"$or": [{"message_id": raw_message_id}, {"thread_history.message_id": raw_message_id}]}
+                                    _dd_tf = _mdb_mdd._build_tenant_filter(owner_username=mb_owner, operator_id=op_id, tenant_id=mb_tid)
+                                    if _dd_tf:
+                                        _dd_q = {"$and": [_dd_q, _dd_tf]}
+                                    if _mdb_mdd.db.inbox_replies.find_one(_dd_q, {"_id": 1}):
+                                        _seen_m365 = True
+                            except Exception:
+                                pass
+                            if _seen_m365:
+                                continue
+                        proc = self.process_incoming_reply(
+                            sender_email=clean_sender,
+                            subject=subject_raw,
+                            body=body_text,
+                            operator_id=op_id,
+                            in_reply_to=item.get("in_reply_to") or "",
+                            references=item.get("references") or "",
+                            message_id=raw_message_id,
+                            owner_username=mb_owner,
+                            require_lead_match=True,
+                            tenant_id=mb_tid,
+                        )
+                        if not proc.get("skipped"):
+                            results.append(proc)
+                except Exception as m365_ex:
+                    errors.append(f"{mb_email}: M365 HTTPS 443 sync error: {m365_ex}")
+                continue
+
             if not user or not pwd:
-                err_msg = f"{mb_email}: Missing IMAP credentials (username or App Password)"
+                err_msg = f"{mb_email}: Missing IMAP credentials (username or password)"
                 errors.append(err_msg)
                 continue
 
             try:
-                from .inbox_rotator import build_imap_candidates
-                imap_cands = build_imap_candidates(mb_email, provider=mb.get("provider"), primary_host=host, primary_port=port)
+                from .inbox_rotator import build_imap_transport_candidates, classify_mail_error
+                imap_cands = build_imap_transport_candidates(
+                    mb_email,
+                    provider=mb_prov or mb.get("provider"),
+                    primary_host=host,
+                    primary_port=port,
+                    primary_security=mb.get("imap_security", ""),
+                )
                 mail = None
                 last_imap_err = None
-                imap_deadline = time.monotonic() + 12.0
-                for cand_host, cand_port in imap_cands[:5]:
+                last_imap_host, last_imap_port = host, port
+                used_imap_sec = mb.get("imap_security") or ("ssl" if port == 993 else "starttls")
+                imap_deadline = time.monotonic() + (14.0 if mb_prov == "custom_smtp" else 12.0)
+                max_icands = 8 if mb_prov == "custom_smtp" else 5
+                for cand_host, cand_port, cand_sec in imap_cands[:max_icands]:
                     if time.monotonic() >= imap_deadline:
                         last_imap_err = TimeoutError("IMAP connection check timed out")
                         break
+                    last_imap_host, last_imap_port = cand_host, cand_port
                     try:
-                        mail = imaplib.IMAP4_SSL(cand_host, cand_port, timeout=6)
+                        if cand_sec == "ssl" or cand_port == 993:
+                            mail = imaplib.IMAP4_SSL(cand_host, cand_port, timeout=5)
+                        else:
+                            mail = imaplib.IMAP4(cand_host, cand_port, timeout=5)
+                            if cand_sec == "starttls":
+                                mail.starttls()
                         mail.login(user, pwd)
-                        host, port = cand_host, cand_port
+                        host, port, used_imap_sec = cand_host, cand_port, cand_sec
                         break
                     except Exception as _ce:
                         last_imap_err = _ce
@@ -1206,6 +1309,11 @@ class IMAPReplyListener:
                         if not isinstance(_ce, (TimeoutError, ConnectionRefusedError, OSError, imaplib.IMAP4.error)):
                             break
                 if mail is None:
+                    err_diag = (
+                        classify_mail_error(last_imap_err, last_imap_host, last_imap_port)[1]
+                        if (mb_prov == "custom_smtp" and last_imap_err is not None)
+                        else f"{type(last_imap_err).__name__}: {str(last_imap_err)}"
+                    )
                     # Persist IMAP auth/network diagnostic on mailbox without halting sibling mailbox polling
                     try:
                         from database.mongo_engine import get_mongo_engine as _mge_imf
@@ -1213,44 +1321,45 @@ class IMAPReplyListener:
                         if _mimf and _mimf.db is not None and mb.get("id"):
                             _mimf.db.mailboxes.update_one(
                                 {"$or": [{"id": mb["id"]}, {"mailbox_id": mb["id"]}]},
-                                {"$set": {"imap_ok": False, "last_tested_at": datetime.now(timezone.utc).isoformat(), "last_test_error": f"{type(last_imap_err).__name__}: {str(last_imap_err)}"}},
+                                {"$set": {"imap_ok": False, "last_tested_at": datetime.now(timezone.utc).isoformat(), "last_test_error": err_diag}},
                             )
                     except Exception:
                         pass
-                    # Check optional webhook inbound sync fallback (e.g. M365 basic auth disabled / Cloud IMAP blocked)
-                    inb_wh = (mb.get("inbound_webhook_url") or mb.get("webhook_url") or os.getenv("INBOUND_REPLY_WEBHOOK_URL", "")).strip()
+                    # Webhook inbound sync fallback STRICTLY for Google/Gmail only (never Custom SMTP)
                     synced_via_wh = False
-                    if inb_wh:
-                        try:
-                            import httpx
-                            wh_sec = os.getenv("GMAIL_WEBHOOK_SECRET", "NEXUS_PULSE_2026")
-                            with httpx.Client(timeout=8.0, follow_redirects=True) as hcl:
-                                r_in = hcl.get(inb_wh, params={"action": "sync_replies", "secret": wh_sec, "email": mb_email})
-                                if r_in.status_code == 200:
-                                    j_in = r_in.json()
-                                    if isinstance(j_in, dict) and isinstance(j_in.get("replies"), list):
-                                        synced_via_wh = True
-                                        for rep_item in j_in["replies"]:
-                                            s_addr = (rep_item.get("from") or rep_item.get("sender_email") or "").strip().lower()
-                                            if s_addr:
-                                                proc = self.process_incoming_reply(
-                                                    sender_email=s_addr,
-                                                    subject=rep_item.get("subject", "Re: Inquiry"),
-                                                    body=rep_item.get("body", ""),
-                                                    operator_id=op_id,
-                                                    in_reply_to=rep_item.get("in_reply_to", ""),
-                                                    references=rep_item.get("references", ""),
-                                                    message_id=rep_item.get("message_id", ""),
-                                                    owner_username=mb_owner,
-                                                    require_lead_match=True,
-                                                    tenant_id=mb_tid,
-                                                )
-                                                if not proc.get("skipped"):
-                                                    results.append(proc)
-                        except Exception:
-                            pass
+                    if mb_prov in ("google", ""):
+                        inb_wh = (mb.get("inbound_webhook_url") or mb.get("webhook_url") or os.getenv("INBOUND_REPLY_WEBHOOK_URL", "")).strip()
+                        if inb_wh:
+                            try:
+                                import httpx
+                                wh_sec = os.getenv("GMAIL_WEBHOOK_SECRET", "NEXUS_PULSE_2026")
+                                with httpx.Client(timeout=8.0, follow_redirects=True) as hcl:
+                                    r_in = hcl.get(inb_wh, params={"action": "sync_replies", "secret": wh_sec, "email": mb_email})
+                                    if r_in.status_code == 200:
+                                        j_in = r_in.json()
+                                        if isinstance(j_in, dict) and isinstance(j_in.get("replies"), list):
+                                            synced_via_wh = True
+                                            for rep_item in j_in["replies"]:
+                                                s_addr = (rep_item.get("from") or rep_item.get("sender_email") or "").strip().lower()
+                                                if s_addr:
+                                                    proc = self.process_incoming_reply(
+                                                        sender_email=s_addr,
+                                                        subject=rep_item.get("subject", "Re: Inquiry"),
+                                                        body=rep_item.get("body", ""),
+                                                        operator_id=op_id,
+                                                        in_reply_to=rep_item.get("in_reply_to", ""),
+                                                        references=rep_item.get("references", ""),
+                                                        message_id=rep_item.get("message_id", ""),
+                                                        owner_username=mb_owner,
+                                                        require_lead_match=True,
+                                                        tenant_id=mb_tid,
+                                                    )
+                                                    if not proc.get("skipped"):
+                                                        results.append(proc)
+                            except Exception:
+                                pass
                     if not synced_via_wh:
-                        raise last_imap_err or RuntimeError(f"Could not connect to any IMAP server for {mb_email}")
+                        raise RuntimeError(err_diag) if mb_prov == "custom_smtp" else (last_imap_err or RuntimeError(f"Could not connect to any IMAP server for {mb_email}"))
                     continue
 
                 try:
@@ -1259,7 +1368,7 @@ class IMAPReplyListener:
                     if _mimok and _mimok.db is not None and mb.get("id"):
                         _mimok.db.mailboxes.update_one(
                             {"$or": [{"id": mb["id"]}, {"mailbox_id": mb["id"]}]},
-                            {"$set": {"imap_ok": True, "imap_host": host, "imap_port": port, "last_tested_at": datetime.now(timezone.utc).isoformat()}},
+                            {"$set": {"imap_ok": True, "imap_host": host, "imap_port": port, "imap_security": used_imap_sec, "last_tested_at": datetime.now(timezone.utc).isoformat()}},
                         )
                 except Exception:
                     pass

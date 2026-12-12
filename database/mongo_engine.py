@@ -2090,6 +2090,7 @@ class MongoDatabaseEngine:
                 d.setdefault("tenant_id", d.get("tenant_id") or d["operator_id"] or d["owner_username"])
                 d["has_smtp_password"] = bool(d.get("smtp_password"))
                 d["has_imap_password"] = bool(d.get("imap_password"))
+                d["has_oauth_token"] = bool(d.get("oauth_access_token") or d.get("oauth_refresh_token"))
                 d["workspace_mode"] = (d.get("workspace_mode") or "google").strip().lower()
                 if not d.get("provider"):
                     em_l = (d.get("email_address") or "").lower()
@@ -2100,9 +2101,14 @@ class MongoDatabaseEngine:
                         d["provider"] = "google"
                     else:
                         d["provider"] = "custom_smtp"
+                if d["provider"] in ("microsoft365", "custom_smtp"):
+                    d["webhook_url"] = ""
                 if not include_secrets:
                     d["smtp_password"] = ""
                     d["imap_password"] = ""
+                    d["oauth_access_token"] = ""
+                    d["oauth_refresh_token"] = ""
+                    d["oauth_client_secret"] = ""
                 items.append(d)
             return items
         except Exception as ex:

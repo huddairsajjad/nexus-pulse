@@ -398,14 +398,19 @@ class MailboxCreateRequest(BaseModel):
     provider: Optional[str] = None
     workspace_mode: Optional[str] = "google"
     smtp_host: Optional[str] = ""
-    smtp_port: Optional[int] = 587
+    smtp_port: Optional[int] = None
+    smtp_security: Optional[str] = ""
     smtp_username: Optional[str] = ""
     smtp_password: Optional[str] = ""
     imap_host: Optional[str] = ""
-    imap_port: Optional[int] = 993
+    imap_port: Optional[int] = None
+    imap_security: Optional[str] = ""
     imap_username: Optional[str] = ""
     imap_password: Optional[str] = ""
     webhook_url: Optional[str] = ""
+    oauth_client_id: Optional[str] = ""
+    oauth_client_secret: Optional[str] = ""
+    oauth_tenant_id: Optional[str] = ""
 
 
 class MailboxUpdateRequest(BaseModel):
@@ -417,13 +422,18 @@ class MailboxUpdateRequest(BaseModel):
     workspace_mode: Optional[str] = None
     smtp_host: Optional[str] = None
     smtp_port: Optional[int] = None
+    smtp_security: Optional[str] = None
     smtp_username: Optional[str] = None
     smtp_password: Optional[str] = None
     imap_host: Optional[str] = None
     imap_port: Optional[int] = None
+    imap_security: Optional[str] = None
     imap_username: Optional[str] = None
     imap_password: Optional[str] = None
     webhook_url: Optional[str] = None
+    oauth_client_id: Optional[str] = None
+    oauth_client_secret: Optional[str] = None
+    oauth_tenant_id: Optional[str] = None
 
 
 class AdminProfileUpdateRequest(BaseModel):
@@ -1834,10 +1844,11 @@ def enroll_mailbox(req: MailboxCreateRequest, current_user: Dict[str, Any] = Dep
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
     op_id = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
-    if req.webhook_url and req.webhook_url.strip():
-        wh_url = req.webhook_url.strip()
-        if not wh_url.startswith("https://"):
-            raise HTTPException(status_code=400, detail="Webhook URL must be a valid HTTPS endpoint (starting with https://).")
+    from core.outreach.inbox_rotator import detect_mailbox_provider
+    det_prov = detect_mailbox_provider(req.email_address, req.provider, req.smtp_host or "", webhook_url=req.webhook_url or "")
+    eff_webhook = (req.webhook_url or "").strip() if det_prov == "google" else ""
+    if eff_webhook and not eff_webhook.startswith("https://"):
+        raise HTTPException(status_code=400, detail="Webhook URL must be a valid HTTPS endpoint (starting with https://).")
     try:
         mb_res = rotator.enroll_mailbox(
             email_address=req.email_address,
@@ -1846,18 +1857,23 @@ def enroll_mailbox(req: MailboxCreateRequest, current_user: Dict[str, Any] = Dep
             daily_limit=req.daily_limit or 45,
             operator_id=op_id,
             owner_username=owner_u,
-            smtp_host=req.smtp_host or "",
-            smtp_port=req.smtp_port or 587,
+            smtp_host="graph.microsoft.com" if det_prov == "microsoft365" else (req.smtp_host or ""),
+            smtp_port=443 if det_prov == "microsoft365" else (req.smtp_port if req.smtp_port is not None else (587 if det_prov == "google" else 0)),
             smtp_username=req.smtp_username or req.email_address,
             smtp_password=req.smtp_password or "",
-            imap_host=req.imap_host or "",
-            imap_port=req.imap_port or 993,
+            imap_host="graph.microsoft.com" if det_prov == "microsoft365" else (req.imap_host or ""),
+            imap_port=443 if det_prov == "microsoft365" else (req.imap_port if req.imap_port is not None else 993),
             imap_username=req.imap_username or req.email_address,
             imap_password=req.imap_password or "",
-            webhook_url=req.webhook_url or "",
+            webhook_url=eff_webhook,
             tenant_id=tenant_id,
-            provider=req.provider,
+            provider=det_prov,
             workspace_mode=req.workspace_mode or "google",
+            oauth_client_id=req.oauth_client_id or "",
+            oauth_client_secret=req.oauth_client_secret or "",
+            oauth_tenant_id=req.oauth_tenant_id or "",
+            smtp_security=req.smtp_security or "",
+            imap_security=req.imap_security or "",
         )
         try:
             get_mongo_engine().log_audit_event(
@@ -1885,7 +1901,7 @@ def update_mailbox(mailbox_id: str, req: MailboxUpdateRequest, current_user: Dic
 
     existing = None
     with db.get_connection() as conn:
-        row = conn.execute("SELECT id, operator_id, owner_username, email_address, COALESCE(tenant_id, operator_id) as tenant_id FROM mailbox_rotator WHERE id = ?", (mailbox_id,)).fetchone()
+        row = conn.execute("SELECT id, operator_id, owner_username, email_address, COALESCE(tenant_id, operator_id) as tenant_id, COALESCE(provider, '') as provider FROM mailbox_rotator WHERE id = ?", (mailbox_id,)).fetchone()
         if row:
             existing = dict(row)
         else:
@@ -1901,6 +1917,7 @@ def update_mailbox(mailbox_id: str, req: MailboxUpdateRequest, current_user: Dic
                             "operator_id": doc.get("operator_id", ""),
                             "owner_username": doc.get("owner_username", ""),
                             "email_address": doc.get("email_address", ""),
+                            "provider": doc.get("provider", ""),
                             "tenant_id": doc.get("tenant_id") or doc.get("operator_id", "")
                         }
             except Exception:
@@ -1973,19 +1990,39 @@ def update_mailbox(mailbox_id: str, req: MailboxUpdateRequest, current_user: Dic
         if req.imap_password is not None and req.imap_password.strip() and req.imap_password.strip() != "[REDACTED]":
             fields.append("imap_password = ?"); values.append(req.imap_password.strip())
             mongo_updates["imap_password"] = req.imap_password.strip()
-        if req.webhook_url is not None:
+        if req.smtp_security is not None:
+            mongo_updates["smtp_security"] = req.smtp_security.strip().lower()
+        if req.imap_security is not None:
+            mongo_updates["imap_security"] = req.imap_security.strip().lower()
+        if req.oauth_client_id is not None:
+            mongo_updates["oauth_client_id"] = req.oauth_client_id.strip()
+        if req.oauth_client_secret is not None and req.oauth_client_secret.strip() and req.oauth_client_secret.strip() != "[REDACTED]":
+            mongo_updates["oauth_client_secret"] = req.oauth_client_secret.strip()
+        if req.oauth_tenant_id is not None:
+            mongo_updates["oauth_tenant_id"] = req.oauth_tenant_id.strip()
+
+        eff_upd_prov = (req.provider or existing.get("provider") or "").strip().lower()
+        if eff_upd_prov in ("microsoft365", "custom_smtp"):
+            fields.append("webhook_url = ?"); values.append("")
+            mongo_updates["webhook_url"] = ""
+            if eff_upd_prov == "microsoft365":
+                mongo_updates["transport_mode"] = "M365_HTTPS_443"
+            else:
+                mongo_updates["transport_mode"] = "AUTO_SMTP_IMAP"
+        elif req.webhook_url is not None:
             wh_val = req.webhook_url.strip()
             if wh_val and not wh_val.startswith("https://"):
                 raise HTTPException(status_code=400, detail="Webhook URL must be a valid HTTPS endpoint (starting with https://).")
             fields.append("webhook_url = ?"); values.append(wh_val)
             mongo_updates["webhook_url"] = wh_val
 
-        if not fields:
+        if not fields and not mongo_updates:
             raise HTTPException(status_code=400, detail="No fields provided to update.")
 
-        values.append(mailbox_id)
-        conn.execute(f"UPDATE mailbox_rotator SET {', '.join(fields)} WHERE id = ?", values)
-        conn.commit()
+        if fields:
+            values.append(mailbox_id)
+            conn.execute(f"UPDATE mailbox_rotator SET {', '.join(fields)} WHERE id = ?", values)
+            conn.commit()
 
     if mongo_updates:
         try:
@@ -2063,15 +2100,113 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
     smtp_user = (mb.get("smtp_username") or email_addr).strip()
     smtp_pwd = re.sub(r'\s+', '', mb.get("smtp_password") or "")
 
-    from core.outreach.inbox_rotator import build_imap_candidates, build_smtp_candidates, resolve_provider_defaults
+    from core.outreach.inbox_rotator import (
+        build_imap_transport_candidates,
+        build_smtp_transport_candidates,
+        classify_mail_error,
+        compute_mailbox_health,
+        resolve_provider_defaults,
+    )
     prov_defs = resolve_provider_defaults(email_addr, provider=provider_val, smtp_host=smtp_host, smtp_port=smtp_port, imap_host=imap_host, imap_port=imap_port)
+    eff_prov = prov_defs["provider"]
     imap_host = prov_defs["imap_host"]
     imap_port = prov_defs["imap_port"]
     smtp_host = prov_defs["smtp_host"]
     smtp_port = prov_defs["smtp_port"]
 
-    webhook_res: Dict[str, Any] = {"configured": bool(webhook_url), "ok": False, "detail": "Not configured"}
-    if webhook_url:
+    dns_health: Dict[str, Any] = {}
+    try:
+        from core.outreach.mx_verifier import check_sender_dns_health
+        dns_health = check_sender_dns_health(email_addr)
+    except Exception:
+        pass
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    # Microsoft 365: strictly HTTPS Port 443 Graph API / EWS (zero webhook, zero SMTP 587)
+    if eff_prov == "microsoft365":
+        from core.outreach.m365_graph import test_m365_https_connection
+        m365_t = test_m365_https_connection(mb)
+        ok_m365 = bool(m365_t.get("ok"))
+        m365_transport = m365_t.get("transport", "M365_GRAPH_443")
+        is_graph = m365_transport == "M365_GRAPH_443"
+        webhook_res = {"configured": False, "ok": False, "detail": "Not used (Microsoft 365 uses HTTPS Port 443 Graph/EWS)"}
+        imap_res = {
+            "ok": ok_m365,
+            "host": m365_t.get("host", "graph.microsoft.com"),
+            "port": 443,
+            "detail": m365_t.get("detail", ""),
+            "error_category": m365_t.get("error_category", ""),
+        }
+        smtp_res = {
+            "ok": ok_m365,
+            "host": m365_t.get("host", "graph.microsoft.com"),
+            "port": 443,
+            "detail": m365_t.get("detail", ""),
+            "error_category": m365_t.get("error_category", ""),
+        }
+        err_summary = "" if ok_m365 else f"HTTPS 443: {m365_t.get('detail', 'Microsoft 365 authentication failed')}"
+        health_snapshot = compute_mailbox_health({
+            "provider": "microsoft365",
+            "webhook_url": "",
+            "graph_ok": bool(ok_m365 and is_graph),
+            "ews_ok": bool(ok_m365 and not is_graph),
+            "smtp_ok": ok_m365,
+            "imap_ok": ok_m365,
+            "has_oauth_token": bool(mb.get("oauth_access_token") or mb.get("oauth_refresh_token")),
+            "dns_health": dns_health,
+            "last_tested_at": now_iso,
+            "last_test_error": err_summary,
+        })
+        try:
+            _mx_persist = get_mongo_engine()
+            if _mx_persist and _mx_persist.db is not None:
+                _mx_persist.db.mailboxes.update_one(
+                    {"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]},
+                    {"$set": {
+                        "smtp_ok": ok_m365,
+                        "imap_ok": ok_m365,
+                        "graph_ok": bool(ok_m365 and is_graph),
+                        "ews_ok": bool(ok_m365 and not is_graph),
+                        "webhook_url": "",
+                        "webhook_ok": None,
+                        "smtp_host": "graph.microsoft.com",
+                        "smtp_port": 443,
+                        "imap_host": "graph.microsoft.com",
+                        "imap_port": 443,
+                        "transport_mode": m365_transport,
+                        "dns_health": dns_health,
+                        "last_tested_at": now_iso,
+                        "last_test_error": err_summary,
+                        "health_state": health_snapshot["health_state"],
+                        "health_label": health_snapshot["health_label"],
+                        "fallback_active": False,
+                        "provider": "microsoft365",
+                    }},
+                )
+        except Exception:
+            pass
+        return {
+            "success": ok_m365,
+            "mailbox": email_addr,
+            "provider": "microsoft365",
+            "transport": m365_transport,
+            "error_category": m365_t.get("error_category", ""),
+            "recommended_relay": "HTTPS_GRAPH_443" if ok_m365 else (m365_t.get("error_category") or "M365_HTTPS_443_FAILED"),
+            "webhook": webhook_res,
+            "imap": imap_res,
+            "smtp": smtp_res,
+            "dns_health": dns_health,
+            **health_snapshot,
+        }
+
+    webhook_url = webhook_url if eff_prov == "google" else ""
+    webhook_res: Dict[str, Any] = {
+        "configured": bool(webhook_url),
+        "ok": False,
+        "detail": "Not configured" if eff_prov == "google" else "Not used (Custom SMTP uses direct auto-port SMTP/IMAP)",
+    }
+    if webhook_url and eff_prov == "google":
         try:
             req = urllib.request.Request(webhook_url, method="GET")
             with urllib.request.urlopen(req, timeout=8) as r:
@@ -2079,64 +2214,85 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
         except Exception as we:
             webhook_res = {"configured": True, "ok": False, "detail": f"{type(we).__name__}: {str(we)}"}
 
-    imap_res: Dict[str, Any] = {"ok": False, "detail": "Missing IMAP credentials", "host": imap_host, "port": imap_port}
+    imap_res: Dict[str, Any] = {"ok": False, "detail": "Missing IMAP credentials", "host": imap_host, "port": imap_port, "error_category": ""}
     if imap_user and imap_pwd:
         last_ie = None
-        imap_deadline = time.monotonic() + 10.0
-        for c_host, c_port in build_imap_candidates(email_addr, provider=prov_defs["provider"], primary_host=imap_host, primary_port=imap_port)[:4]:
+        last_ih, last_ip = imap_host, imap_port
+        imap_deadline = time.monotonic() + (12.0 if eff_prov == "custom_smtp" else 10.0)
+        max_icands = 8 if eff_prov == "custom_smtp" else 4
+        for c_host, c_port, c_sec in build_imap_transport_candidates(email_addr, provider=eff_prov, primary_host=imap_host, primary_port=imap_port, primary_security=mb.get("imap_security", ""))[:max_icands]:
             if time.monotonic() >= imap_deadline:
-                last_ie = TimeoutError("IMAP connection test exceeded 10s budget")
+                last_ie = TimeoutError("IMAP connection test exceeded budget")
                 break
+            last_ih, last_ip = c_host, c_port
             try:
-                m = imaplib.IMAP4_SSL(c_host, c_port, timeout=5)
+                if c_sec == "ssl" or c_port == 993:
+                    m = imaplib.IMAP4_SSL(c_host, c_port, timeout=4.5)
+                else:
+                    m = imaplib.IMAP4(c_host, c_port, timeout=4.5)
+                    if c_sec == "starttls":
+                        m.starttls()
                 m.login(imap_user, imap_pwd)
                 m.logout()
-                imap_res = {"ok": True, "host": c_host, "port": c_port, "detail": f"Authenticated {c_host}:{c_port} (SSL/TLS)"}
-                if (c_host, c_port) != (mb.get("imap_host"), mb.get("imap_port")):
+                imap_res = {"ok": True, "host": c_host, "port": c_port, "security": c_sec, "detail": f"Authenticated {c_host}:{c_port} ({c_sec.upper()})"}
+                if (c_host, c_port, c_sec) != (mb.get("imap_host"), mb.get("imap_port"), mb.get("imap_security")):
                     try:
                         with db.get_connection() as uconn:
                             uconn.execute("UPDATE mailbox_rotator SET imap_host = ?, imap_port = ? WHERE id = ?", (c_host, c_port, mailbox_id))
                             uconn.commit()
                         _mx_t = get_mongo_engine()
                         if _mx_t and _mx_t.db is not None:
-                            _mx_t.db.mailboxes.update_one({"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]}, {"$set": {"imap_host": c_host, "imap_port": c_port}})
+                            _mx_t.db.mailboxes.update_one(
+                                {"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]},
+                                {"$set": {"imap_host": c_host, "imap_port": c_port, "imap_security": c_sec}},
+                            )
                     except Exception:
                         pass
                 break
             except Exception as ie:
                 last_ie = ie
+                if not isinstance(ie, (TimeoutError, ConnectionRefusedError, OSError, imaplib.IMAP4.error)):
+                    break
         if not imap_res["ok"] and last_ie:
-            imap_res = {"ok": False, "host": imap_host, "port": imap_port, "detail": f"{type(last_ie).__name__}: {str(last_ie)}"}
+            imap_cat, imap_msg = classify_mail_error(last_ie, last_ih, last_ip) if eff_prov == "custom_smtp" else ("", f"{type(last_ie).__name__}: {str(last_ie)}")
+            imap_res = {"ok": False, "host": last_ih, "port": last_ip, "detail": imap_msg, "error_category": imap_cat}
 
-    smtp_res: Dict[str, Any] = {"ok": False, "detail": "Missing SMTP credentials", "host": smtp_host, "port": smtp_port}
+    smtp_res: Dict[str, Any] = {"ok": False, "detail": "Missing SMTP credentials", "host": smtp_host, "port": smtp_port, "error_category": ""}
     if smtp_user and smtp_pwd:
         last_se = None
-        smtp_deadline = time.monotonic() + 10.0
-        for s_host, s_port in build_smtp_candidates(email_addr, provider=prov_defs["provider"], primary_host=smtp_host, primary_port=smtp_port)[:4]:
+        last_sh, last_sp = smtp_host, smtp_port
+        smtp_deadline = time.monotonic() + (14.0 if eff_prov == "custom_smtp" else 10.0)
+        max_scands = 10 if eff_prov == "custom_smtp" else 4
+        for s_host, s_port, s_sec in build_smtp_transport_candidates(email_addr, provider=eff_prov, primary_host=smtp_host, primary_port=smtp_port, primary_security=mb.get("smtp_security", ""))[:max_scands]:
             if time.monotonic() >= smtp_deadline:
-                last_se = TimeoutError("SMTP connection test exceeded 10s budget")
+                last_se = TimeoutError("SMTP connection test exceeded budget")
                 break
+            last_sh, last_sp = s_host, s_port
             s = None
             try:
-                if s_port == 465:
-                    s = smtplib.SMTP_SSL(s_host, s_port, timeout=5)
+                if s_sec == "ssl" or s_port == 465:
+                    s = smtplib.SMTP_SSL(s_host, s_port, timeout=4.0)
                     s.ehlo()
                 else:
-                    s = smtplib.SMTP(s_host, s_port, timeout=5)
+                    s = smtplib.SMTP(s_host, s_port, timeout=4.0)
                     s.ehlo()
-                    s.starttls()
-                    s.ehlo()
+                    if s_sec != "plain":
+                        s.starttls()
+                        s.ehlo()
                 s.login(smtp_user, smtp_pwd)
                 s.quit()
-                smtp_res = {"ok": True, "host": s_host, "port": s_port, "detail": f"Authenticated {s_host}:{s_port}"}
-                if (s_host, s_port) != (mb.get("smtp_host"), mb.get("smtp_port")):
+                smtp_res = {"ok": True, "host": s_host, "port": s_port, "security": s_sec, "detail": f"Authenticated {s_host}:{s_port} ({s_sec.upper()})"}
+                if (s_host, s_port, s_sec) != (mb.get("smtp_host"), mb.get("smtp_port"), mb.get("smtp_security")):
                     try:
                         with db.get_connection() as uconn:
                             uconn.execute("UPDATE mailbox_rotator SET smtp_host = ?, smtp_port = ? WHERE id = ?", (s_host, s_port, mailbox_id))
                             uconn.commit()
                         _mx_t = get_mongo_engine()
                         if _mx_t and _mx_t.db is not None:
-                            _mx_t.db.mailboxes.update_one({"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]}, {"$set": {"smtp_host": s_host, "smtp_port": s_port}})
+                            _mx_t.db.mailboxes.update_one(
+                                {"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]},
+                                {"$set": {"smtp_host": s_host, "smtp_port": s_port, "smtp_security": s_sec}},
+                            )
                     except Exception:
                         pass
                 break
@@ -2147,23 +2303,22 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
                         s.close()
                 except Exception:
                     pass
-                if not isinstance(se, (TimeoutError, ConnectionRefusedError, OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)):
+                if not isinstance(se, (TimeoutError, ConnectionRefusedError, OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)) and "starttls" not in str(se).lower() and "ssl" not in str(se).lower():
                     break
         if not smtp_res["ok"] and last_se:
-            smtp_res = {"ok": False, "host": smtp_host, "port": smtp_port, "detail": f"{type(last_se).__name__}: {str(last_se)} (Try HTTPS Webhook if port blocked)"}
-
-    dns_health: Dict[str, Any] = {}
-    try:
-        from core.outreach.mx_verifier import check_sender_dns_health
-        dns_health = check_sender_dns_health(email_addr)
-    except Exception:
-        pass
+            if eff_prov == "custom_smtp":
+                smtp_cat, smtp_msg = classify_mail_error(last_se, last_sh, last_sp)
+                smtp_res = {"ok": False, "host": last_sh, "port": last_sp, "detail": smtp_msg, "error_category": smtp_cat}
+            else:
+                smtp_res = {"ok": False, "host": last_sh, "port": last_sp, "detail": f"{type(last_se).__name__}: {str(last_se)} (Try HTTPS Webhook if port blocked)", "error_category": ""}
 
     env_relay = bool(
-        (os.getenv("GMAIL_WEBHOOK_URL") or "").strip()
-        or (os.getenv("OUTBOUND_RELAY_WEBHOOK_URL") or "").strip()
+        eff_prov == "google"
+        and (
+            (os.getenv("GMAIL_WEBHOOK_URL") or "").strip()
+            or (os.getenv("OUTBOUND_RELAY_WEBHOOK_URL") or "").strip()
+        )
     )
-    now_iso = datetime.now(timezone.utc).isoformat()
     err_summary = " | ".join(
         part for part in (
             "" if smtp_res["ok"] else f"SMTP: {smtp_res['detail']}",
@@ -2171,8 +2326,8 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
             "" if (not webhook_url or webhook_res["ok"]) else f"Webhook: {webhook_res['detail']}",
         ) if part
     )
-    from core.outreach.inbox_rotator import compute_mailbox_health
     health_snapshot = compute_mailbox_health({
+        "provider": eff_prov,
         "webhook_url": webhook_url,
         "webhook_ok": webhook_res["ok"] if webhook_url else None,
         "smtp_ok": bool(smtp_res["ok"]),
@@ -2190,23 +2345,30 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
                     "smtp_ok": bool(smtp_res["ok"]),
                     "imap_ok": bool(imap_res["ok"]),
                     "webhook_ok": webhook_res["ok"] if webhook_url else None,
+                    "webhook_url": webhook_url,
                     "dns_health": dns_health,
                     "last_tested_at": now_iso,
                     "last_test_error": err_summary,
                     "health_state": health_snapshot["health_state"],
                     "health_label": health_snapshot["health_label"],
                     "fallback_active": health_snapshot["fallback_active"],
-                    "provider": prov_defs["provider"],
+                    "provider": eff_prov,
                 }},
             )
     except Exception:
         pass
 
+    if eff_prov == "custom_smtp":
+        rec_rel = "SMTP" if smtp_res["ok"] else (smtp_res.get("error_category") or imap_res.get("error_category") or "CHECK_PORT_OR_CREDENTIALS")
+    else:
+        rec_rel = "WEBHOOK" if webhook_res["ok"] else ("SMTP" if smtp_res["ok"] else ("ENV_RELAY_FALLBACK" if env_relay else "CONFIGURE_WEBHOOK"))
+
     return {
-        "success": bool(imap_res["ok"] and (webhook_res["ok"] or smtp_res["ok"])),
+        "success": bool(imap_res["ok"] and ((eff_prov == "google" and webhook_res["ok"]) or smtp_res["ok"])),
         "mailbox": email_addr,
-        "provider": prov_defs["provider"],
-        "recommended_relay": "WEBHOOK" if webhook_res["ok"] else ("SMTP" if smtp_res["ok"] else ("ENV_RELAY_FALLBACK" if env_relay else "CONFIGURE_WEBHOOK")),
+        "provider": eff_prov,
+        "error_category": smtp_res.get("error_category") or imap_res.get("error_category") or "",
+        "recommended_relay": rec_rel,
         "webhook": webhook_res,
         "imap": imap_res,
         "smtp": smtp_res,
@@ -2226,7 +2388,7 @@ def delete_mailbox(mailbox_id: str, current_user: Dict[str, Any] = Depends(get_c
 
     existing = None
     with db.get_connection() as conn:
-        row = conn.execute("SELECT id, operator_id, owner_username, email_address, COALESCE(tenant_id, operator_id) as tenant_id FROM mailbox_rotator WHERE id = ?", (mailbox_id,)).fetchone()
+        row = conn.execute("SELECT id, operator_id, owner_username, email_address, COALESCE(tenant_id, operator_id) as tenant_id, COALESCE(provider, '') as provider FROM mailbox_rotator WHERE id = ?", (mailbox_id,)).fetchone()
         if row:
             existing = dict(row)
         else:
@@ -2242,6 +2404,7 @@ def delete_mailbox(mailbox_id: str, current_user: Dict[str, Any] = Depends(get_c
                             "operator_id": doc.get("operator_id", ""),
                             "owner_username": doc.get("owner_username", ""),
                             "email_address": doc.get("email_address", ""),
+                            "provider": doc.get("provider", ""),
                             "tenant_id": doc.get("tenant_id") or doc.get("operator_id", "")
                         }
             except Exception:
@@ -2301,6 +2464,117 @@ def delete_mailbox(mailbox_id: str, current_user: Dict[str, Any] = Depends(get_c
         pass
 
     return {"success": True, "deleted_id": mailbox_id, "email": existing.get("email_address", "")}
+
+
+@router.get("/mailboxes/m365/oauth/start/{mailbox_id}")
+def start_m365_oauth(mailbox_id: str, request: Request, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Generates a Microsoft Identity OAuth 2.0 consent URL (HTTPS 443) and stores signed state in MongoDB."""
+    from core.outreach.m365_graph import build_m365_oauth_authorize_url
+    from database.mongo_engine import get_mongo_engine
+    mongo = get_mongo_engine()
+    if mongo is None or mongo.db is None:
+        raise HTTPException(status_code=503, detail="MongoDB is required for M365 OAuth authorization.")
+    doc = mongo.db.mailboxes.find_one({"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Mailbox not found in MongoDB.")
+    is_admin = current_user.get("role") == "admin"
+    op_id = current_user["id"]
+    owner_u = (current_user.get("username") or "").strip().lower()
+    tenant_id = current_user.get("tenant_id") or op_id
+    ex_owner = (doc.get("owner_username") or "").strip().lower()
+    ex_op = (doc.get("operator_id") or "").strip()
+    ex_tenant = (doc.get("tenant_id") or ex_op).strip()
+    if not (is_admin or ex_op == op_id or ex_owner == owner_u or ex_tenant == tenant_id):
+        raise HTTPException(status_code=403, detail="Forbidden: You can only authorize your own mailboxes.")
+
+    state = str(uuid.uuid4())
+    base_url = str(request.base_url).rstrip("/")
+    redirect_uri = f"{base_url}/api/mailboxes/m365/oauth/callback"
+    eff_tenant = (doc.get("oauth_tenant_id") or "").strip() or os.getenv("M365_TENANT_ID", "").strip() or "organizations"
+    eff_client = (doc.get("oauth_client_id") or "").strip() or os.getenv("M365_CLIENT_ID", "").strip()
+    mongo.db["m365_oauth_states"].update_one(
+        {"state": state},
+        {"$set": {
+            "state": state,
+            "mailbox_id": doc.get("id") or doc.get("mailbox_id") or mailbox_id,
+            "redirect_uri": redirect_uri,
+            "oauth_tenant_id": eff_tenant,
+            "oauth_client_id": eff_client,
+            "oauth_client_secret": (doc.get("oauth_client_secret") or "").strip(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }},
+        upsert=True,
+    )
+    auth_url = build_m365_oauth_authorize_url(
+        redirect_uri=redirect_uri,
+        state=state,
+        login_hint=doc.get("email_address") or "",
+        tenant_id=eff_tenant,
+        client_id=eff_client,
+    )
+    return {"success": True, "authorize_url": auth_url, "redirect_uri": redirect_uri, "state": state}
+
+
+@router.get("/mailboxes/m365/oauth/callback")
+def complete_m365_oauth(code: str = "", state: str = "", error: str = "", error_description: str = ""):
+    """Completes Microsoft 365 OAuth 2.0 HTTPS 443 authorization and persists Graph tokens in MongoDB."""
+    from core.outreach.m365_graph import exchange_m365_oauth_code, test_m365_https_connection
+    from database.mongo_engine import get_mongo_engine
+    if error:
+        safe_err = (error_description or error)[:300]
+        return HTMLResponse(f"<html><body style='font-family:monospace;padding:24px;'><h3>Microsoft 365 Authorization Failed</h3><p>{safe_err}</p></body></html>", status_code=400)
+    if not code or not state:
+        return HTMLResponse("<html><body style='font-family:monospace;padding:24px;'><h3>Missing OAuth code or state.</h3></body></html>", status_code=400)
+    mongo = get_mongo_engine()
+    if mongo is None or mongo.db is None:
+        return HTMLResponse("<html><body>MongoDB unavailable.</body></html>", status_code=503)
+    st_doc = mongo.db["m365_oauth_states"].find_one({"state": state})
+    if not st_doc:
+        return HTMLResponse("<html><body style='font-family:monospace;padding:24px;'><h3>Invalid or expired OAuth state.</h3></body></html>", status_code=400)
+    mongo.db["m365_oauth_states"].delete_one({"state": state})
+
+    mb_id = st_doc["mailbox_id"]
+    tok_res = exchange_m365_oauth_code(
+        code=code,
+        redirect_uri=st_doc["redirect_uri"],
+        tenant_id=st_doc.get("oauth_tenant_id") or "organizations",
+        client_id=st_doc.get("oauth_client_id") or "",
+        client_secret=st_doc.get("oauth_client_secret") or "",
+    )
+    if not tok_res.get("ok"):
+        return HTMLResponse(f"<html><body style='font-family:monospace;padding:24px;'><h3>Microsoft 365 Token Exchange Failed</h3><p>{tok_res.get('detail')}</p></body></html>", status_code=400)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    updates = {
+        "oauth_access_token": tok_res["oauth_access_token"],
+        "oauth_refresh_token": tok_res.get("oauth_refresh_token", ""),
+        "oauth_expires_at": tok_res["oauth_expires_at"],
+        "m365_auth_mode": "GRAPH_OAUTH",
+        "provider": "microsoft365",
+        "webhook_url": "",
+        "transport_mode": "M365_GRAPH_443",
+        "smtp_host": "graph.microsoft.com",
+        "smtp_port": 443,
+        "imap_host": "graph.microsoft.com",
+        "imap_port": 443,
+        "graph_ok": True,
+        "smtp_ok": True,
+        "imap_ok": True,
+        "health_state": "HEALTHY",
+        "health_label": "GRAPH 443 READY",
+        "fallback_active": False,
+        "last_tested_at": now_iso,
+        "last_test_error": "",
+        "updated_at": now_iso,
+    }
+    mongo.db.mailboxes.update_one({"$or": [{"id": mb_id}, {"mailbox_id": mb_id}]}, {"$set": updates})
+    return HTMLResponse(
+        f"""<html><body style="font-family:monospace;background:#0b1120;color:#e2e8f0;padding:28px;">
+        <h3 style="color:#22c55e;">Microsoft 365 Connected Over HTTPS (Port 443)</h3>
+        <p>OAuth Graph tokens saved to MongoDB. You can close this window and return to Nexus-Pulse.</p>
+        <script>try{{if(window.opener){{window.opener.postMessage({{type:"m365_oauth_connected",mailbox_id:{json.dumps(mb_id)}}},"*");}}setTimeout(function(){{window.close();}},1200);}}catch(e){{}}</script>
+        </body></html>"""
+    )
 
 
 # -------------------------------------------------------------
@@ -2429,13 +2703,18 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
 
     display_name = (mb.get("display_name") or "").strip()
 
-    # Webhook Relay Check + Bounded SMTP + Sibling Fallback (for M365/Custom SMTP resilience)
-    mailbox_webhook = (mb.get("webhook_url") or "").strip()
+    mb_prov = (mb.get("provider") or "google").strip().lower()
+    if mb_prov == "gmail":
+        mb_prov = "google"
+
+    # Webhook relay ONLY for Google/Gmail (never for M365 or Custom SMTP)
+    mailbox_webhook = (mb.get("webhook_url") or "").strip() if mb_prov in ("google", "") else ""
     env_webhook = (
-        os.getenv("GMAIL_WEBHOOK_URL", "").strip()
-        or os.getenv("OUTBOUND_RELAY_WEBHOOK_URL", "").strip()
+        (os.getenv("GMAIL_WEBHOOK_URL", "").strip() or os.getenv("OUTBOUND_RELAY_WEBHOOK_URL", "").strip())
+        if mb_prov in ("google", "")
+        else ""
     )
-    active_webhook = mailbox_webhook or (env_webhook if (mb.get("provider") or "google").lower() in ("google", "gmail", "") else "")
+    active_webhook = mailbox_webhook or env_webhook
 
     enforce_active_plan(current_user)
     try:
@@ -2498,24 +2777,46 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
     if not dispatched:
         last_hr_err = None
         sent_hr = False
-        if smtp_user and smtp_pwd:
+        if mb_prov == "microsoft365":
+            from core.outreach.m365_graph import send_m365_https_mail
+            m365_hr = send_m365_https_mail(
+                mb,
+                to_email=req.recipient.strip(),
+                subject=subject,
+                body_text=req.response_body,
+                reply_to=sender,
+                in_reply_to=orig_msg_id or "",
+            )
+            if m365_hr.get("ok"):
+                sent_hr = True
+                dispatched = True
+                dispatched_via_str = m365_hr.get("transport", "M365_GRAPH_443")
+            else:
+                last_hr_err = RuntimeError(m365_hr.get("detail") or "Microsoft 365 HTTPS 443 send failed.")
+        elif smtp_user and smtp_pwd:
             msg = _build_hr_mime(sender, display_name)
-            from core.outreach.inbox_rotator import build_smtp_candidates
+            from core.outreach.inbox_rotator import build_smtp_transport_candidates, classify_mail_error
             smtp_deadline = time.monotonic() + 14.0
-            for h_host, h_port in build_smtp_candidates(sender, provider=mb.get("provider"), primary_host=smtp_host, primary_port=smtp_port)[:5]:
+            last_hh, last_hp = smtp_host, smtp_port
+            max_hcands = 10 if mb_prov == "custom_smtp" else 5
+            for h_host, h_port, h_sec in build_smtp_transport_candidates(
+                sender, provider=mb_prov, primary_host=smtp_host, primary_port=smtp_port, primary_security=mb.get("smtp_security", "")
+            )[:max_hcands]:
                 if time.monotonic() >= smtp_deadline:
                     last_hr_err = TimeoutError("SMTP hot-reply exceeded 14s budget")
                     break
+                last_hh, last_hp = h_host, h_port
                 server = None
                 try:
-                    if h_port == 465:
-                        server = smtplib.SMTP_SSL(h_host, h_port, timeout=5.0)
+                    if h_sec == "ssl" or h_port == 465:
+                        server = smtplib.SMTP_SSL(h_host, h_port, timeout=4.5)
                         server.ehlo()
                     else:
-                        server = smtplib.SMTP(h_host, h_port, timeout=5.0)
+                        server = smtplib.SMTP(h_host, h_port, timeout=4.5)
                         server.ehlo()
-                        server.starttls()
-                        server.ehlo()
+                        if h_sec != "plain":
+                            server.starttls()
+                            server.ehlo()
 
                     server.login(smtp_user, smtp_pwd)
                     send_errs = server.sendmail(sender, [req.recipient.strip()], msg.as_string())
@@ -2532,11 +2833,13 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
                             server.close()
                     except Exception:
                         pass
-                    if isinstance(e, (TimeoutError, ConnectionRefusedError, OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)):
+                    if isinstance(e, (TimeoutError, ConnectionRefusedError, OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)) or "starttls" in str(e).lower() or "ssl" in str(e).lower():
                         continue
                     break
+            if not sent_hr and mb_prov == "custom_smtp" and last_hr_err is not None:
+                last_hr_err = RuntimeError(classify_mail_error(last_hr_err, last_hh, last_hp)[1])
 
-        if not sent_hr and env_webhook and env_webhook != active_webhook:
+        if not sent_hr and mb_prov in ("google", "") and env_webhook and env_webhook != active_webhook:
             ok_rel, err_rel = _try_hr_webhook(env_webhook, sender, display_name)
             if ok_rel:
                 sent_hr = True
@@ -2552,9 +2855,31 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
                 owner_username=owner_u,
                 tenant_id=tenant_id,
             )[:2]:
-                alt_wh = (alt_mb.get("webhook_url") or "").strip()
+                alt_prov = (alt_mb.get("provider") or "google").strip().lower()
+                if alt_prov == "gmail":
+                    alt_prov = "google"
+                alt_wh = (alt_mb.get("webhook_url") or "").strip() if alt_prov in ("google", "") else ""
                 alt_sender = (alt_mb.get("email_address") or "").strip()
                 alt_disp = (alt_mb.get("display_name") or "").strip()
+                if alt_prov == "microsoft365":
+                    from core.outreach.m365_graph import send_m365_https_mail
+                    alt_m365 = send_m365_https_mail(
+                        alt_mb,
+                        to_email=req.recipient.strip(),
+                        subject=subject,
+                        body_text=req.response_body,
+                        reply_to=alt_sender,
+                        in_reply_to=orig_msg_id or "",
+                    )
+                    if alt_m365.get("ok"):
+                        used_mb = alt_mb
+                        mb_id = alt_mb.get("id") or alt_mb.get("mailbox_id")
+                        sender = alt_sender
+                        sent_hr = True
+                        dispatched = True
+                        dispatched_via_str = alt_m365.get("transport", "M365_GRAPH_443")
+                        break
+                    continue
                 if alt_wh:
                     ok_aw, _ = _try_hr_webhook(alt_wh, alt_sender, alt_disp)
                     if ok_aw:
@@ -2568,19 +2893,20 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
                 alt_pwd = re.sub(r'\s+', '', alt_mb.get("smtp_password") or "")
                 alt_user = (alt_mb.get("smtp_username") or alt_sender).strip()
                 if alt_user and alt_pwd:
-                    from core.outreach.inbox_rotator import build_smtp_candidates
+                    from core.outreach.inbox_rotator import build_smtp_transport_candidates
                     alt_msg = _build_hr_mime(alt_sender, alt_disp)
-                    for ah, ap in build_smtp_candidates(alt_sender, provider=alt_mb.get("provider"), primary_host=alt_mb.get("smtp_host", ""), primary_port=int(alt_mb.get("smtp_port") or 587))[:3]:
+                    for ah, ap, asec in build_smtp_transport_candidates(alt_sender, provider=alt_prov, primary_host=alt_mb.get("smtp_host", ""), primary_port=int(alt_mb.get("smtp_port") or 587))[:5]:
                         srv = None
                         try:
-                            if ap == 465:
-                                srv = smtplib.SMTP_SSL(ah, ap, timeout=5.0)
+                            if asec == "ssl" or ap == 465:
+                                srv = smtplib.SMTP_SSL(ah, ap, timeout=4.5)
                                 srv.ehlo()
                             else:
-                                srv = smtplib.SMTP(ah, ap, timeout=5.0)
+                                srv = smtplib.SMTP(ah, ap, timeout=4.5)
                                 srv.ehlo()
-                                srv.starttls()
-                                srv.ehlo()
+                                if asec != "plain":
+                                    srv.starttls()
+                                    srv.ehlo()
                             srv.login(alt_user, alt_pwd)
                             srv.sendmail(alt_sender, [req.recipient.strip()], alt_msg.as_string())
                             srv.quit()
@@ -2599,18 +2925,18 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
                     if sent_hr:
                         break
 
-        if not sent_hr and not smtp_user or (not sent_hr and not smtp_pwd and not active_webhook and not last_hr_err):
-            err_detail = f"Mailbox '{sender}' is missing SMTP credentials (username or App Password)."
+        if mb_prov != "microsoft365" and ((not sent_hr and not smtp_user) or (not sent_hr and not smtp_pwd and not active_webhook and not last_hr_err)):
+            err_detail = f"Mailbox '{sender}' is missing SMTP credentials."
             if webhook_err:
                 err_detail += f" (Webhook attempt also failed: {webhook_err})"
             raise HTTPException(status_code=400, detail=err_detail)
 
         if not sent_hr:
-            e = last_hr_err or RuntimeError("SMTP hot-reply failed.")
-            err_msg = f"{type(e).__name__}: {str(e)}"
+            e = last_hr_err or RuntimeError("Hot-reply dispatch failed.")
+            err_msg = str(e) if (mb_prov in ("custom_smtp", "microsoft365") and isinstance(e, RuntimeError)) else f"{type(e).__name__}: {str(e)}"
             if webhook_err:
                 err_msg += f" (Webhook attempt also failed: {webhook_err})"
-            logger.error(f"[HOT REPLY SMTP FAILED] Error transmitting to {req.recipient}: {err_msg}", exc_info=True)
+            logger.error(f"[HOT REPLY FAILED] Error transmitting to {req.recipient}: {err_msg}", exc_info=True)
             raise HTTPException(status_code=500, detail=f"Dispatch failed: {err_msg}")
 
     rotator.record_email_dispatched(mb_id or sender, operator_id=target_op, owner_username=owner_u, tenant_id=tenant_id)

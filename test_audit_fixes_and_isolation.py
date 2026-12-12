@@ -657,11 +657,14 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
             "provider": "microsoft365",
             "workspace_mode": "google",
             "smtp_password": "M365AppPassword!",
+            "webhook_url": "https://script.google.com/macros/s/should_be_stripped/exec",
         })
         self.assertEqual(mb_m365.status_code, 200)
-        self.assertEqual(mb_m365.json()["smtp_host"], "smtp.office365.com")
-        self.assertEqual(mb_m365.json()["smtp_port"], 587)
-        self.assertEqual(mb_m365.json()["imap_host"], "outlook.office365.com")
+        self.assertEqual(mb_m365.json()["smtp_host"], "graph.microsoft.com")
+        self.assertEqual(mb_m365.json()["smtp_port"], 443)
+        self.assertEqual(mb_m365.json()["imap_host"], "graph.microsoft.com")
+        self.assertEqual(mb_m365.json()["imap_port"], 443)
+        self.assertEqual(mb_m365.json()["webhook_url"], "")
 
         # Mode-scoped mailbox list filtering
         google_mbs = self.client.get("/api/outreach/mailboxes?workspace_mode=google", headers=self.op_headers).json()
@@ -1379,11 +1382,11 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
                 daily_limit=45,
                 operator_id=op_id,
                 owner_username=op_user,
-                smtp_host="smtp.office365.com",
+                smtp_host="mail.lock-test.io",
                 smtp_port=587,
                 smtp_username=f"sender_{self.tag}@lock-test.io",
                 smtp_password="SecretPassword!1",
-                provider="microsoft365",
+                provider="custom_smtp",
             )
             q_res = self.gate.queue_outreach(
                 lead_id=f"lead_lock_{self.tag}",
@@ -1450,15 +1453,29 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
     def test_18_m365_custom_smtp_fallback_honest_health_and_e2e_lifecycle(self):
         """
         Verifies:
-        1. Zero-config Custom SMTP & M365 enrollment auto-configures hosts/ports.
-        2. M365 Basic Auth failure auto-falls back to healthy relay/sibling mailbox for Admin & Operator.
-        3. Connection failure / missing DNS never reports misleading HEALTHY badge.
-        4. Short positive reply advances lead -> Hot Lead -> 1-Click AI Response -> Converted.
+        1. Zero-config Custom SMTP & M365 strip any webhook_url and auto-configure HTTPS 443 (M365) / Auto-Port (Custom).
+        2. Custom SMTP auto-probes ports (465 SSL / 587 / 2525 / 25 & IMAP 993 / 143 STARTTLS) and separates PORT_BLOCKED vs AUTH_FAILED without webhook fallback.
+        3. Microsoft 365 dispatches and syncs replies purely over HTTPS Port 443 (Graph API / EWS) -> Hot Lead -> AI Response -> Converted for both Admin & Operator.
+        4. Connection failure / missing DNS never reports misleading HEALTHY badge.
         """
+        from core.outreach.inbox_rotator import build_smtp_transport_candidates, build_imap_transport_candidates, classify_mail_error
+
         admin_tok = create_access_token(f"adm_m365_{self.tag}", f"admm365_{self.tag}", "admin", "H.Huddair")
         admin_hdrs = {"Authorization": f"Bearer {admin_tok}"}
 
-        # 1. Zero-config Custom SMTP (Email + Password only)
+        # 0. Verify Custom SMTP multi-port/security candidates & error classification
+        c_smtp = build_smtp_transport_candidates(f"Jason_{self.tag}@professionalestimate.com", provider="custom_smtp")
+        self.assertTrue(any(p == 465 and sec == "ssl" for _, p, sec in c_smtp))
+        self.assertTrue(any(p == 587 and sec == "starttls" for _, p, sec in c_smtp))
+        self.assertTrue(any(p == 2525 for _, p, _ in c_smtp))
+        self.assertTrue(any(p == 25 for _, p, _ in c_smtp))
+        c_imap = build_imap_transport_candidates(f"Jason_{self.tag}@professionalestimate.com", provider="custom_smtp")
+        self.assertTrue(any(p == 993 and sec == "ssl" for _, p, sec in c_imap))
+        self.assertTrue(any(p == 143 and sec == "starttls" for _, p, sec in c_imap))
+        self.assertEqual(classify_mail_error(TimeoutError("timed out"), "mail.example.com", 465)[0], "PORT_BLOCKED")
+        self.assertEqual(classify_mail_error(Exception("535 5.7.8 Authentication failed"), "mail.example.com", 587)[0], "AUTH_FAILED")
+
+        # 1. Zero-config Custom SMTP (Email + Password only, webhook stripped)
         r_cust = self.client.post(
             "/api/mailboxes",
             headers=admin_hdrs,
@@ -1467,15 +1484,30 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
                 "display_name": "Jason",
                 "provider": "custom_smtp",
                 "smtp_password": "Pro1123!?",
+                "webhook_url": "https://script.google.com/macros/s/must_ignore/exec",
             },
         )
         self.assertEqual(r_cust.status_code, 200, r_cust.text)
         cust_mb = r_cust.json()
         self.assertEqual(cust_mb["provider"], "custom_smtp")
+        self.assertEqual(cust_mb["webhook_url"], "")
         self.assertTrue(cust_mb["smtp_host"].startswith(("mail.", "smtp.")))
         self.assertNotEqual(cust_mb["health_state"], "HEALTHY")
 
-        # 2. M365 mailbox + Test failure ("Basic authentication is disabled" / AccountNotFound) -> honest status
+        # Custom SMTP /test distinguishes PORT_BLOCKED cleanly with zero webhook fallback
+        with patch("imaplib.IMAP4_SSL", side_effect=TimeoutError("timed out")), \
+             patch("imaplib.IMAP4", side_effect=TimeoutError("timed out")), \
+             patch("smtplib.SMTP_SSL", side_effect=TimeoutError("timed out")), \
+             patch("smtplib.SMTP", side_effect=TimeoutError("timed out")):
+            tc_resp = self.client.post(f"/api/mailboxes/{cust_mb['id']}/test", headers=admin_hdrs)
+            self.assertEqual(tc_resp.status_code, 200)
+            tc_data = tc_resp.json()
+            self.assertFalse(tc_data["success"])
+            self.assertEqual(tc_data["error_category"], "PORT_BLOCKED")
+            self.assertNotEqual(tc_data["recommended_relay"], "CONFIGURE_WEBHOOK")
+            self.assertIn("blocked", tc_data["smtp"]["detail"].lower())
+
+        # 2. M365 mailbox defaults to HTTPS Port 443 + strips webhooks + reports honest failure when Graph/EWS fails
         r_m365 = self.client.post(
             "/api/mailboxes",
             headers=admin_hdrs,
@@ -1484,15 +1516,22 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
                 "display_name": "M365 Sender",
                 "provider": "microsoft365",
                 "smtp_password": "M365Password!",
+                "webhook_url": "https://script.google.com/macros/s/must_ignore/exec",
             },
         )
         self.assertEqual(r_m365.status_code, 200, r_m365.text)
         m365_mb = r_m365.json()
-        self.assertEqual(m365_mb["smtp_host"], "smtp.office365.com")
-        self.assertEqual(m365_mb["imap_host"], "outlook.office365.com")
+        self.assertEqual(m365_mb["smtp_host"], "graph.microsoft.com")
+        self.assertEqual(m365_mb["smtp_port"], 443)
+        self.assertEqual(m365_mb["imap_host"], "graph.microsoft.com")
+        self.assertEqual(m365_mb["imap_port"], 443)
+        self.assertEqual(m365_mb["webhook_url"], "")
 
-        with patch("imaplib.IMAP4_SSL", side_effect=Exception("[AUTHENTICATIONFAILED] Basic authentication is disabled")), \
-             patch("smtplib.SMTP", side_effect=Exception("535 5.7.139 Authentication unsuccessful, basic authentication is disabled")), \
+        with patch("core.outreach.m365_graph.test_m365_https_connection", return_value={
+                 "ok": False, "host": "graph.microsoft.com", "port": 443,
+                 "transport": "M365_GRAPH_443", "error_category": "MFA_REQUIRED",
+                 "detail": "Microsoft 365 requires MFA.",
+             }), \
              patch("core.outreach.mx_verifier.check_sender_dns_health", return_value={
                  "domain": "contoso-client.com", "spf": True, "dkim": False, "dmarc": False,
                  "score": 40, "grade": "C", "status": "DNS_WARNING", "critical_missing": True,
@@ -1503,20 +1542,8 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
             t_data = t_resp.json()
             self.assertFalse(t_data["success"])
             self.assertEqual(t_data["health_state"], "ACTION_REQUIRED")
+            self.assertEqual(t_data["error_category"], "MFA_REQUIRED")
             self.assertTrue(t_data["dns_health"]["critical_missing"])
-
-        # 3. Healthy sibling Google webhook relay auto-fallback when M365 SMTP fails
-        r_wh = self.client.post(
-            "/api/mailboxes",
-            headers=admin_hdrs,
-            json={
-                "email_address": f"relay_{self.tag}@gmail.com",
-                "display_name": "Gmail Fallback Relay",
-                "provider": "gmail",
-                "webhook_url": "https://script.google.com/macros/s/fallback_test/exec",
-            },
-        )
-        self.assertEqual(r_wh.status_code, 200)
 
         try:
             q_m = self.gate.queue_outreach(
@@ -1530,15 +1557,19 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
                 tenant_id=f"adm_m365_{self.tag}",
             )
             qid = q_m["queue_id"]
-            # Force primary mailbox to M365
             with self.db.get_connection() as conn:
                 conn.execute("UPDATE outreach_queue SET mailbox_used = ?, status = 'APPROVED' WHERE id = ?", (m365_mb["email_address"], qid))
                 conn.commit()
             self.mongo.db.outreach.update_one({"id": qid}, {"$set": {"mailbox_used": m365_mb["email_address"], "status": "APPROVED"}})
 
-            with patch("smtplib.SMTP", side_effect=Exception("Basic authentication is disabled")), \
-                 patch("smtplib.SMTP_SSL", side_effect=Exception("Basic authentication is disabled")), \
-                 patch("core.outreach.approval_gate._send_webhook_request", return_value={"status": "success"}) as mock_wh:
+            # 3. Dispatch over Microsoft Graph HTTPS 443 (zero SMTP, zero Webhook call)
+            with patch("core.outreach.approval_gate._send_webhook_request") as mock_wh, \
+                 patch("core.outreach.m365_graph.send_m365_https_mail", return_value={
+                     "ok": True,
+                     "transport": "M365_GRAPH_443",
+                     "message_id": f"<graph-out-{self.tag}@contoso-client.com>",
+                     "detail": "Dispatched via Microsoft Graph API HTTPS 443",
+                 }) as mock_graph_send:
                 disp = self.gate.dispatch_approved_outreach(
                     qid,
                     operator_id=f"adm_m365_{self.tag}",
@@ -1546,34 +1577,93 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
                     owner_username=f"admm365_{self.tag}",
                     tenant_id=f"adm_m365_{self.tag}",
                 )
-                self.assertTrue(disp.get("success"), f"Expected auto-fallback dispatch success: {disp}")
-                self.assertIn("FAILOVER", disp.get("delivery_method", ""))
-                self.assertTrue(mock_wh.called)
+                self.assertTrue(disp.get("success"), f"Expected M365 Graph 443 dispatch success: {disp}")
+                self.assertEqual(disp.get("delivery_method"), "M365_GRAPH_443")
+                self.assertTrue(mock_graph_send.called)
+                self.assertFalse(mock_wh.called)
 
-            # 4. Simulate short positive reply -> Hot Lead -> 1-Click AI Reply -> Converted
-            rep = self.listener.process_incoming_reply(
-                sender_email=f"buyer_{self.tag}@summitbuild.com",
-                subject="Re: Quick question",
-                body="Sounds good, send details",
-                operator_id=f"adm_m365_{self.tag}",
-                owner_username=f"admm365_{self.tag}",
-                tenant_id=f"adm_m365_{self.tag}",
-            )
-            self.assertTrue(rep.get("is_hot_lead"))
-            self.assertNotIn("Contact ", rep.get("ai_suggested_reply", ""))
+            # 4. Poll replies via M365 Graph HTTPS 443 -> advances lead to Hot Lead -> 1-Click AI Reply over Graph 443 -> Converted
+            with patch("core.outreach.m365_graph.fetch_m365_https_replies", return_value={
+                "ok": True,
+                "transport": "M365_GRAPH_443",
+                "messages": [{
+                    "sender_email": f"buyer_{self.tag}@summitbuild.com",
+                    "subject": "Re: Quick question",
+                    "body": "Sounds good, send details",
+                    "message_id": f"<reply-graph-{self.tag}@summitbuild.com>",
+                    "in_reply_to": f"<graph-out-{self.tag}@contoso-client.com>",
+                    "references": "",
+                    "received_at": "2026-12-12T10:00:00Z",
+                }],
+            }):
+                poll_res = self.listener.poll_enrolled_inboxes(
+                    operator_id=f"adm_m365_{self.tag}",
+                    owner_username=f"admm365_{self.tag}",
+                    is_admin=True,
+                    tenant_id=f"adm_m365_{self.tag}",
+                )
+                self.assertGreaterEqual(poll_res.get("new_replies_count", 0), 1, poll_res)
 
-            with patch("core.outreach.approval_gate._send_webhook_request", return_value={"status": "success"}):
+            hot_leads = self.client.get("/api/outreach/hot-leads", headers=admin_hdrs).json()
+            matched_hl = next((h for h in hot_leads if h.get("sender_email") == f"buyer_{self.tag}@summitbuild.com"), None)
+            self.assertIsNotNone(matched_hl)
+            self.assertNotIn("Contact ", matched_hl.get("ai_suggested_reply", ""))
+
+            with patch("core.outreach.approval_gate._send_webhook_request") as mock_hr_wh, \
+                 patch("core.outreach.m365_graph.send_m365_https_mail", return_value={
+                     "ok": True,
+                     "transport": "M365_GRAPH_443",
+                     "message_id": f"<graph-hr-{self.tag}@contoso-client.com>",
+                     "detail": "Dispatched via Microsoft Graph API HTTPS 443",
+                 }) as mock_hr_graph:
                 hr = self.client.post(
                     "/api/outreach/send-hot-reply",
                     headers=admin_hdrs,
                     json={
-                        "reply_id": rep["reply_id"],
+                        "reply_id": matched_hl["id"],
                         "recipient": f"buyer_{self.tag}@summitbuild.com",
-                        "response_body": rep["ai_suggested_reply"],
+                        "response_body": matched_hl["ai_suggested_reply"],
                     },
                 )
                 self.assertEqual(hr.status_code, 200, hr.text)
                 self.assertEqual(hr.json()["stage"], "Converted")
+                self.assertEqual(hr.json()["dispatched_via"], "M365_GRAPH_443")
+                self.assertTrue(mock_hr_graph.called)
+                self.assertFalse(mock_hr_wh.called)
+
+            # 5. Operator-level parity check: Operator can enroll M365 (Port 443 HTTPS) & Custom SMTP with zero webhooks
+            op_m365_tok = create_access_token(f"op_m365_{self.tag}", f"opm365_{self.tag}", "operator", "Op M365")
+            op_m365_hdrs = {"Authorization": f"Bearer {op_m365_tok}"}
+            from auth.user_manager import get_user_manager
+            op_created = get_user_manager().create_operator_account(
+                username=f"opm365_{self.tag}",
+                password="StrongPassword!99",
+                full_name="Op M365",
+                email=f"opm365_{self.tag}@contoso-client.com",
+            )
+            op_uid = op_created["user_id"]
+            op_m365_tok = create_access_token(op_uid, f"opm365_{self.tag}", "operator", "Op M365")
+            op_m365_hdrs = {"Authorization": f"Bearer {op_m365_tok}"}
+            try:
+                r_op_m = self.client.post(
+                    "/api/mailboxes",
+                    headers=op_m365_hdrs,
+                    json={
+                        "email_address": f"opm365_{self.tag}@contoso-client.com",
+                        "display_name": "Op M365",
+                        "provider": "microsoft365",
+                        "smtp_password": "OpM365Password!",
+                        "webhook_url": "https://script.google.com/macros/s/must_ignore/exec",
+                    },
+                )
+                self.assertEqual(r_op_m.status_code, 200, r_op_m.text)
+                self.assertEqual(r_op_m.json()["smtp_port"], 443)
+                self.assertEqual(r_op_m.json()["webhook_url"], "")
+            finally:
+                get_user_manager().delete_operator_account(op_uid)
+                if self.mongo and self.mongo.db is not None:
+                    self.mongo.db.users.delete_many({"id": op_uid})
+                    self.mongo.db.mailboxes.delete_many({"operator_id": op_uid})
         finally:
             with self.db.get_connection() as conn:
                 for tbl in ("outreach_queue", "mailbox_rotator", "inbox_replies", "vault_leads"):

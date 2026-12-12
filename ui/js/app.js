@@ -2431,21 +2431,23 @@ function doPost(e) {
   // ---------------------------------------------------------------------------
   const handleSelectNewMailboxProvider = (prov) => {
     setNewMbProvider(prov);
+    setShowNewMbAdvanced(false);
     if (prov === "gmail") {
       setNewMbHost("smtp.gmail.com");
       setNewMbPort("587");
       setNewMbImapHost("imap.gmail.com");
       setNewMbImapPort("993");
     } else if (prov === "microsoft365") {
-      setNewMbHost("smtp.office365.com");
-      setNewMbPort("587");
-      setNewMbImapHost("outlook.office365.com");
-      setNewMbImapPort("993");
+      // M365 operates purely over HTTPS Port 443 (Graph API / EWS) — zero SMTP 587 / zero webhook
+      setNewMbHost("graph.microsoft.com");
+      setNewMbPort("443");
+      setNewMbImapHost("graph.microsoft.com");
+      setNewMbImapPort("443");
       setNewMbWebhookUrl("");
     } else {
-      // custom_smtp: Email + Password only by default (backend auto-detects + fallbacks)
+      // custom_smtp: Email + Password only by default (backend auto-detects 465/587/2525/25 & IMAP 993/143)
       setNewMbHost("");
-      setNewMbPort("587");
+      setNewMbPort("465");
       setNewMbImapHost("");
       setNewMbImapPort("993");
       setNewMbWebhookUrl("");
@@ -2454,16 +2456,20 @@ function doPost(e) {
 
   const handleSelectEditMailboxProvider = (prov) => {
     setEditMbProvider(prov);
+    setShowEditMbAdvanced(false);
     if (prov === "gmail") {
       setEditMbHost("smtp.gmail.com");
       setEditMbPort("587");
       setEditMbImapHost("imap.gmail.com");
       setEditMbImapPort("993");
     } else if (prov === "microsoft365") {
-      setEditMbHost("smtp.office365.com");
-      setEditMbPort("587");
-      setEditMbImapHost("outlook.office365.com");
-      setEditMbImapPort("993");
+      setEditMbHost("graph.microsoft.com");
+      setEditMbPort("443");
+      setEditMbImapHost("graph.microsoft.com");
+      setEditMbImapPort("443");
+      setEditMbWebhookUrl("");
+    } else {
+      setEditMbWebhookUrl("");
     }
   };
 
@@ -2487,15 +2493,15 @@ function doPost(e) {
           provider: newMbProvider,
           workspace_mode: newMbWorkspaceMode || workspaceModeRef.current || "google",
           smtp_host: newMbHost,
-          smtp_port: parseInt(newMbPort, 10) || 587,
+          smtp_port: parseInt(newMbPort, 10) || (newMbProvider === "microsoft365" ? 443 : 587),
           smtp_username: newMbUsername || newMbEmail,
           smtp_password: newMbPassword,
           imap_host: newMbImapHost,
-          imap_port: parseInt(newMbImapPort, 10) || 993,
+          imap_port: parseInt(newMbImapPort, 10) || (newMbProvider === "microsoft365" ? 443 : 993),
           imap_username: newMbImapUsername || newMbUsername || newMbEmail,
           imap_password: newMbImapPassword || newMbPassword,
           daily_limit: parseInt(newMbDailyLimit, 10) || 45,
-          webhook_url: (newMbWebhookUrl || "").trim()
+          webhook_url: newMbProvider === "gmail" ? (newMbWebhookUrl || "").trim() : ""
         })
       });
       const data = await resp.json();
@@ -2530,21 +2536,22 @@ function doPost(e) {
   };
 
   const handleOpenEditMailbox = (mb) => {
+    const normProv = (mb.provider === "google" || !mb.provider) ? "gmail" : mb.provider;
     setSelectedMailboxForEdit(mb);
-    setEditMbProvider(mb.provider || "gmail");
+    setEditMbProvider(normProv);
     setEditMbWorkspaceMode(mb.workspace_mode || workspaceModeRef.current || "google");
     setEditMbDisplayName(mb.display_name || "");
     setEditMbEmail(mb.email_address || "");
-    setEditMbHost(mb.smtp_host || "");
-    setEditMbPort(String(mb.smtp_port || 587));
+    setEditMbHost(normProv === "microsoft365" ? (mb.smtp_host || "graph.microsoft.com") : (mb.smtp_host || ""));
+    setEditMbPort(String(mb.smtp_port || (normProv === "microsoft365" ? 443 : 587)));
     setEditMbUsername(mb.smtp_username || "");
     setEditMbPassword("");
-    setEditMbImapHost(mb.imap_host || "");
-    setEditMbImapPort(String(mb.imap_port || 993));
+    setEditMbImapHost(normProv === "microsoft365" ? (mb.imap_host || "graph.microsoft.com") : (mb.imap_host || ""));
+    setEditMbImapPort(String(mb.imap_port || (normProv === "microsoft365" ? 443 : 993)));
     setEditMbImapUsername(mb.imap_username || "");
     setEditMbImapPassword("");
     setEditMbDailyLimit(String(mb.daily_limit || 45));
-    setEditMbWebhookUrl(mb.webhook_url || "");
+    setEditMbWebhookUrl(normProv === "gmail" ? (mb.webhook_url || "") : "");
     setShowEditMbAdvanced(false);
   };
 
@@ -2563,18 +2570,18 @@ function doPost(e) {
         body: JSON.stringify({
           display_name: editMbDisplayName,
           email_address: editMbEmail,
-          provider: editMbProvider,
+          provider: editMbProvider === "gmail" ? "google" : editMbProvider,
           workspace_mode: editMbWorkspaceMode,
           smtp_host: editMbHost,
-          smtp_port: parseInt(editMbPort, 10) || 587,
+          smtp_port: parseInt(editMbPort, 10) || (editMbProvider === "microsoft365" ? 443 : 587),
           smtp_username: editMbUsername,
           smtp_password: (cleanPwd && cleanPwd !== "[REDACTED]") ? cleanPwd : undefined,
           imap_host: editMbImapHost,
-          imap_port: parseInt(editMbImapPort, 10) || 993,
+          imap_port: parseInt(editMbImapPort, 10) || (editMbProvider === "microsoft365" ? 443 : 993),
           imap_username: editMbImapUsername || undefined,
           imap_password: (cleanImapPwd && cleanImapPwd !== "[REDACTED]") ? cleanImapPwd : undefined,
           daily_limit: parseInt(editMbDailyLimit, 10) || 45,
-          webhook_url: editMbWebhookUrl !== undefined ? editMbWebhookUrl : undefined
+          webhook_url: editMbProvider === "gmail" ? (editMbWebhookUrl !== undefined ? editMbWebhookUrl : undefined) : ""
         })
       });
       const data = await resp.json();
@@ -2599,18 +2606,31 @@ function doPost(e) {
       });
       const data = await resp.json().catch(() => ({}));
       if (resp.ok) {
-        const wh = data.webhook?.configured ? (data.webhook.ok ? "Webhook OK" : `Webhook ERR (${data.webhook.detail})`) : "Webhook unset";
-        const im = data.imap?.ok ? `IMAP OK (${data.imap?.host || ""})` : `IMAP ERR (${data.imap?.detail || "failed"})`;
-        const sm = data.smtp?.ok ? `SMTP OK (${data.smtp?.host || ""}:${data.smtp?.port || ""})` : `SMTP blocked/err`;
         const dnsStr = data.dns_health
           ? ` | DNS [${data.dns_health.grade || "?"}: SPF=${data.dns_health.spf ? "✓" : "✗"} DMARC=${data.dns_health.dmarc ? "✓" : "✗"} DKIM=${data.dns_health.dkim ? "✓" : "?"}]`
           : "";
         const warnNote = Array.isArray(data.dns_health?.warnings) && data.dns_health.warnings.length > 0
           ? ` — ${data.dns_health.warnings[0]}`
           : "";
+        let connSummary = "";
+        if (data.provider === "microsoft365") {
+          const m365Ok = Boolean(data.smtp?.ok && data.imap?.ok);
+          connSummary = m365Ok
+            ? `HTTPS 443 OK (${data.transport || "M365_GRAPH_443"}: ${data.smtp?.detail || "connected"})`
+            : `HTTPS 443 ERR (${data.smtp?.detail || data.imap?.detail || "authentication failed"})`;
+        } else if (data.provider === "custom_smtp") {
+          const im = data.imap?.ok ? `IMAP OK (${data.imap?.host || ""}:${data.imap?.port || ""})` : `IMAP ERR (${data.imap?.detail || "failed"})`;
+          const sm = data.smtp?.ok ? `SMTP OK (${data.smtp?.host || ""}:${data.smtp?.port || ""})` : `SMTP ERR (${data.smtp?.detail || "failed"})`;
+          connSummary = `${im} | ${sm}`;
+        } else {
+          const wh = data.webhook?.configured ? (data.webhook.ok ? "Webhook OK" : `Webhook ERR (${data.webhook.detail})`) : "Webhook unset";
+          const im = data.imap?.ok ? `IMAP OK (${data.imap?.host || ""})` : `IMAP ERR (${data.imap?.detail || "failed"})`;
+          const sm = data.smtp?.ok ? `SMTP OK (${data.smtp?.host || ""}:${data.smtp?.port || ""})` : `SMTP blocked/err`;
+          connSummary = `${wh} | ${im} | ${sm}`;
+        }
         setAlertBanner({
           type: (data.health_state === "HEALTHY" || data.success) && !data.dns_health?.critical_missing ? "success" : (data.fallback_active ? "warning" : "danger"),
-          message: `[${data.health_label || (data.success ? "HEALTHY" : "CHECK")}] ${mb.email_address}: ${wh} | ${im} | ${sm}${dnsStr}${warnNote}`
+          message: `[${data.health_label || (data.success ? "HEALTHY" : "CHECK")}] ${mb.email_address}: ${connSummary}${dnsStr}${warnNote}`
         });
         await fetchData();
       } else {
@@ -2620,6 +2640,30 @@ function doPost(e) {
       setAlertBanner({ type: "danger", message: "Network error testing mailbox connection." });
     } finally {
       setTestingMailboxId(null);
+    }
+  };
+
+  const handleConnectM365OAuth = async (mb) => {
+    try {
+      const resp = await fetch(`${API_BASE}/api/mailboxes/m365/oauth/start/${mb.id}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.authorize_url) {
+        setAlertBanner({ type: "danger", message: data.detail || "Could not start Microsoft 365 OAuth flow." });
+        return;
+      }
+      const onMsg = (ev) => {
+        if (ev?.data?.type === "m365_oauth_connected") {
+          window.removeEventListener("message", onMsg);
+          setAlertBanner({ type: "success", message: `Microsoft 365 mailbox '${mb.email_address}' authorized over HTTPS Port 443!` });
+          fetchData();
+        }
+      };
+      window.addEventListener("message", onMsg);
+      window.open(data.authorize_url, "m365_oauth", "width=540,height=680");
+    } catch (err) {
+      setAlertBanner({ type: "danger", message: "Network error starting Microsoft 365 OAuth." });
     }
   };
 
@@ -5159,21 +5203,31 @@ function doPost(e) {
 
                       <div className="text-[11px] font-mono bg-elevated p-2.5 rounded border-theme space-y-1">
                         <div className="flex justify-between text-theme-secondary">
-                          <span>Host:</span>
-                          <span className="text-theme-primary">{mb.smtp_host || `smtp.${mb.domain}`}</span>
+                          <span>{mb.provider === "microsoft365" ? "Endpoint:" : "Host:"}</span>
+                          <span className="text-theme-primary">{mb.provider === "microsoft365" ? "graph.microsoft.com" : (mb.smtp_host || `mail.${mb.domain} (auto)`)}</span>
                         </div>
                         <div className="flex justify-between text-theme-secondary">
-                          <span>Port / TLS:</span>
-                          <span className="text-theme-primary">{mb.smtp_port || 587}</span>
+                          <span>{mb.provider === "microsoft365" ? "Protocol:" : "Port / TLS:"}</span>
+                          <span className="text-theme-primary">
+                            {mb.provider === "microsoft365"
+                              ? "HTTPS Port 443"
+                              : `${mb.smtp_port || 465} (${(mb.smtp_security || ((mb.smtp_port || 465) === 465 ? "SSL" : "STARTTLS")).toUpperCase()})`}
+                          </span>
                         </div>
                         <div className="flex justify-between text-theme-secondary">
                           <span>Username:</span>
                           <span className="text-theme-primary truncate max-w-[160px]">{mb.smtp_username || mb.email_address}</span>
                         </div>
                         <div className="flex justify-between text-theme-secondary items-center pt-0.5 border-t border-theme/50">
-                          <span>Relay Mode:</span>
+                          <span>Transport Mode:</span>
                           <span>
-                            {mb.webhook_url ? (
+                            {mb.provider === "microsoft365" ? (
+                              <span className="badge badge-accent text-[9px] py-0.5 px-1.5">
+                                {mb.has_oauth_token ? "🔐 Graph OAuth (443)" : "🌐 HTTPS 443 (Graph/EWS)"}
+                              </span>
+                            ) : mb.provider === "custom_smtp" ? (
+                              <span className="text-theme-primary text-[10px]">⚙️ Auto-Port SMTP/IMAP</span>
+                            ) : mb.webhook_url ? (
                               <span className="badge badge-accent text-[9px] py-0.5 px-1.5" title={mb.webhook_url}>⚡ HTTPS Webhook</span>
                             ) : (
                               <span className="text-theme-muted text-[10px]">Direct SMTP</span>
@@ -5182,12 +5236,27 @@ function doPost(e) {
                         </div>
                       </div>
 
-                      <div className="pt-2 border-t-theme flex items-center justify-end gap-2">
+                      <div className="pt-2 border-t-theme flex items-center justify-end gap-2 flex-wrap">
+                        {mb.provider === "microsoft365" && (
+                          <button
+                            onClick={() => handleConnectM365OAuth(mb)}
+                            className="btn btn-secondary btn-sm text-theme-accent"
+                            title="Authorize Microsoft 365 Graph Mail.Send & Mail.Read over HTTPS Port 443"
+                          >
+                            {mb.has_oauth_token ? "🔐 Re-Auth M365" : "🔐 Connect OAuth"}
+                          </button>
+                        )}
                         <button
                           onClick={() => handleTestMailbox(mb)}
                           disabled={testingMailboxId === mb.id}
                           className="btn btn-ghost btn-sm"
-                          title="Verify Webhook, IMAP 993, and SMTP connectivity"
+                          title={
+                            mb.provider === "microsoft365"
+                              ? "Test Microsoft 365 HTTPS Port 443 Graph/EWS connectivity and DNS"
+                              : mb.provider === "custom_smtp"
+                                ? "Auto-detect & test Custom SMTP (465/587/2525/25) and IMAP (993/143)"
+                                : "Verify Webhook, IMAP 993, and SMTP connectivity"
+                          }
                         >
                           {testingMailboxId === mb.id ? "Testing..." : "🔌 Test"}
                         </button>
@@ -7587,7 +7656,7 @@ function doPost(e) {
                       onChange={(e) => setNewMbPassword(e.target.value)}
                       placeholder="••••••••••••"
                       className="np-input font-mono"
-                      required={!newMbWebhookUrl}
+                      required={newMbProvider !== "gmail" || !newMbWebhookUrl}
                     />
                   </div>
                   <div>
@@ -7607,14 +7676,21 @@ function doPost(e) {
 
                 {newMbProvider === "custom_smtp" && !showNewMbAdvanced && (
                   <div className="bg-elevated p-2 rounded border-theme text-[11px] font-mono text-theme-secondary flex items-center justify-between">
-                    <span>Auto-detecting SMTP/IMAP hosts & ports from email domain (SSL/STARTTLS fallbacks active).</span>
+                    <span>Backend automatically probes SSL/STARTTLS ports (465, 587, 2525, 25 & IMAP 993, 143) from your domain.</span>
                     <button type="button" onClick={() => setShowNewMbAdvanced(true)} className="text-theme-accent hover:underline ml-2 shrink-0">
                       Advanced
                     </button>
                   </div>
                 )}
 
-                {(newMbProvider !== "custom_smtp" || showNewMbAdvanced) && (
+                {newMbProvider === "microsoft365" && (
+                  <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-1">
+                    <div className="text-theme-primary font-semibold">🌐 Microsoft 365 HTTPS (Port 443 — Graph API & EWS)</div>
+                    <div>Dispatches outreach and syncs inbox replies strictly over HTTPS Port 443 (bypasses blocked SMTP port 587 with zero webhooks required). If MFA is enabled, use <strong>🔐 Connect OAuth</strong> after saving.</div>
+                  </div>
+                )}
+
+                {(newMbProvider === "gmail" || (newMbProvider === "custom_smtp" && showNewMbAdvanced)) && (
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label className="np-label">SMTP Server Host</label>
@@ -7622,7 +7698,7 @@ function doPost(e) {
                         type="text"
                         value={newMbHost}
                         onChange={(e) => setNewMbHost(e.target.value)}
-                        placeholder={newMbProvider === "microsoft365" ? "smtp.office365.com" : "Auto-detected or smtp.domain.com"}
+                        placeholder={newMbProvider === "gmail" ? "smtp.gmail.com" : "Auto-detected or mail.domain.com"}
                         className="np-input font-mono"
                       />
                     </div>
@@ -7641,7 +7717,7 @@ function doPost(e) {
                         type="text"
                         value={newMbImapHost}
                         onChange={(e) => setNewMbImapHost(e.target.value)}
-                        placeholder={newMbProvider === "microsoft365" ? "outlook.office365.com" : "Auto-detected or mail.domain.com"}
+                        placeholder={newMbProvider === "gmail" ? "imap.gmail.com" : "Auto-detected or mail.domain.com"}
                         className="np-input font-mono"
                       />
                     </div>
@@ -7670,7 +7746,7 @@ function doPost(e) {
                   />
                 </div>
 
-                {(newMbProvider === "gmail" || showNewMbAdvanced) && (
+                {newMbProvider === "gmail" && (
                   <div>
                     <label className="np-label">HTTPS Relay / Webhook URL <span className="text-theme-muted font-normal">(Optional Auto-Fallback Relay)</span></label>
                     <input
@@ -7680,14 +7756,6 @@ function doPost(e) {
                       placeholder="https://script.google.com/macros/s/.../exec"
                       className="np-input font-mono"
                     />
-                  </div>
-                )}
-                {newMbProvider === "microsoft365" && !showNewMbAdvanced && (
-                  <div className="bg-elevated p-2 rounded border-theme text-[11px] font-mono text-theme-secondary flex items-center justify-between">
-                    <span>M365 defaults loaded (smtp.office365.com:587). Auto-fallback relay ready if Basic Auth is blocked.</span>
-                    <button type="button" onClick={() => setShowNewMbAdvanced(true)} className="text-theme-accent hover:underline ml-2 shrink-0">
-                      Relay / Advanced
-                    </button>
                   </div>
                 )}
               </div>
@@ -7798,44 +7866,60 @@ function doPost(e) {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="np-label">SMTP Host</label>
-                    <input
-                      type="text"
-                      value={editMbHost}
-                      onChange={(e) => setEditMbHost(e.target.value)}
-                      className="np-input font-mono"
-                    />
+                {editMbProvider === "microsoft365" ? (
+                  <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-2">
+                    <div className="text-theme-primary font-semibold">🌐 Microsoft 365 HTTPS Transport (Port 443 — Graph API & EWS)</div>
+                    <div>Sends and syncs replies directly over Port 443 HTTPS without webhooks or blocked SMTP 587.</div>
+                    {selectedMailboxForEdit?.id && (
+                      <button
+                        type="button"
+                        onClick={() => handleConnectM365OAuth(selectedMailboxForEdit)}
+                        className="btn btn-secondary btn-xs text-theme-accent"
+                      >
+                        {selectedMailboxForEdit?.has_oauth_token ? "🔐 Re-Authorize Microsoft 365 (OAuth 443)" : "🔐 Connect Microsoft 365 (OAuth 443)"}
+                      </button>
+                    )}
                   </div>
-                  <div>
-                    <label className="np-label">SMTP Port</label>
-                    <input
-                      type="number"
-                      value={editMbPort}
-                      onChange={(e) => setEditMbPort(e.target.value)}
-                      className="np-input font-mono"
-                    />
+                ) : (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="np-label">SMTP Host {editMbProvider === "custom_smtp" && <span className="text-theme-muted font-normal">(Auto if blank)</span>}</label>
+                      <input
+                        type="text"
+                        value={editMbHost}
+                        onChange={(e) => setEditMbHost(e.target.value)}
+                        className="np-input font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="np-label">SMTP Port</label>
+                      <input
+                        type="number"
+                        value={editMbPort}
+                        onChange={(e) => setEditMbPort(e.target.value)}
+                        className="np-input font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="np-label">IMAP Host {editMbProvider === "custom_smtp" && <span className="text-theme-muted font-normal">(Auto if blank)</span>}</label>
+                      <input
+                        type="text"
+                        value={editMbImapHost}
+                        onChange={(e) => setEditMbImapHost(e.target.value)}
+                        className="np-input font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="np-label">IMAP Port</label>
+                      <input
+                        type="number"
+                        value={editMbImapPort}
+                        onChange={(e) => setEditMbImapPort(e.target.value)}
+                        className="np-input font-mono"
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label className="np-label">IMAP Host</label>
-                    <input
-                      type="text"
-                      value={editMbImapHost}
-                      onChange={(e) => setEditMbImapHost(e.target.value)}
-                      className="np-input font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="np-label">IMAP Port</label>
-                    <input
-                      type="number"
-                      value={editMbImapPort}
-                      onChange={(e) => setEditMbImapPort(e.target.value)}
-                      className="np-input font-mono"
-                    />
-                  </div>
-                </div>
+                )}
 
                 <div>
                   <label className="np-label">Daily Send Cap</label>
@@ -7850,16 +7934,18 @@ function doPost(e) {
                   />
                 </div>
 
-                <div>
-                  <label className="np-label">HTTPS Relay / Webhook URL <span className="text-theme-muted font-normal">(Optional Auto-Fallback Relay)</span></label>
-                  <input
-                    type="url"
-                    value={editMbWebhookUrl}
-                    onChange={(e) => setEditMbWebhookUrl(e.target.value)}
-                    placeholder="https://script.google.com/macros/s/.../exec"
-                    className="np-input font-mono"
-                  />
-                </div>
+                {editMbProvider === "gmail" && (
+                  <div>
+                    <label className="np-label">HTTPS Relay / Webhook URL <span className="text-theme-muted font-normal">(Optional Auto-Fallback Relay)</span></label>
+                    <input
+                      type="url"
+                      value={editMbWebhookUrl}
+                      onChange={(e) => setEditMbWebhookUrl(e.target.value)}
+                      placeholder="https://script.google.com/macros/s/.../exec"
+                      className="np-input font-mono"
+                    />
+                  </div>
+                )}
               </div>
 
               <div className="np-modal-footer">
@@ -8288,15 +8374,16 @@ function doPost(e) {
                 <div className="space-y-3 text-xs leading-relaxed text-theme-secondary">
                   <div className="bg-elevated p-3 rounded border border-[var(--border-subtle)] space-y-1 font-mono text-[11px]">
                     <div className="font-bold text-theme-primary pb-1 border-b border-[var(--border-subtle)]">
-                      Microsoft 365 / Office 365 Settings (Auto-Filled):
+                      Microsoft 365 (HTTPS Port 443 — Graph API & EWS, Zero Webhooks):
                     </div>
-                    <div className="flex justify-between"><span>SMTP Server:</span><strong className="text-theme-primary">smtp.office365.com (Port 587 STARTTLS)</strong></div>
-                    <div className="flex justify-between"><span>IMAP Server:</span><strong className="text-theme-primary">outlook.office365.com (Port 993 SSL/TLS)</strong></div>
+                    <div className="flex justify-between"><span>Outbound Send:</span><strong className="text-theme-primary">graph.microsoft.com (HTTPS Port 443)</strong></div>
+                    <div className="flex justify-between"><span>Reply Sync:</span><strong className="text-theme-primary">Graph Mail.Read / EWS (HTTPS Port 443)</strong></div>
+                    <div className="flex justify-between"><span>Custom Domain Auto-Port:</span><strong className="text-theme-primary">SMTP 465 SSL / 587 / 2525 / 25 & IMAP 993 / 143</strong></div>
                   </div>
                   <ol className="list-decimal list-inside space-y-1.5 font-mono text-[11px]">
-                    <li>In Microsoft 365 Admin Center, open <strong>Users → Active Users → Mail → Manage email apps</strong> and enable <strong>Authenticated SMTP</strong> & <strong>IMAP</strong>.</li>
-                    <li>If MFA is enabled, generate an <strong>App Password</strong> at <strong>mysignins.microsoft.com/security-info</strong> and paste it into Mailbox Password.</li>
-                    <li>For Custom Domain SMTP (cPanel, GoDaddy, Zoho, Hostinger, Titan): choose <strong>Custom SMTP</strong>, enter only your Email + Password — Nexus-Pulse automatically discovers & tests SMTP/IMAP hosts and ports.</li>
+                    <li><strong>Microsoft 365:</strong> Select <strong>Microsoft 365</strong>, enter your email & password, and save. Nexus-Pulse sends emails and fetches replies over HTTPS Port 443 (Graph API / EWS) so blocked SMTP port 587 and Make/Apps Script webhooks are never needed.</li>
+                    <li>If your Microsoft 365 organization enforces MFA or blocks password sign-in, click <strong>🔐 Connect OAuth</strong> on the mailbox card to grant Graph Mail.Send & Mail.Read access in one click.</li>
+                    <li><strong>Custom SMTP / Business Domain:</strong> Select <strong>Custom SMTP</strong> and enter only your Email + Password (optional custom host in Advanced). Nexus-Pulse automatically tests common ports (465 SSL, 587, 2525, 25 & IMAP 993, 143) and clearly reports if outbound mail ports are blocked vs. wrong credentials.</li>
                   </ol>
                 </div>
               ) : setupGuideTab === "gmail_smtp" ? (
