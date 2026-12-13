@@ -2091,6 +2091,7 @@ class MongoDatabaseEngine:
                 d["has_smtp_password"] = bool(d.get("smtp_password"))
                 d["has_imap_password"] = bool(d.get("imap_password"))
                 d["has_oauth_token"] = bool(d.get("oauth_access_token") or d.get("oauth_refresh_token"))
+                d["has_oauth_client_secret"] = bool(d.get("oauth_client_secret"))
                 d["workspace_mode"] = (d.get("workspace_mode") or "google").strip().lower()
                 if not d.get("provider"):
                     em_l = (d.get("email_address") or "").lower()

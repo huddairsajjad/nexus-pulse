@@ -2466,84 +2466,21 @@ def delete_mailbox(mailbox_id: str, current_user: Dict[str, Any] = Depends(get_c
     return {"success": True, "deleted_id": mailbox_id, "email": existing.get("email_address", "")}
 
 
-@router.get("/mailboxes/m365/oauth/start/{mailbox_id}")
-def start_m365_oauth(mailbox_id: str, request: Request, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """Generates a Microsoft Identity OAuth 2.0 consent URL (HTTPS 443) and stores signed state in MongoDB."""
-    from core.outreach.m365_graph import build_m365_oauth_authorize_url
-    from database.mongo_engine import get_mongo_engine
-    mongo = get_mongo_engine()
-    if mongo is None or mongo.db is None:
-        raise HTTPException(status_code=503, detail="MongoDB is required for M365 OAuth authorization.")
-    doc = mongo.db.mailboxes.find_one({"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]})
-    if not doc:
-        raise HTTPException(status_code=404, detail="Mailbox not found in MongoDB.")
-    is_admin = current_user.get("role") == "admin"
-    op_id = current_user["id"]
-    owner_u = (current_user.get("username") or "").strip().lower()
-    tenant_id = current_user.get("tenant_id") or op_id
-    ex_owner = (doc.get("owner_username") or "").strip().lower()
-    ex_op = (doc.get("operator_id") or "").strip()
-    ex_tenant = (doc.get("tenant_id") or ex_op).strip()
-    if not (is_admin or ex_op == op_id or ex_owner == owner_u or ex_tenant == tenant_id):
-        raise HTTPException(status_code=403, detail="Forbidden: You can only authorize your own mailboxes.")
-
-    state = str(uuid.uuid4())
-    base_url = str(request.base_url).rstrip("/")
-    redirect_uri = f"{base_url}/api/mailboxes/m365/oauth/callback"
-    eff_tenant = (doc.get("oauth_tenant_id") or "").strip() or os.getenv("M365_TENANT_ID", "").strip() or "organizations"
-    eff_client = (doc.get("oauth_client_id") or "").strip() or os.getenv("M365_CLIENT_ID", "").strip()
-    mongo.db["m365_oauth_states"].update_one(
-        {"state": state},
-        {"$set": {
-            "state": state,
-            "mailbox_id": doc.get("id") or doc.get("mailbox_id") or mailbox_id,
-            "redirect_uri": redirect_uri,
-            "oauth_tenant_id": eff_tenant,
-            "oauth_client_id": eff_client,
-            "oauth_client_secret": (doc.get("oauth_client_secret") or "").strip(),
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }},
-        upsert=True,
-    )
-    auth_url = build_m365_oauth_authorize_url(
-        redirect_uri=redirect_uri,
-        state=state,
-        login_hint=doc.get("email_address") or "",
-        tenant_id=eff_tenant,
-        client_id=eff_client,
-    )
-    return {"success": True, "authorize_url": auth_url, "redirect_uri": redirect_uri, "state": state}
+def _build_external_base_url(request: Request) -> str:
+    """Resolves external https:// base URL cleanly behind Render/Railway reverse proxies."""
+    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    fwd_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+    if fwd_host:
+        is_local = fwd_host.startswith(("localhost", "127.0.0.1"))
+        scheme = "http" if is_local else (fwd_proto if fwd_proto in ("https", "http") and fwd_proto == "https" else "https")
+        return f"{scheme}://{fwd_host}".rstrip("/")
+    raw_base = str(request.base_url).rstrip("/")
+    if raw_base.startswith("http://") and not raw_base.startswith(("http://localhost", "http://127.0.0.1")):
+        raw_base = "https://" + raw_base[len("http://"):]
+    return raw_base
 
 
-@router.get("/mailboxes/m365/oauth/callback")
-def complete_m365_oauth(code: str = "", state: str = "", error: str = "", error_description: str = ""):
-    """Completes Microsoft 365 OAuth 2.0 HTTPS 443 authorization and persists Graph tokens in MongoDB."""
-    from core.outreach.m365_graph import exchange_m365_oauth_code, test_m365_https_connection
-    from database.mongo_engine import get_mongo_engine
-    if error:
-        safe_err = (error_description or error)[:300]
-        return HTMLResponse(f"<html><body style='font-family:monospace;padding:24px;'><h3>Microsoft 365 Authorization Failed</h3><p>{safe_err}</p></body></html>", status_code=400)
-    if not code or not state:
-        return HTMLResponse("<html><body style='font-family:monospace;padding:24px;'><h3>Missing OAuth code or state.</h3></body></html>", status_code=400)
-    mongo = get_mongo_engine()
-    if mongo is None or mongo.db is None:
-        return HTMLResponse("<html><body>MongoDB unavailable.</body></html>", status_code=503)
-    st_doc = mongo.db["m365_oauth_states"].find_one({"state": state})
-    if not st_doc:
-        return HTMLResponse("<html><body style='font-family:monospace;padding:24px;'><h3>Invalid or expired OAuth state.</h3></body></html>", status_code=400)
-    mongo.db["m365_oauth_states"].delete_one({"state": state})
-
-    mb_id = st_doc["mailbox_id"]
-    tok_res = exchange_m365_oauth_code(
-        code=code,
-        redirect_uri=st_doc["redirect_uri"],
-        tenant_id=st_doc.get("oauth_tenant_id") or "organizations",
-        client_id=st_doc.get("oauth_client_id") or "",
-        client_secret=st_doc.get("oauth_client_secret") or "",
-    )
-    if not tok_res.get("ok"):
-        return HTMLResponse(f"<html><body style='font-family:monospace;padding:24px;'><h3>Microsoft 365 Token Exchange Failed</h3><p>{tok_res.get('detail')}</p></body></html>", status_code=400)
-
+def _persist_m365_connected_tokens(mongo, mb_id: str, tok_res: Dict[str, Any]) -> Dict[str, Any]:
     now_iso = datetime.now(timezone.utc).isoformat()
     updates = {
         "oauth_access_token": tok_res["oauth_access_token"],
@@ -2567,7 +2504,106 @@ def complete_m365_oauth(code: str = "", state: str = "", error: str = "", error_
         "last_test_error": "",
         "updated_at": now_iso,
     }
+    if tok_res.get("oauth_tenant_id"):
+        updates["oauth_tenant_id"] = tok_res["oauth_tenant_id"]
+    if tok_res.get("oauth_client_id"):
+        updates["oauth_client_id"] = tok_res["oauth_client_id"]
     mongo.db.mailboxes.update_one({"$or": [{"id": mb_id}, {"mailbox_id": mb_id}]}, {"$set": updates})
+    return updates
+
+
+@router.get("/mailboxes/m365/oauth/start/{mailbox_id}")
+def start_m365_oauth(
+    mailbox_id: str,
+    request: Request,
+    client_id: Optional[str] = Query(None),
+    tenant_id: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Generates a Microsoft Identity OAuth 2.0 consent URL (HTTPS 443) and stores signed state in MongoDB."""
+    from core.outreach.m365_graph import build_m365_oauth_authorize_url, resolve_m365_tenant
+    from database.mongo_engine import get_mongo_engine
+    mongo = get_mongo_engine()
+    if mongo is None or mongo.db is None:
+        raise HTTPException(status_code=503, detail="MongoDB is required for M365 OAuth authorization.")
+    doc = mongo.db.mailboxes.find_one({"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Mailbox not found in MongoDB.")
+    is_admin = current_user.get("role") == "admin"
+    op_id = current_user["id"]
+    owner_u = (current_user.get("username") or "").strip().lower()
+    req_tenant = current_user.get("tenant_id") or op_id
+    ex_owner = (doc.get("owner_username") or "").strip().lower()
+    ex_op = (doc.get("operator_id") or "").strip()
+    ex_tenant = (doc.get("tenant_id") or ex_op).strip()
+    if not (is_admin or ex_op == op_id or ex_owner == owner_u or ex_tenant == req_tenant):
+        raise HTTPException(status_code=403, detail="Forbidden: You can only authorize your own mailboxes.")
+
+    state = str(uuid.uuid4())
+    base_url = _build_external_base_url(request)
+    redirect_uri = f"{base_url}/api/mailboxes/m365/oauth/callback"
+    eff_tenant = (tenant_id or "").strip() or resolve_m365_tenant(doc, doc.get("email_address") or "")
+    eff_client = (client_id or "").strip() or (doc.get("oauth_client_id") or "").strip() or os.getenv("M365_CLIENT_ID", "").strip()
+    mongo.db["m365_oauth_states"].update_one(
+        {"state": state},
+        {"$set": {
+            "state": state,
+            "mailbox_id": doc.get("id") or doc.get("mailbox_id") or mailbox_id,
+            "redirect_uri": redirect_uri,
+            "oauth_tenant_id": eff_tenant,
+            "oauth_client_id": eff_client,
+            "oauth_client_secret": (doc.get("oauth_client_secret") or "").strip(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }},
+        upsert=True,
+    )
+    auth_url = build_m365_oauth_authorize_url(
+        redirect_uri=redirect_uri,
+        state=state,
+        login_hint=doc.get("email_address") or "",
+        tenant_id=eff_tenant,
+        client_id=eff_client,
+    )
+    return {
+        "success": True,
+        "authorize_url": auth_url,
+        "redirect_uri": redirect_uri,
+        "tenant_id": eff_tenant,
+        "uses_custom_app": bool(eff_client),
+        "state": state,
+    }
+
+
+@router.get("/mailboxes/m365/oauth/callback")
+def complete_m365_oauth(code: str = "", state: str = "", error: str = "", error_description: str = ""):
+    """Completes Microsoft 365 OAuth 2.0 HTTPS 443 authorization and persists Graph tokens in MongoDB."""
+    from core.outreach.m365_graph import exchange_m365_oauth_code
+    from database.mongo_engine import get_mongo_engine
+    if error:
+        safe_err = (error_description or error)[:300]
+        return HTMLResponse(f"<html><body style='font-family:monospace;padding:24px;'><h3>Microsoft 365 Authorization Failed</h3><p>{safe_err}</p></body></html>", status_code=400)
+    if not code or not state:
+        return HTMLResponse("<html><body style='font-family:monospace;padding:24px;'><h3>Missing OAuth code or state.</h3></body></html>", status_code=400)
+    mongo = get_mongo_engine()
+    if mongo is None or mongo.db is None:
+        return HTMLResponse("<html><body>MongoDB unavailable.</body></html>", status_code=503)
+    st_doc = mongo.db["m365_oauth_states"].find_one({"state": state})
+    if not st_doc:
+        return HTMLResponse("<html><body style='font-family:monospace;padding:24px;'><h3>Invalid or expired OAuth state.</h3></body></html>", status_code=400)
+    mongo.db["m365_oauth_states"].delete_one({"state": state})
+
+    mb_id = st_doc["mailbox_id"]
+    tok_res = exchange_m365_oauth_code(
+        code=code,
+        redirect_uri=st_doc["redirect_uri"],
+        tenant_id=st_doc.get("oauth_tenant_id") or "common",
+        client_id=st_doc.get("oauth_client_id") or "",
+        client_secret=st_doc.get("oauth_client_secret") or "",
+    )
+    if not tok_res.get("ok"):
+        return HTMLResponse(f"<html><body style='font-family:monospace;padding:24px;'><h3>Microsoft 365 Token Exchange Failed</h3><p>{tok_res.get('detail')}</p></body></html>", status_code=400)
+
+    _persist_m365_connected_tokens(mongo, mb_id, tok_res)
     return HTMLResponse(
         f"""<html><body style="font-family:monospace;background:#0b1120;color:#e2e8f0;padding:28px;">
         <h3 style="color:#22c55e;">Microsoft 365 Connected Over HTTPS (Port 443)</h3>
@@ -2575,6 +2611,119 @@ def complete_m365_oauth(code: str = "", state: str = "", error: str = "", error_
         <script>try{{if(window.opener){{window.opener.postMessage({{type:"m365_oauth_connected",mailbox_id:{json.dumps(mb_id)}}},"*");}}setTimeout(function(){{window.close();}},1200);}}catch(e){{}}</script>
         </body></html>"""
     )
+
+
+@router.post("/mailboxes/m365/device-code/start/{mailbox_id}")
+def start_m365_device_login(mailbox_id: str, payload: Optional[Dict[str, Any]] = None, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Starts Microsoft OAuth 2.0 Device Code flow (no redirect URI registration required) persisted in MongoDB."""
+    from core.outreach.m365_graph import start_m365_device_code
+    from database.mongo_engine import get_mongo_engine
+    mongo = get_mongo_engine()
+    if mongo is None or mongo.db is None:
+        raise HTTPException(status_code=503, detail="MongoDB is required for M365 Device Code authorization.")
+    doc = mongo.db.mailboxes.find_one({"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Mailbox not found in MongoDB.")
+    is_admin = current_user.get("role") == "admin"
+    op_id = current_user["id"]
+    owner_u = (current_user.get("username") or "").strip().lower()
+    req_tenant = current_user.get("tenant_id") or op_id
+    ex_owner = (doc.get("owner_username") or "").strip().lower()
+    ex_op = (doc.get("operator_id") or "").strip()
+    ex_tenant = (doc.get("tenant_id") or ex_op).strip()
+    if not (is_admin or ex_op == op_id or ex_owner == owner_u or ex_tenant == req_tenant):
+        raise HTTPException(status_code=403, detail="Forbidden: You can only authorize your own mailboxes.")
+
+    body_d = payload if isinstance(payload, dict) else {}
+    res = start_m365_device_code(
+        doc,
+        tenant_id=str(body_d.get("oauth_tenant_id") or "").strip(),
+        client_id=str(body_d.get("oauth_client_id") or "").strip(),
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("detail") or "Failed to initiate Microsoft Device Code flow.")
+
+    flow_id = str(uuid.uuid4())
+    mongo.db["m365_oauth_states"].update_one(
+        {"flow_id": flow_id},
+        {"$set": {
+            "flow_id": flow_id,
+            "mailbox_id": doc.get("id") or doc.get("mailbox_id") or mailbox_id,
+            "device_code": res["device_code"],
+            "user_code": res["user_code"],
+            "verification_uri": res["verification_uri"],
+            "oauth_tenant_id": res["tenant_id"],
+            "oauth_client_id": res["client_id"],
+            "oauth_client_secret": (doc.get("oauth_client_secret") or "").strip(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }},
+        upsert=True,
+    )
+    return {
+        "success": True,
+        "flow_id": flow_id,
+        "user_code": res["user_code"],
+        "verification_uri": res["verification_uri"],
+        "expires_in": res["expires_in"],
+        "interval": res["interval"],
+        "tenant_id": res["tenant_id"],
+        "message": res["message"],
+    }
+
+
+@router.post("/mailboxes/m365/device-code/poll/{mailbox_id}")
+def poll_m365_device_login(mailbox_id: str, payload: Optional[Dict[str, Any]] = None, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Polls Microsoft Device Code flow and persists Graph OAuth tokens to MongoDB upon user completion."""
+    from core.outreach.m365_graph import poll_m365_device_code
+    from database.mongo_engine import get_mongo_engine
+    mongo = get_mongo_engine()
+    if mongo is None or mongo.db is None:
+        raise HTTPException(status_code=503, detail="MongoDB is required for M365 Device Code polling.")
+    doc = mongo.db.mailboxes.find_one({"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Mailbox not found in MongoDB.")
+    is_admin = current_user.get("role") == "admin"
+    op_id = current_user["id"]
+    owner_u = (current_user.get("username") or "").strip().lower()
+    req_tenant = current_user.get("tenant_id") or op_id
+    ex_owner = (doc.get("owner_username") or "").strip().lower()
+    ex_op = (doc.get("operator_id") or "").strip()
+    ex_tenant = (doc.get("tenant_id") or ex_op).strip()
+    if not (is_admin or ex_op == op_id or ex_owner == owner_u or ex_tenant == req_tenant):
+        raise HTTPException(status_code=403, detail="Forbidden: You can only authorize your own mailboxes.")
+
+    body_d = payload if isinstance(payload, dict) else {}
+    flow_id = str(body_d.get("flow_id") or "").strip()
+    st_q: Dict[str, Any] = {"flow_id": flow_id} if flow_id else {"mailbox_id": doc.get("id") or mailbox_id, "device_code": {"$exists": True}}
+    st_doc = mongo.db["m365_oauth_states"].find_one(st_q)
+    if not st_doc or not st_doc.get("device_code"):
+        raise HTTPException(status_code=404, detail="No active Device Code session found. Start a new login code.")
+
+    poll_res = poll_m365_device_code(
+        device_code=st_doc["device_code"],
+        mb=doc,
+        tenant_id=st_doc.get("oauth_tenant_id") or "",
+        client_id=st_doc.get("oauth_client_id") or "",
+        client_secret=st_doc.get("oauth_client_secret") or "",
+    )
+    if poll_res.get("ok"):
+        mb_target = st_doc.get("mailbox_id") or doc.get("id") or mailbox_id
+        mongo.db["m365_oauth_states"].delete_many({"$or": [{"flow_id": st_doc.get("flow_id")}, {"mailbox_id": mb_target}]})
+        _persist_m365_connected_tokens(mongo, mb_target, poll_res)
+        return {
+            "success": True,
+            "status": "CONNECTED",
+            "detail": f"Microsoft 365 ({doc.get('email_address')}) authorized via HTTPS Port 443!",
+        }
+
+    st_name = poll_res.get("status", "ERROR")
+    if st_name in ("EXPIRED", "DENIED", "ERROR"):
+        mongo.db["m365_oauth_states"].delete_many({"flow_id": st_doc.get("flow_id")})
+    return {
+        "success": False,
+        "status": st_name,
+        "detail": poll_res.get("detail") or "Waiting for authorization...",
+    }
 
 
 # -------------------------------------------------------------

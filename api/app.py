@@ -132,7 +132,8 @@ async def lifespan(app: FastAPI):
         db = get_db_engine()
         um = get_user_manager()
         purged = db.purge_public_domain_suppressions()
-        print(f"  Database Engine : OPERATIONAL ({db.db_path.name})")
+        db_label = getattr(db.db_path, "name", None) or str(db.db_path)
+        print(f"  Database Engine : OPERATIONAL ({db_label})")
         if any(purged.values()):
             print(f"  Suppression Fix : Purged public domain wildcard entries ({purged})")
         if um.has_admin():

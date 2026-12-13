@@ -87,6 +87,31 @@ def classify_entra_error(raw_err: str) -> Tuple[str, str]:
     return ("M365_ERROR", raw_err or "Microsoft 365 HTTPS request failed.")
 
 
+M365_CONSUMER_DOMAINS = {"outlook.com", "hotmail.com", "live.com", "msn.com"}
+
+
+def resolve_m365_tenant(mb: Optional[Dict[str, Any]] = None, email_address: str = "") -> str:
+    """
+    Resolves Microsoft Identity tenant endpoint:
+      - Uses explicit per-mailbox or env tenant_id when set.
+      - Uses 'consumers' for @outlook.com / @hotmail.com / @live.com / @msn.com.
+      - Uses 'common' otherwise (works for both organizational and personal Microsoft accounts).
+    """
+    mb_d = mb if isinstance(mb, dict) else {}
+    explicit = (
+        (mb_d.get("oauth_tenant_id") or "")
+        or (mb_d.get("m365_tenant_id") or "")
+        or os.getenv("M365_TENANT_ID", "")
+    ).strip()
+    if explicit:
+        return explicit
+    em = (email_address or mb_d.get("email_address") or mb_d.get("smtp_username") or "").strip().lower()
+    dom = em.split("@")[-1] if "@" in em else ""
+    if dom in M365_CONSUMER_DOMAINS:
+        return "consumers"
+    return "common"
+
+
 def acquire_m365_token(mb: Dict[str, Any], client: Optional[httpx.Client] = None) -> Dict[str, Any]:
     """
     Acquires a valid Microsoft Graph Bearer access_token purely over HTTPS (Port 443).
@@ -102,12 +127,7 @@ def acquire_m365_token(mb: Dict[str, Any], client: Optional[httpx.Client] = None
     cached_tok = (mb.get("oauth_access_token") or "").strip()
     refresh_tok = (mb.get("oauth_refresh_token") or "").strip()
     expires_dt = _parse_iso_expiry(mb.get("oauth_expires_at"))
-    tenant_id = (
-        mb.get("oauth_tenant_id")
-        or mb.get("m365_tenant_id")
-        or os.getenv("M365_TENANT_ID", "").strip()
-        or "organizations"
-    )
+    tenant_id = resolve_m365_tenant(mb, email_addr)
     client_id = (
         mb.get("oauth_client_id")
         or mb.get("m365_client_id")
@@ -666,12 +686,12 @@ def build_m365_oauth_authorize_url(
     redirect_uri: str,
     state: str,
     login_hint: str = "",
-    tenant_id: str = "organizations",
+    tenant_id: str = "",
     client_id: str = "",
 ) -> str:
     """Builds the Microsoft Identity v2.0 interactive OAuth2 authorize URL (HTTPS 443)."""
     eff_client = (client_id or "").strip() or M365_PUBLIC_CLIENT_ID
-    eff_tenant = (tenant_id or "").strip() or "organizations"
+    eff_tenant = (tenant_id or "").strip() or resolve_m365_tenant(None, login_hint)
     q = {
         "client_id": eff_client,
         "response_type": "code",
@@ -689,14 +709,14 @@ def build_m365_oauth_authorize_url(
 def exchange_m365_oauth_code(
     code: str,
     redirect_uri: str,
-    tenant_id: str = "organizations",
+    tenant_id: str = "",
     client_id: str = "",
     client_secret: str = "",
 ) -> Dict[str, Any]:
     """Exchanges an interactive Microsoft Identity OAuth2 authorization code for access + refresh tokens."""
     eff_client = (client_id or "").strip() or M365_PUBLIC_CLIENT_ID
     eff_secret = (client_secret or "").strip() or os.getenv("M365_CLIENT_SECRET", "").strip()
-    eff_tenant = (tenant_id or "").strip() or os.getenv("M365_TENANT_ID", "").strip() or "organizations"
+    eff_tenant = (tenant_id or "").strip() or os.getenv("M365_TENANT_ID", "").strip() or "common"
     data: Dict[str, str] = {
         "client_id": eff_client,
         "grant_type": "authorization_code",
@@ -724,3 +744,106 @@ def exchange_m365_oauth_code(
     except Exception as exc:
         cat, msg = classify_entra_error(f"{type(exc).__name__}: {str(exc)}")
         return {"ok": False, "error_category": cat, "detail": msg}
+
+
+def start_m365_device_code(mb: Dict[str, Any], tenant_id: str = "", client_id: str = "") -> Dict[str, Any]:
+    """
+    Starts Microsoft OAuth 2.0 Device Code authorization over HTTPS Port 443.
+    Does not require a custom Redirect URI registration for the host domain.
+    """
+    email_addr = (mb.get("email_address") or "").strip().lower()
+    eff_tenant = (tenant_id or "").strip() or resolve_m365_tenant(mb, email_addr)
+    eff_client = (
+        (client_id or "").strip()
+        or (mb.get("oauth_client_id") or "").strip()
+        or (mb.get("m365_client_id") or "").strip()
+        or os.getenv("M365_CLIENT_ID", "").strip()
+        or M365_PUBLIC_CLIENT_ID
+    )
+    try:
+        with httpx.Client(timeout=15.0, follow_redirects=True) as hcl:
+            resp = hcl.post(
+                f"{M365_LOGIN_BASE}/{urllib.parse.quote(eff_tenant)}/oauth2/v2.0/devicecode",
+                data={"client_id": eff_client, "scope": M365_GRAPH_SCOPE},
+            )
+            payload = resp.json() if "json" in resp.headers.get("content-type", "") else {}
+            if resp.status_code == 200 and payload.get("device_code") and payload.get("user_code"):
+                return {
+                    "ok": True,
+                    "device_code": payload["device_code"],
+                    "user_code": payload["user_code"],
+                    "verification_uri": payload.get("verification_uri") or "https://microsoft.com/devicelogin",
+                    "expires_in": int(payload.get("expires_in") or 900),
+                    "interval": int(payload.get("interval") or 5),
+                    "message": payload.get("message") or "",
+                    "tenant_id": eff_tenant,
+                    "client_id": eff_client,
+                }
+            err_txt = payload.get("error_description") or resp.text[:400]
+            cat, msg = classify_entra_error(err_txt)
+            return {"ok": False, "error_category": cat, "detail": msg}
+    except Exception as exc:
+        cat, msg = classify_entra_error(f"{type(exc).__name__}: {str(exc)}")
+        return {"ok": False, "error_category": cat, "detail": msg}
+
+
+def poll_m365_device_code(
+    device_code: str,
+    mb: Optional[Dict[str, Any]] = None,
+    tenant_id: str = "",
+    client_id: str = "",
+    client_secret: str = "",
+) -> Dict[str, Any]:
+    """Polls Microsoft Identity v2.0 token endpoint once for a Device Code flow."""
+    mb_d = mb if isinstance(mb, dict) else {}
+    eff_tenant = (tenant_id or "").strip() or resolve_m365_tenant(mb_d, mb_d.get("email_address") or "")
+    eff_client = (
+        (client_id or "").strip()
+        or (mb_d.get("oauth_client_id") or "").strip()
+        or os.getenv("M365_CLIENT_ID", "").strip()
+        or M365_PUBLIC_CLIENT_ID
+    )
+    eff_secret = (
+        (client_secret or "").strip()
+        or (mb_d.get("oauth_client_secret") or "").strip()
+        or os.getenv("M365_CLIENT_SECRET", "").strip()
+    )
+    data: Dict[str, str] = {
+        "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+        "client_id": eff_client,
+        "device_code": device_code,
+    }
+    if eff_secret:
+        data["client_secret"] = eff_secret
+    try:
+        with httpx.Client(timeout=15.0, follow_redirects=True) as hcl:
+            resp = hcl.post(f"{M365_LOGIN_BASE}/{urllib.parse.quote(eff_tenant)}/oauth2/v2.0/token", data=data)
+            payload = resp.json() if "json" in resp.headers.get("content-type", "") else {}
+            if resp.status_code == 200 and payload.get("access_token"):
+                now = datetime.now(timezone.utc)
+                return {
+                    "ok": True,
+                    "status": "CONNECTED",
+                    "oauth_access_token": payload["access_token"],
+                    "oauth_refresh_token": payload.get("refresh_token", ""),
+                    "oauth_expires_at": (now + timedelta(seconds=int(payload.get("expires_in", 3600)))).isoformat(),
+                    "oauth_tenant_id": eff_tenant,
+                    "oauth_client_id": eff_client,
+                    "m365_auth_mode": "GRAPH_OAUTH",
+                }
+            err_code = str(payload.get("error") or "").strip().lower()
+            if err_code in ("authorization_pending", "slow_down"):
+                return {
+                    "ok": False,
+                    "status": "PENDING",
+                    "detail": "Waiting for Microsoft sign-in confirmation...",
+                }
+            if err_code == "expired_token":
+                return {"ok": False, "status": "EXPIRED", "detail": "Device code expired. Generate a new code and try again."}
+            if err_code in ("authorization_declined", "access_denied"):
+                return {"ok": False, "status": "DENIED", "detail": "Microsoft authorization was cancelled or denied."}
+            cat, msg = classify_entra_error(payload.get("error_description") or resp.text[:400])
+            return {"ok": False, "status": "ERROR", "error_category": cat, "detail": msg}
+    except Exception as exc:
+        cat, msg = classify_entra_error(f"{type(exc).__name__}: {str(exc)}")
+        return {"ok": False, "status": "ERROR", "error_category": cat, "detail": msg}

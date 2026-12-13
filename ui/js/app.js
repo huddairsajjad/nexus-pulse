@@ -870,6 +870,9 @@ function NexusPulseApp() {
   const [newMbImapPassword, setNewMbImapPassword] = useState("");
   const [newMbDailyLimit, setNewMbDailyLimit] = useState("45");
   const [newMbWebhookUrl, setNewMbWebhookUrl] = useState("");
+  const [newMbOAuthClientId, setNewMbOAuthClientId] = useState("");
+  const [newMbOAuthTenantId, setNewMbOAuthTenantId] = useState("");
+  const [newMbOAuthClientSecret, setNewMbOAuthClientSecret] = useState("");
   const [showNewMbAdvanced, setShowNewMbAdvanced] = useState(false);
 
   const [selectedMailboxForEdit, setSelectedMailboxForEdit] = useState(null);
@@ -887,8 +890,17 @@ function NexusPulseApp() {
   const [editMbImapPassword, setEditMbImapPassword] = useState("");
   const [editMbDailyLimit, setEditMbDailyLimit] = useState("45");
   const [editMbWebhookUrl, setEditMbWebhookUrl] = useState("");
+  const [editMbOAuthClientId, setEditMbOAuthClientId] = useState("");
+  const [editMbOAuthTenantId, setEditMbOAuthTenantId] = useState("");
+  const [editMbOAuthClientSecret, setEditMbOAuthClientSecret] = useState("");
   const [showEditMbAdvanced, setShowEditMbAdvanced] = useState(false);
   const [testingMailboxId, setTestingMailboxId] = useState(null);
+  const [m365AuthMb, setM365AuthMb] = useState(null);
+  const [m365DeviceFlow, setM365DeviceFlow] = useState(null);
+  const [m365StandardAuthUrl, setM365StandardAuthUrl] = useState("");
+  const [m365AuthStatus, setM365AuthStatus] = useState("");
+  const [m365AuthPolling, setM365AuthPolling] = useState(false);
+  const [copiedM365Code, setCopiedM365Code] = useState(false);
   const [isBypassDispatching, setIsBypassDispatching] = useState(false);
 
   // ---------------------------------------------------------------------------
@@ -2501,7 +2513,12 @@ function doPost(e) {
           imap_username: newMbImapUsername || newMbUsername || newMbEmail,
           imap_password: newMbImapPassword || newMbPassword,
           daily_limit: parseInt(newMbDailyLimit, 10) || 45,
-          webhook_url: newMbProvider === "gmail" ? (newMbWebhookUrl || "").trim() : ""
+          webhook_url: newMbProvider === "gmail" ? (newMbWebhookUrl || "").trim() : "",
+          ...(newMbProvider === "microsoft365" ? {
+            oauth_client_id: (newMbOAuthClientId || "").trim(),
+            oauth_tenant_id: (newMbOAuthTenantId || "").trim(),
+            oauth_client_secret: (newMbOAuthClientSecret || "").trim(),
+          } : {})
         })
       });
       const data = await resp.json();
@@ -2524,6 +2541,9 @@ function doPost(e) {
         setNewMbImapPassword("");
         setNewMbDailyLimit("45");
         setNewMbWebhookUrl("");
+        setNewMbOAuthClientId("");
+        setNewMbOAuthTenantId("");
+        setNewMbOAuthClientSecret("");
         setShowNewMbAdvanced(false);
         setAlertBanner({ type: "success", message: `Mailbox '${data.email_address}' (${data.provider || newMbProvider}) enrolled into rotator!` });
         fetchData();
@@ -2552,6 +2572,9 @@ function doPost(e) {
     setEditMbImapPassword("");
     setEditMbDailyLimit(String(mb.daily_limit || 45));
     setEditMbWebhookUrl(normProv === "gmail" ? (mb.webhook_url || "") : "");
+    setEditMbOAuthClientId(mb.oauth_client_id || "");
+    setEditMbOAuthTenantId(mb.oauth_tenant_id || "");
+    setEditMbOAuthClientSecret("");
     setShowEditMbAdvanced(false);
   };
 
@@ -2581,7 +2604,12 @@ function doPost(e) {
           imap_username: editMbImapUsername || undefined,
           imap_password: (cleanImapPwd && cleanImapPwd !== "[REDACTED]") ? cleanImapPwd : undefined,
           daily_limit: parseInt(editMbDailyLimit, 10) || 45,
-          webhook_url: editMbProvider === "gmail" ? (editMbWebhookUrl !== undefined ? editMbWebhookUrl : undefined) : ""
+          webhook_url: editMbProvider === "gmail" ? (editMbWebhookUrl !== undefined ? editMbWebhookUrl : undefined) : "",
+          ...(editMbProvider === "microsoft365" ? {
+            oauth_client_id: (editMbOAuthClientId || "").trim(),
+            oauth_tenant_id: (editMbOAuthTenantId || "").trim(),
+            oauth_client_secret: (editMbOAuthClientSecret || "").trim() || undefined,
+          } : {})
         })
       });
       const data = await resp.json();
@@ -2643,28 +2671,106 @@ function doPost(e) {
     }
   };
 
+  const pollM365DeviceCodeOnce = async (mbObj, flowObj) => {
+    const targetMb = mbObj || m365AuthMb;
+    const targetFlow = flowObj || m365DeviceFlow;
+    if (!targetMb || !targetFlow?.flow_id) return false;
+    setM365AuthPolling(true);
+    try {
+      const resp = await fetch(`${API_BASE}/api/mailboxes/m365/device-code/poll/${targetMb.id}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({ flow_id: targetFlow.flow_id })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.success && data.status === "CONNECTED") {
+        setM365AuthStatus(data.detail || `Microsoft 365 (${targetMb.email_address}) authorized over HTTPS 443!`);
+        setM365AuthMb(null);
+        setM365DeviceFlow(null);
+        setAlertBanner({ type: "success", message: `Microsoft 365 mailbox '${targetMb.email_address}' connected via HTTPS Port 443 Graph API!` });
+        await fetchData();
+        return true;
+      }
+      if (data.status && data.status !== "PENDING") {
+        setM365AuthStatus(data.detail || `Status: ${data.status}`);
+      } else if (data.detail) {
+        setM365AuthStatus(data.detail);
+      }
+    } catch (e) {
+      setM365AuthStatus("Waiting for Microsoft sign-in confirmation...");
+    } finally {
+      setM365AuthPolling(false);
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    if (!m365AuthMb || !m365DeviceFlow?.flow_id) return;
+    const timer = setInterval(() => {
+      pollM365DeviceCodeOnce(m365AuthMb, m365DeviceFlow);
+    }, Math.max(3000, Number(m365DeviceFlow.interval || 5) * 1000));
+    return () => clearInterval(timer);
+  }, [m365AuthMb?.id, m365DeviceFlow?.flow_id]);
+
+  const handleStartM365DeviceCode = async (mb) => {
+    setM365AuthStatus("Requesting one-time Microsoft authorization code...");
+    setM365DeviceFlow(null);
+    setCopiedM365Code(false);
+    try {
+      const resp = await fetch(`${API_BASE}/api/mailboxes/m365/device-code/start/${mb.id}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({})
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.success && data.user_code) {
+        setM365DeviceFlow(data);
+        setM365AuthStatus(`Enter code ${data.user_code} on microsoft.com/devicelogin and sign in with ${mb.email_address}.`);
+      } else {
+        setM365AuthStatus(data.detail || "Could not start Device Code flow.");
+      }
+    } catch (e) {
+      setM365AuthStatus("Network error requesting Microsoft Device Code.");
+    }
+  };
+
   const handleConnectM365OAuth = async (mb) => {
+    setM365AuthMb(mb);
+    setM365StandardAuthUrl("");
+    setSelectedMailboxForEdit(null);
+    await handleStartM365DeviceCode(mb);
     try {
       const resp = await fetch(`${API_BASE}/api/mailboxes/m365/oauth/start/${mb.id}`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {}
       });
       const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || !data.authorize_url) {
-        setAlertBanner({ type: "danger", message: data.detail || "Could not start Microsoft 365 OAuth flow." });
-        return;
+      if (resp.ok && data.authorize_url) {
+        setM365StandardAuthUrl(data.authorize_url);
       }
-      const onMsg = (ev) => {
-        if (ev?.data?.type === "m365_oauth_connected") {
-          window.removeEventListener("message", onMsg);
-          setAlertBanner({ type: "success", message: `Microsoft 365 mailbox '${mb.email_address}' authorized over HTTPS Port 443!` });
-          fetchData();
-        }
-      };
-      window.addEventListener("message", onMsg);
-      window.open(data.authorize_url, "m365_oauth", "width=540,height=680");
     } catch (err) {
-      setAlertBanner({ type: "danger", message: "Network error starting Microsoft 365 OAuth." });
+      // Optional standard redirect URL fetch
     }
+  };
+
+  const handleOpenStandardM365Window = (mb) => {
+    if (!m365StandardAuthUrl) return;
+    const onMsg = (ev) => {
+      if (ev?.data?.type === "m365_oauth_connected") {
+        window.removeEventListener("message", onMsg);
+        setM365AuthMb(null);
+        setM365DeviceFlow(null);
+        setAlertBanner({ type: "success", message: `Microsoft 365 mailbox '${mb.email_address}' authorized over HTTPS Port 443!` });
+        fetchData();
+      }
+    };
+    window.addEventListener("message", onMsg);
+    window.open(m365StandardAuthUrl, "m365_oauth", "width=540,height=680");
   };
 
   const handleDeleteMailbox = async (mb) => {
@@ -7684,9 +7790,36 @@ function doPost(e) {
                 )}
 
                 {newMbProvider === "microsoft365" && (
-                  <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-1">
-                    <div className="text-theme-primary font-semibold">🌐 Microsoft 365 HTTPS (Port 443 — Graph API & EWS)</div>
-                    <div>Dispatches outreach and syncs inbox replies strictly over HTTPS Port 443 (bypasses blocked SMTP port 587 with zero webhooks required). If MFA is enabled, use <strong>🔐 Connect OAuth</strong> after saving.</div>
+                  <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-theme-primary font-semibold">🌐 Microsoft 365 HTTPS (Port 443 — Graph API & EWS)</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowNewMbAdvanced(v => !v)}
+                        className="text-theme-accent hover:underline shrink-0"
+                      >
+                        {showNewMbAdvanced ? "Hide Azure App" : "Optional Azure App"}
+                      </button>
+                    </div>
+                    <div>Dispatches outreach and syncs inbox replies strictly over HTTPS Port 443 (zero webhooks or SMTP 587). Use <strong>🔐 Connect OAuth</strong> (Device Code or Browser Sign-In) after saving for @outlook.com / MFA accounts.</div>
+                    {showNewMbAdvanced && (
+                      <div className="grid grid-cols-1 gap-2 pt-1.5 border-t border-[var(--border-subtle)]">
+                        <div>
+                          <label className="np-label">Azure Tenant ID <span className="text-theme-muted font-normal">(Blank = auto common/consumers)</span></label>
+                          <input type="text" value={newMbOAuthTenantId} onChange={(e) => setNewMbOAuthTenantId(e.target.value)} placeholder="common, consumers, or Directory (tenant) ID" className="np-input font-mono text-xs" />
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="np-label">Azure Client ID <span className="text-theme-muted font-normal">(Optional)</span></label>
+                            <input type="text" value={newMbOAuthClientId} onChange={(e) => setNewMbOAuthClientId(e.target.value)} placeholder="Application (client) ID" className="np-input font-mono text-xs" />
+                          </div>
+                          <div>
+                            <label className="np-label">Client Secret <span className="text-theme-muted font-normal">(Optional)</span></label>
+                            <input type="password" value={newMbOAuthClientSecret} onChange={(e) => setNewMbOAuthClientSecret(e.target.value)} placeholder="Optional secret" className="np-input font-mono text-xs" />
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -7868,8 +8001,35 @@ function doPost(e) {
 
                 {editMbProvider === "microsoft365" ? (
                   <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-2">
-                    <div className="text-theme-primary font-semibold">🌐 Microsoft 365 HTTPS Transport (Port 443 — Graph API & EWS)</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-theme-primary font-semibold">🌐 Microsoft 365 HTTPS Transport (Port 443 — Graph API & EWS)</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowEditMbAdvanced(v => !v)}
+                        className="text-theme-accent hover:underline shrink-0"
+                      >
+                        {showEditMbAdvanced ? "Hide Azure App" : "Optional Azure App"}
+                      </button>
+                    </div>
                     <div>Sends and syncs replies directly over Port 443 HTTPS without webhooks or blocked SMTP 587.</div>
+                    {showEditMbAdvanced && (
+                      <div className="grid grid-cols-1 gap-2 pt-1.5 border-t border-[var(--border-subtle)]">
+                        <div>
+                          <label className="np-label">Azure Tenant ID <span className="text-theme-muted font-normal">(Blank = auto common/consumers)</span></label>
+                          <input type="text" value={editMbOAuthTenantId} onChange={(e) => setEditMbOAuthTenantId(e.target.value)} placeholder="common, consumers, or Directory (tenant) ID" className="np-input font-mono text-xs" />
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="np-label">Azure Client ID <span className="text-theme-muted font-normal">(Optional)</span></label>
+                            <input type="text" value={editMbOAuthClientId} onChange={(e) => setEditMbOAuthClientId(e.target.value)} placeholder="Application (client) ID" className="np-input font-mono text-xs" />
+                          </div>
+                          <div>
+                            <label className="np-label">Client Secret <span className="text-theme-muted font-normal">(Optional)</span></label>
+                            <input type="password" value={editMbOAuthClientSecret} onChange={(e) => setEditMbOAuthClientSecret(e.target.value)} placeholder={selectedMailboxForEdit?.has_oauth_client_secret ? "Saved — blank to keep" : "Optional secret"} className="np-input font-mono text-xs" />
+                          </div>
+                        </div>
+                      </div>
+                    )}
                     {selectedMailboxForEdit?.id && (
                       <button
                         type="button"
@@ -8310,6 +8470,121 @@ function doPost(e) {
           </div>
         </div>
       )}
+      {/* MODAL: MICROSOFT 365 HTTPS 443 OAUTH / DEVICE CODE LOGIN */}
+      {m365AuthMb && (
+        <div className="np-modal-backdrop">
+          <div className="np-modal max-w-lg">
+            <div className="np-modal-header">
+              <div>
+                <h3 className="font-bold text-sm text-theme-primary flex items-center gap-2">
+                  <span>🔐 Connect Microsoft 365 (HTTPS Port 443)</span>
+                </h3>
+                <p className="text-xs font-mono text-theme-accent mt-0.5">{m365AuthMb.email_address}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => { setM365AuthMb(null); setM365DeviceFlow(null); }}
+                className="text-theme-secondary hover:text-theme-primary font-bold text-lg"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="np-modal-body space-y-4">
+              <div className="bg-elevated p-3.5 rounded border-theme space-y-3">
+                <div className="text-xs font-semibold text-theme-primary">
+                  Option 1: Microsoft Device Code Login (Recommended — No Azure Redirect Setup Needed)
+                </div>
+                {m365DeviceFlow?.user_code ? (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2 bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded px-3 py-2.5">
+                      <div>
+                        <div className="text-[10px] font-mono text-theme-muted uppercase">One-Time Sign-In Code</div>
+                        <div className="text-xl font-bold font-mono tracking-widest text-theme-accent">{m365DeviceFlow.user_code}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (navigator.clipboard) navigator.clipboard.writeText(m365DeviceFlow.user_code);
+                          setCopiedM365Code(true);
+                          setTimeout(() => setCopiedM365Code(false), 2000);
+                        }}
+                        className="btn btn-secondary btn-xs"
+                      >
+                        {copiedM365Code ? "✓ Copied!" : "📋 Copy Code"}
+                      </button>
+                    </div>
+                    <ol className="list-decimal list-inside text-[11px] font-mono text-theme-secondary space-y-1.5">
+                      <li>Open <a href={m365DeviceFlow.verification_uri || "https://microsoft.com/devicelogin"} target="_blank" rel="noopener noreferrer" className="text-theme-accent underline font-semibold">{m365DeviceFlow.verification_uri || "https://microsoft.com/devicelogin"}</a> in a browser tab.</li>
+                      <li>Paste the code above (<strong className="text-theme-primary">{m365DeviceFlow.user_code}</strong>) and sign in with <strong className="text-theme-primary">{m365AuthMb.email_address}</strong> + password/MFA.</li>
+                      <li>Nexus-Pulse will automatically detect completion over HTTPS 443 (or click Check Now below).</li>
+                    </ol>
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <a
+                        href={m365DeviceFlow.verification_uri || "https://microsoft.com/devicelogin"}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn btn-primary btn-xs"
+                      >
+                        🌐 Open Microsoft Device Login
+                      </a>
+                      <button
+                        type="button"
+                        disabled={m365AuthPolling}
+                        onClick={() => pollM365DeviceCodeOnce(m365AuthMb, m365DeviceFlow)}
+                        className="btn btn-secondary btn-xs"
+                      >
+                        {m365AuthPolling ? "Checking..." : "🔄 Check / Complete Sign-In"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleStartM365DeviceCode(m365AuthMb)}
+                        className="btn btn-ghost btn-xs"
+                      >
+                        New Code
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-xs font-mono text-theme-secondary">{m365AuthStatus || "Loading Device Code..."}</div>
+                )}
+                {m365AuthStatus && (
+                  <div className="text-[11px] font-mono text-theme-accent bg-[var(--bg-primary)] px-2.5 py-1.5 rounded border border-[var(--border-subtle)]">
+                    {m365AuthStatus}
+                  </div>
+                )}
+              </div>
+
+              {m365StandardAuthUrl && (
+                <div className="bg-elevated p-3 rounded border-theme space-y-2">
+                  <div className="text-[11px] font-semibold text-theme-primary">
+                    Option 2: Direct Azure App OAuth Redirect (Custom Client ID)
+                  </div>
+                  <p className="text-[10px] font-mono text-theme-muted">
+                    If you entered your own Azure Application Client ID with Redirect URI ending in <code className="text-theme-secondary">/api/mailboxes/m365/oauth/callback</code>:
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenStandardM365Window(m365AuthMb)}
+                    className="btn btn-secondary btn-xs"
+                  >
+                    🔑 Open Standard OAuth Popup
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="np-modal-footer flex justify-end">
+              <button
+                type="button"
+                onClick={() => { setM365AuthMb(null); setM365DeviceFlow(null); }}
+                className="btn btn-ghost btn-sm"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* MODAL: SETUP GUIDE & WEBHOOK SCRIPT */}
       {isSetupGuideOpen && (
         <div className="np-modal-backdrop">
@@ -8382,7 +8657,7 @@ function doPost(e) {
                   </div>
                   <ol className="list-decimal list-inside space-y-1.5 font-mono text-[11px]">
                     <li><strong>Microsoft 365:</strong> Select <strong>Microsoft 365</strong>, enter your email & password, and save. Nexus-Pulse sends emails and fetches replies over HTTPS Port 443 (Graph API / EWS) so blocked SMTP port 587 and Make/Apps Script webhooks are never needed.</li>
-                    <li>If your Microsoft 365 organization enforces MFA or blocks password sign-in, click <strong>🔐 Connect OAuth</strong> on the mailbox card to grant Graph Mail.Send & Mail.Read access in one click.</li>
+                    <li>If your Microsoft account uses <strong>@outlook.com / @hotmail.com</strong> or enforces MFA, click <strong>🔐 Connect OAuth</strong> on the mailbox card and complete the quick <strong>Microsoft Device Code Login</strong> (<code className="text-theme-primary">https://microsoft.com/devicelogin</code>) — zero Azure redirect URI setup required (or optionally enter your own Azure Client ID & Tenant ID under <em>Optional Azure App</em>).</li>
                     <li><strong>Custom SMTP / Business Domain:</strong> Select <strong>Custom SMTP</strong> and enter only your Email + Password (optional custom host in Advanced). Nexus-Pulse automatically tests common ports (465 SSL, 587, 2525, 25 & IMAP 993, 143) and clearly reports if outbound mail ports are blocked vs. wrong credentials.</li>
                   </ol>
                 </div>

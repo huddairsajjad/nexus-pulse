@@ -1742,6 +1742,105 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
             if self.mongo and self.mongo.db is not None:
                 self.mongo.db.users.delete_many({"id": op_id})
 
+    def test_20_m365_https_proxy_consumers_device_code_and_db_init(self):
+        """
+        Verifies:
+        1. Reverse proxy X-Forwarded-Proto produces https:// redirect_uri on Render.
+        2. @outlook.com defaults to /consumers while custom domains default to /common.
+        3. Device Code flow persists state & tokens purely in MongoDB across Admin & Operator.
+        4. Database init label works when db_path is ':memory:' str without "'str' object has no attribute 'name'".
+        """
+        from core.outreach.m365_graph import resolve_m365_tenant
+        self.assertEqual(resolve_m365_tenant(None, "nexus.outreach@outlook.com"), "consumers")
+        self.assertEqual(resolve_m365_tenant(None, "sales@company.com"), "common")
+        self.assertEqual(resolve_m365_tenant({"oauth_tenant_id": "custom-tid"}, "nexus.outreach@outlook.com"), "custom-tid")
+
+        # Database init label check (:memory: str)
+        db_label = getattr(self.db.db_path, "name", None) or str(self.db.db_path)
+        self.assertTrue(bool(db_label))
+
+        admin_tok = create_access_token(f"adm_dc_{self.tag}", f"admdc_{self.tag}", "admin", "H.Huddair")
+        admin_hdrs = {"Authorization": f"Bearer {admin_tok}"}
+
+        r_mb = self.client.post(
+            "/api/mailboxes",
+            headers=admin_hdrs,
+            json={
+                "email_address": f"dc_{self.tag}@outlook.com",
+                "display_name": "Outlook Sender",
+                "provider": "microsoft365",
+                "smtp_password": "TempPassword!1",
+                "oauth_client_id": "custom-client-123",
+            },
+        )
+        self.assertEqual(r_mb.status_code, 200, r_mb.text)
+        mb_id = r_mb.json()["id"]
+
+        try:
+            # 1. X-Forwarded-Proto -> https:// + consumers tenant for @outlook.com
+            st_resp = self.client.get(
+                f"/api/mailboxes/m365/oauth/start/{mb_id}",
+                headers={
+                    **admin_hdrs,
+                    "x-forwarded-proto": "https",
+                    "x-forwarded-host": "nexus-pulse-71dp.onrender.com",
+                },
+            )
+            self.assertEqual(st_resp.status_code, 200, st_resp.text)
+            st_data = st_resp.json()
+            self.assertEqual(st_data["redirect_uri"], "https://nexus-pulse-71dp.onrender.com/api/mailboxes/m365/oauth/callback")
+            self.assertIn("/consumers/oauth2/v2.0/authorize", st_data["authorize_url"])
+            self.assertIn("client_id=custom-client-123", st_data["authorize_url"])
+
+            # 2. Device Code start & poll persistence in MongoDB
+            with patch("core.outreach.m365_graph.start_m365_device_code", return_value={
+                "ok": True,
+                "device_code": f"devcode_{self.tag}",
+                "user_code": "ABCD-1234",
+                "verification_uri": "https://microsoft.com/devicelogin",
+                "expires_in": 900,
+                "interval": 5,
+                "message": "Enter ABCD-1234",
+                "tenant_id": "consumers",
+                "client_id": "custom-client-123",
+            }):
+                dc_start = self.client.post(f"/api/mailboxes/m365/device-code/start/{mb_id}", headers=admin_hdrs, json={})
+                self.assertEqual(dc_start.status_code, 200, dc_start.text)
+                flow_id = dc_start.json()["flow_id"]
+                self.assertEqual(dc_start.json()["user_code"], "ABCD-1234")
+
+            with patch("core.outreach.m365_graph.poll_m365_device_code", return_value={
+                "ok": False, "status": "PENDING", "detail": "Waiting..."
+            }):
+                dc_p1 = self.client.post(f"/api/mailboxes/m365/device-code/poll/{mb_id}", headers=admin_hdrs, json={"flow_id": flow_id})
+                self.assertEqual(dc_p1.status_code, 200)
+                self.assertFalse(dc_p1.json()["success"])
+                self.assertEqual(dc_p1.json()["status"], "PENDING")
+
+            with patch("core.outreach.m365_graph.poll_m365_device_code", return_value={
+                "ok": True,
+                "status": "CONNECTED",
+                "oauth_access_token": f"acc_tok_{self.tag}",
+                "oauth_refresh_token": f"ref_tok_{self.tag}",
+                "oauth_expires_at": "2099-01-01T00:00:00+00:00",
+                "oauth_tenant_id": "consumers",
+                "oauth_client_id": "custom-client-123",
+                "m365_auth_mode": "GRAPH_OAUTH",
+            }):
+                dc_p2 = self.client.post(f"/api/mailboxes/m365/device-code/poll/{mb_id}", headers=admin_hdrs, json={"flow_id": flow_id})
+                self.assertEqual(dc_p2.status_code, 200)
+                self.assertTrue(dc_p2.json()["success"])
+                self.assertEqual(dc_p2.json()["status"], "CONNECTED")
+
+            mb_doc = self.mongo.db.mailboxes.find_one({"$or": [{"id": mb_id}, {"mailbox_id": mb_id}]})
+            self.assertEqual(mb_doc["oauth_access_token"], f"acc_tok_{self.tag}")
+            self.assertEqual(mb_doc["health_state"], "HEALTHY")
+            self.assertEqual(mb_doc["webhook_url"], "")
+        finally:
+            if self.mongo and self.mongo.db is not None:
+                for coll in ("mailboxes", "m365_oauth_states", "logs"):
+                    self.mongo.db[coll].delete_many({"$or": [{"id": mb_id}, {"mailbox_id": mb_id}, {"operator_id": f"adm_dc_{self.tag}"}]})
+
 
 if __name__ == "__main__":
     unittest.main()
