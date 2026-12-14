@@ -2030,6 +2030,13 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
                 "tenant_id": adm_id,
                 "workspace_mode": "google",
             })
+            with self.db.get_connection() as sconn:
+                sconn.execute(
+                    """INSERT INTO inbox_replies (id, lead_id, sender_email, company_name, subject, message_body, classification, is_hot_lead, status, operator_id, owner_username, tenant_id)
+                       VALUES (?, ?, ?, 'Orphan Co', 'Re: Hi', 'Yes', 'INTERESTED', 1, 'HOT_LEAD', ?, ?, ?)""",
+                    (orphan_rid, f"orph_lead_{self.tag}", f"orph_{self.tag}@gmail.com", adm_id, adm_user, adm_id),
+                )
+                sconn.commit()
             del_rep = self.client.delete(f"/api/outreach/replies/{orphan_rid}", headers=adm_hdrs)
             self.assertEqual(del_rep.status_code, 200)
             self.assertIsNone(self.mongo.db.inbox_replies.find_one({"id": orphan_rid}))

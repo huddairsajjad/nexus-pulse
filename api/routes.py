@@ -2898,7 +2898,10 @@ def delete_hot_lead_reply(reply_id: str, current_user: Dict[str, Any] = Depends(
             conn.execute("DELETE FROM inbox_replies WHERE id = ?", (reply_id,))
             lid_sq = (rd.get("lead_id") or "").strip()
             if lid_sq:
-                conn.execute("UPDATE outreach_queue SET status = 'SENT', is_hot_lead = 0 WHERE lead_id = ? AND status = 'HOT_LEAD'", (lid_sq,))
+                try:
+                    conn.execute("UPDATE outreach_queue SET status = 'SENT' WHERE lead_id = ? AND status = 'HOT_LEAD'", (lid_sq,))
+                except Exception:
+                    pass
             conn.commit()
 
     if not deleted_reply:
