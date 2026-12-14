@@ -310,7 +310,7 @@ class HumanApprovalGate:
             body = rendered["body"]
 
         eff_mode = (workspace_mode or "google").strip().lower() or "google"
-        eff_site = (website_url or (f"https://{domain}" if domain else "")).strip()
+        eff_site = (website_url or (f"https://{domain}" if (domain and not is_public_email_domain(domain)) else "")).strip()
         eff_phone = _decode_and_clean_phone(phone_number)
 
         # Automatically map lead to matching available mailbox for this user & mode
@@ -1120,9 +1120,8 @@ class HumanApprovalGate:
                 raw_subj = self.template_manager.resolve_spintax(row["subject"] or "", seed=queue_id)
                 raw_body = self.template_manager.resolve_spintax(row["message_body"] or "", seed=queue_id)
                 msg_body = strip_links_and_html(raw_body)
-                opt_out_footer = '\n\n---\nIf you prefer not to receive future emails, please reply "STOP" to opt out.'
-                if 'reply "stop"' not in msg_body.lower() and "reply 'stop'" not in msg_body.lower():
-                    msg_body = msg_body.rstrip() + opt_out_footer
+                if not re.search(r"reply\s+['\"]?stop['\"]?|prefer\s+(?:not|i\s+don'?t)|not\s+follow\s+up|opt[- ]?out|unsubscribe", msg_body, re.IGNORECASE):
+                    msg_body = msg_body.rstrip() + "\n\nLet me know if you'd prefer I not follow up."
 
                 clean_subject = self.template_manager.sanitize_content(raw_subj, msg_body)["subject"]
                 recip_actual = recip_clean
@@ -1131,6 +1130,7 @@ class HumanApprovalGate:
                     os.getenv("GMAIL_WEBHOOK_URL", "").strip()
                     or os.getenv("OUTBOUND_RELAY_WEBHOOK_URL", "").strip()
                 )
+                platform_relay_url = os.getenv("OUTBOUND_RELAY_WEBHOOK_URL", "").strip()
                 webhook_secret = os.getenv("GMAIL_WEBHOOK_SECRET", "NEXUS_PULSE_2026")
 
                 # Resolve optional Reply-To failover if primary mailbox's direct IMAP is blocked (e.g. M365 basic auth disabled)
@@ -1173,6 +1173,7 @@ class HumanApprovalGate:
                         "sender_name": disp or "H.Huddair",
                         "from_email": from_addr,
                         "reply_to": reply_addr or from_addr,
+                        "message_id": c_mid if "c_mid" in locals() else "",
                         "provider": prov_name,
                     }
                     try:
@@ -1214,7 +1215,8 @@ class HumanApprovalGate:
                     c_msg, c_mid = _build_mime(c_sender, c_disp, c_reply_to)
                     c_wh_err: Optional[str] = None
 
-                    # Microsoft 365: strictly HTTPS Port 443 (Graph API / EWS HTTPS), zero SMTP 587 / zero webhook
+                    # Microsoft 365: HTTPS Port 443 Graph/EWS first -> automatic Outlook SMTP (587) -> platform HTTPS relay
+                    m365_https_err: Optional[str] = None
                     if c_prov == "microsoft365":
                         from .m365_graph import send_m365_https_mail
                         m365_res = send_m365_https_mail(
@@ -1227,7 +1229,9 @@ class HumanApprovalGate:
                         )
                         if m365_res.get("ok"):
                             return True, m365_res.get("transport", "M365_GRAPH_443"), None, None, m365_res.get("message_id") or c_mid
-                        return False, m365_res.get("transport", "M365_GRAPH_443"), None, RuntimeError(m365_res.get("detail") or "Microsoft 365 HTTPS 443 send failed."), c_mid
+                        m365_https_err = m365_res.get("detail") or "Microsoft 365 HTTPS 443 send failed."
+                        if not (c_user and c_pwd) and not platform_relay_url:
+                            return False, m365_res.get("transport", "M365_GRAPH_443"), None, RuntimeError(m365_https_err), c_mid
 
                     # Google / Gmail ONLY: preserve existing Webhook Priority 1 & SMTP fallback intact
                     is_google_prov = c_prov in ("google", "")
@@ -1239,7 +1243,7 @@ class HumanApprovalGate:
                         c_wh_err = w_err
                         logger.warning(f"[WEBHOOK RELAY] {c_wh_err}. Falling back to SMTP...")
 
-                    # Priority 2: Bounded SMTP auto-port & security discovery across candidates
+                    # Priority 2: Bounded SMTP auto-port & security discovery across candidates (includes Outlook 587 fallback for M365)
                     last_ex: Optional[Exception] = None
                     last_host, last_port = c_host, c_port
                     if c_user and c_pwd:
@@ -1248,11 +1252,12 @@ class HumanApprovalGate:
                             c_sender, provider=c_prov, primary_host=c_host, primary_port=c_port, primary_security=c_sec
                         )
                         smtp_start = time.monotonic()
-                        max_cands = 10 if c_prov == "custom_smtp" else 6
-                        conn_timeout = 3.5 if c_prov == "custom_smtp" else 5.0
+                        eff_budget = min(smtp_budget_s, 6.0) if c_prov == "microsoft365" else smtp_budget_s
+                        max_cands = 6 if c_prov == "custom_smtp" else 4
+                        conn_timeout = 3.0 if c_prov in ("custom_smtp", "microsoft365") else 5.0
                         for cand_h, cand_p, cand_sec in smtp_cands[:max_cands]:
-                            if (time.monotonic() - smtp_start) >= smtp_budget_s:
-                                last_ex = TimeoutError(f"SMTP dispatch exceeded {int(smtp_budget_s)}s connection budget")
+                            if (time.monotonic() - smtp_start) >= eff_budget:
+                                last_ex = TimeoutError(f"SMTP dispatch exceeded {int(eff_budget)}s connection budget")
                                 break
                             last_host, last_port = cand_h, cand_p
                             server = None
@@ -1298,12 +1303,22 @@ class HumanApprovalGate:
                     elif not first_wh:
                         last_ex = RuntimeError(f"Mailbox '{c_sender}' is missing SMTP credentials.")
 
-                    # Google ONLY: env webhook fallback if Gmail SMTP failed (never for Custom SMTP or M365)
+                    # Google ONLY: env webhook fallback if Gmail SMTP failed; M365/Custom ONLY use explicit platform OUTBOUND_RELAY_WEBHOOK_URL if set
                     if is_google_prov and not c_wh and env_webhook and env_webhook != first_wh:
                         ok_rel, rel_err = _try_webhook(env_webhook, c_sender, c_disp, c_prov, c_reply_to)
                         if ok_rel:
                             return True, "WEBHOOK_RELAY", None, None, c_mid
                         c_wh_err = rel_err or c_wh_err
+                    elif not is_google_prov and platform_relay_url:
+                        ok_rel, rel_err = _try_webhook(platform_relay_url, c_sender, c_disp, c_prov, c_reply_to)
+                        if ok_rel:
+                            return True, "HTTPS_RELAY", None, None, c_mid
+                        c_wh_err = rel_err or c_wh_err
+
+                    if c_prov == "microsoft365":
+                        smtp_diag = classify_mail_error(last_ex, last_host, last_port)[1] if last_ex else ""
+                        combined_m365_err = " | ".join(p for p in (m365_https_err, smtp_diag) if p) or "Microsoft 365 send failed."
+                        return False, "M365_HTTPS_443", c_wh_err, RuntimeError(combined_m365_err), c_mid
 
                     if c_prov == "custom_smtp" and last_ex is not None:
                         _, err_cat_msg = classify_mail_error(last_ex, last_host, last_port)

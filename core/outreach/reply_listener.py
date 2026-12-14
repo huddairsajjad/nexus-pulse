@@ -1194,79 +1194,83 @@ class IMAPReplyListener:
             op_id = mb["operator_id"] or operator_id
             mb_tid = mb.get("tenant_id") or t_id_filter
 
-            # Microsoft 365: strictly HTTPS Port 443 reply sync via Graph Mail.Read / EWS HTTPS
+            # Microsoft 365: try HTTPS Port 443 Graph/EWS first, then automatic Outlook IMAP 993 fallback
             if mb_prov == "microsoft365":
+                m365_rep: Dict[str, Any] = {}
                 try:
                     from .m365_graph import fetch_m365_https_replies
                     m365_rep = fetch_m365_https_replies(mb, since_days=7, limit=50)
-                    try:
-                        from database.mongo_engine import get_mongo_engine as _mge_m365
-                        _mm365 = _mge_m365()
-                        if _mm365 and _mm365.db is not None and mb.get("id"):
-                            _mm365.db.mailboxes.update_one(
-                                {"$or": [{"id": mb["id"]}, {"mailbox_id": mb["id"]}]},
-                                {"$set": {
-                                    "imap_ok": bool(m365_rep.get("ok")),
-                                    "graph_ok": bool(m365_rep.get("ok")),
-                                    "transport_mode": m365_rep.get("transport", "M365_GRAPH_443"),
-                                    "last_tested_at": datetime.now(timezone.utc).isoformat(),
-                                    "last_test_error": "" if m365_rep.get("ok") else (m365_rep.get("detail") or "M365 HTTPS 443 sync failed"),
-                                }},
+                    if m365_rep.get("ok"):
+                        try:
+                            from database.mongo_engine import get_mongo_engine as _mge_m365
+                            _mm365 = _mge_m365()
+                            if _mm365 and _mm365.db is not None and mb.get("id"):
+                                _mm365.db.mailboxes.update_one(
+                                    {"$or": [{"id": mb["id"]}, {"mailbox_id": mb["id"]}]},
+                                    {"$set": {
+                                        "imap_ok": True,
+                                        "graph_ok": True,
+                                        "transport_mode": m365_rep.get("transport", "M365_GRAPH_443"),
+                                        "last_tested_at": datetime.now(timezone.utc).isoformat(),
+                                        "last_test_error": "",
+                                    }},
+                                )
+                        except Exception:
+                            pass
+                        for item in m365_rep.get("messages") or []:
+                            clean_sender = (item.get("sender_email") or "").strip().lower()
+                            if not clean_sender or clean_sender in (mb_email.lower(), user.lower()):
+                                continue
+                            if clean_sender in mailboxes_by_email and clean_sender not in active_targets:
+                                continue
+                            subject_raw = item.get("subject") or "Re: Inquiry"
+                            body_text = item.get("body") or ""
+                            raw_message_id = (item.get("message_id") or "").strip()
+                            system_noise = (
+                                "no-reply@", "noreply@", "notifications@", "googlecommunityteam",
+                                "mail-noreply@", "donotreply@", "do-not-reply@", "newsletter@"
                             )
-                    except Exception:
-                        pass
-                    if not m365_rep.get("ok"):
-                        errors.append(f"{mb_email}: {m365_rep.get('detail') or 'Microsoft 365 HTTPS 443 reply sync failed'}")
+                            if any(sn in clean_sender for sn in system_noise):
+                                if not any(re.search(bp, f"{subject_raw} {body_text}", re.IGNORECASE) for bp in BOUNCE_PATTERNS):
+                                    continue
+                            if raw_message_id:
+                                _seen_m365 = False
+                                try:
+                                    from database.mongo_engine import get_mongo_engine as _mge_mdd
+                                    _mdb_mdd = _mge_mdd()
+                                    if _mdb_mdd and _mdb_mdd.db is not None:
+                                        _dd_q: Dict[str, Any] = {"$or": [{"message_id": raw_message_id}, {"thread_history.message_id": raw_message_id}]}
+                                        _dd_tf = _mdb_mdd._build_tenant_filter(owner_username=mb_owner, operator_id=op_id, tenant_id=mb_tid)
+                                        if _dd_tf:
+                                            _dd_q = {"$and": [_dd_q, _dd_tf]}
+                                        if _mdb_mdd.db.inbox_replies.find_one(_dd_q, {"_id": 1}):
+                                            _seen_m365 = True
+                                except Exception:
+                                    pass
+                                if _seen_m365:
+                                    continue
+                            proc = self.process_incoming_reply(
+                                sender_email=clean_sender,
+                                subject=subject_raw,
+                                body=body_text,
+                                operator_id=op_id,
+                                in_reply_to=item.get("in_reply_to") or "",
+                                references=item.get("references") or "",
+                                message_id=raw_message_id,
+                                owner_username=mb_owner,
+                                require_lead_match=True,
+                                tenant_id=mb_tid,
+                            )
+                            if not proc.get("skipped"):
+                                results.append(proc)
                         continue
-                    for item in m365_rep.get("messages") or []:
-                        clean_sender = (item.get("sender_email") or "").strip().lower()
-                        if not clean_sender or clean_sender in (mb_email.lower(), user.lower()):
-                            continue
-                        if clean_sender in mailboxes_by_email and clean_sender not in active_targets:
-                            continue
-                        subject_raw = item.get("subject") or "Re: Inquiry"
-                        body_text = item.get("body") or ""
-                        raw_message_id = (item.get("message_id") or "").strip()
-                        system_noise = (
-                            "no-reply@", "noreply@", "notifications@", "googlecommunityteam",
-                            "mail-noreply@", "donotreply@", "do-not-reply@", "newsletter@"
-                        )
-                        if any(sn in clean_sender for sn in system_noise):
-                            if not any(re.search(bp, f"{subject_raw} {body_text}", re.IGNORECASE) for bp in BOUNCE_PATTERNS):
-                                continue
-                        if raw_message_id:
-                            _seen_m365 = False
-                            try:
-                                from database.mongo_engine import get_mongo_engine as _mge_mdd
-                                _mdb_mdd = _mge_mdd()
-                                if _mdb_mdd and _mdb_mdd.db is not None:
-                                    _dd_q: Dict[str, Any] = {"$or": [{"message_id": raw_message_id}, {"thread_history.message_id": raw_message_id}]}
-                                    _dd_tf = _mdb_mdd._build_tenant_filter(owner_username=mb_owner, operator_id=op_id, tenant_id=mb_tid)
-                                    if _dd_tf:
-                                        _dd_q = {"$and": [_dd_q, _dd_tf]}
-                                    if _mdb_mdd.db.inbox_replies.find_one(_dd_q, {"_id": 1}):
-                                        _seen_m365 = True
-                            except Exception:
-                                pass
-                            if _seen_m365:
-                                continue
-                        proc = self.process_incoming_reply(
-                            sender_email=clean_sender,
-                            subject=subject_raw,
-                            body=body_text,
-                            operator_id=op_id,
-                            in_reply_to=item.get("in_reply_to") or "",
-                            references=item.get("references") or "",
-                            message_id=raw_message_id,
-                            owner_username=mb_owner,
-                            require_lead_match=True,
-                            tenant_id=mb_tid,
-                        )
-                        if not proc.get("skipped"):
-                            results.append(proc)
                 except Exception as m365_ex:
-                    errors.append(f"{mb_email}: M365 HTTPS 443 sync error: {m365_ex}")
-                continue
+                    m365_rep = {"ok": False, "detail": f"M365 HTTPS 443 sync error: {m365_ex}"}
+                if not (user and pwd):
+                    errors.append(f"{mb_email}: {m365_rep.get('detail') or 'Microsoft 365 HTTPS 443 sync failed'}")
+                    continue
+                host = "outlook.office365.com"
+                port = 993
 
             if not user or not pwd:
                 err_msg = f"{mb_email}: Missing IMAP credentials (username or password)"
@@ -1400,7 +1404,39 @@ class IMAPReplyListener:
                     if len(msg_ids) > 100:
                         msg_ids = msg_ids[-100:]
 
-                    for msg_id in msg_ids:
+                    # 2-phase fast pre-filter: batch-fetch headers first so unrelated inbox mail never stalls sync
+                    filtered_msg_ids = msg_ids
+                    if len(msg_ids) > 5 and (active_targets or any(mailboxes_by_email.keys())):
+                        try:
+                            seq_arg = b",".join(msg_ids)
+                            h_res, h_data = mail.fetch(seq_arg, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)])")
+                            if h_res == "OK" and isinstance(h_data, list) and len(h_data) >= 1:
+                                pre_matched: List[bytes] = []
+                                parsed_seq_ok = False
+                                for hp in h_data:
+                                    if isinstance(hp, tuple) and len(hp) >= 2 and isinstance(hp[1], (bytes, bytearray)):
+                                        parsed_seq_ok = True
+                                        seq_m = re.match(rb'^\s*(\d+)', hp[0] if isinstance(hp[0], (bytes, bytearray)) else str(hp[0]).encode())
+                                        m_seq = seq_m.group(1) if seq_m else None
+                                        try:
+                                            h_msg = email.message_from_bytes(hp[1])
+                                            _, h_addr = parseaddr(h_msg.get("From", ""))
+                                            h_sender = (h_addr or "").strip().lower()
+                                            h_subj = decode_mime_header(h_msg.get("Subject", ""))
+                                            h_comb = f"{h_subj} {h_sender}"
+                                            is_tgt = bool(h_sender and (not active_targets or h_sender in active_targets))
+                                            is_bnc = any(re.search(bp, h_comb, re.IGNORECASE) for bp in BOUNCE_PATTERNS)
+                                            if m_seq and (is_tgt or is_bnc) and h_sender not in (mb_email.lower(), user.lower()):
+                                                pre_matched.append(m_seq)
+                                        except Exception:
+                                            if m_seq:
+                                                pre_matched.append(m_seq)
+                                if parsed_seq_ok:
+                                    filtered_msg_ids = pre_matched
+                        except Exception:
+                            filtered_msg_ids = msg_ids
+
+                    for msg_id in filtered_msg_ids:
                         try:
                             res, msg_data = mail.fetch(msg_id, "(RFC822)")
                             if not msg_data or res != "OK":

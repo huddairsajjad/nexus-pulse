@@ -752,17 +752,16 @@ class TemplateManager:
             subject_tpl = row["subject_template"]
             body_tpl = row["body_template"]
         else:
-            # Conversational link-free plain-text default template tuned for Primary Inbox placement
-            subject_tpl = "Quick question regarding {{niche}} - {{company_name}}"
+            # Conversational link-free 1:1 plain-text default template tuned for Primary Inbox placement
+            subject_tpl = "Quick question regarding {{company_name}}"
             body_tpl = (
-                "Hello Estimating & Project Management Team at {{company_name}},\n\n"
-                "We are reaching out to share our commercial capacity for upcoming {{niche}} projects in {{country}}.\n\n"
-                "Our team supports quantity takeoffs, subcontractor estimating, and timely bid preparation.\n\n"
-                "Could you let me know who best handles vendor onboarding or bid invitations?\n\n"
+                "Hi {{company_name}} team,\n\n"
+                "I'm reaching out to see if your estimating team ever needs extra support on {{niche}} takeoffs or tender packages.\n\n"
+                "We help contractors in {{country}} turn around clean bills of quantities and bid estimates quickly.\n\n"
+                "Could you point me to the right person on your team who reviews outside estimating support?\n\n"
                 "Best regards,\n"
-                "Commercial Estimating Department\n\n"
-                "---\n"
-                "If you prefer not to receive future emails, please reply 'STOP' to opt out."
+                "Estimation Support Team\n\n"
+                "Let me know if you'd prefer I not follow up."
             )
 
         clean_company = re.sub(r'^(?:contact\s+us\s*[:\-–—]?\s*|contact\s+)', '', str(company_name or ""), flags=re.IGNORECASE).strip() or (company_name or "")
@@ -787,9 +786,9 @@ class TemplateManager:
             subj = subj.replace(var, val)
             body = body.replace(var, val)
 
-        # Ensure clean plain-text opt-out footer
-        if not re.search(r"reply\s+['\"]?stop['\"]?", body, re.IGNORECASE):
-            body += "\n\n---\nTo opt-out from future communications, reply 'STOP' to be removed immediately."
+        # Ensure polite, natural 1:1 closing without spam-triggering "reply STOP" footers
+        if not re.search(r"reply\s+['\"]?stop['\"]?|prefer\s+(?:not|i\s+don'?t)|not\s+follow\s+up|opt[- ]?out|unsubscribe", body, re.IGNORECASE):
+            body += "\n\nLet me know if you'd prefer I not follow up."
 
         # Sanitize spam triggers (normalize excessive '!' and ALL-CAPS subject)
         sanitized = self.sanitize_content(subj, body)

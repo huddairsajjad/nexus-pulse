@@ -189,6 +189,21 @@ def build_smtp_transport_candidates(
         if h_c and item not in candidates:
             candidates.append(item)
 
+    if prov == "google":
+        _add("smtp.gmail.com", 587, "starttls")
+        _add("smtp.gmail.com", 465, "ssl")
+        return candidates[:4]
+
+    if prov == "microsoft365":
+        if dom in ("outlook.com", "hotmail.com", "live.com", "msn.com"):
+            _add("smtp-mail.outlook.com", 587, "starttls")
+            _add("smtp.office365.com", 587, "starttls")
+        else:
+            _add("smtp.office365.com", 587, "starttls")
+            _add("smtp-mail.outlook.com", 587, "starttls")
+        _add("smtp.office365.com", 465, "ssl")
+        return candidates[:4]
+
     if primary_host and primary_host.lower() not in ("graph.microsoft.com",):
         pp = int(primary_port or 587)
         if primary_security:
@@ -197,17 +212,19 @@ def build_smtp_transport_candidates(
             _add(primary_host, 465, "ssl")
             _add(primary_host, 587, "starttls")
             _add(primary_host, 2525, "starttls")
-            _add(primary_host, 25, "starttls")
         else:
             _add(primary_host, pp, "starttls")
             _add(primary_host, 465, "ssl")
-            _add(primary_host, 587, "starttls")
             _add(primary_host, 2525, "starttls")
-            _add(primary_host, 25, "starttls")
-            _add(primary_host, 25, "plain")
 
     mx_hint = _safe_mx_hints(dom) if dom else {}
-    if mx_hint.get("smtp_host"):
+    if mx_hint.get("provider_hint") == "microsoft365":
+        _add("smtp-mail.outlook.com", 587, "starttls")
+        _add("smtp.office365.com", 587, "starttls")
+    elif mx_hint.get("provider_hint") == "google":
+        _add("smtp.gmail.com", 587, "starttls")
+        _add("smtp.gmail.com", 465, "ssl")
+    elif mx_hint.get("smtp_host"):
         mh = mx_hint["smtp_host"]
         mp = int(mx_hint.get("smtp_port") or 465)
         if mp == 465:
@@ -219,25 +236,13 @@ def build_smtp_transport_candidates(
             _add(mh, 465, "ssl")
             _add(mh, 2525, "starttls")
 
-    if prov == "google":
-        _add("smtp.gmail.com", 587, "starttls")
-        _add("smtp.gmail.com", 465, "ssl")
-    elif prov == "microsoft365":
-        _add("smtp.office365.com", 587, "starttls")
-        _add("smtp-mail.outlook.com", 587, "starttls")
-        _add("smtp.office365.com", 465, "ssl")
-    else:
-        if dom:
-            for host_c in (f"mail.{dom}", f"smtp.{dom}"):
-                _add(host_c, 465, "ssl")
-                _add(host_c, 587, "starttls")
-                _add(host_c, 2525, "starttls")
-                _add(host_c, 25, "starttls")
-                _add(host_c, 25, "plain")
-        for relay_h in ("smtpout.secureserver.net", "smtp.zoho.com", "smtp.hostinger.com", "smtp.titan.email", "mail.privateemail.com"):
-            _add(relay_h, 465, "ssl")
-            _add(relay_h, 587, "starttls")
-    return candidates[:14]
+    if dom:
+        for host_c in (f"mail.{dom}", f"smtp.{dom}"):
+            _add(host_c, 465, "ssl")
+            _add(host_c, 587, "starttls")
+            _add(host_c, 2525, "starttls")
+            _add(host_c, 25, "starttls")
+    return candidates[:8]
 
 
 def build_smtp_candidates(email_address: str, provider: Optional[str] = None, primary_host: str = "", primary_port: int = 587) -> List[tuple]:
@@ -256,7 +261,7 @@ def build_imap_transport_candidates(
     primary_port: int = 993,
     primary_security: str = "",
 ) -> List[tuple]:
-    """Builds ordered unique (host, port, security) IMAP candidates including 993 SSL and 143 STARTTLS/plain for Custom SMTP."""
+    """Builds ordered unique (host, port, security) IMAP candidates strictly from provider + MX records (never unrelated providers)."""
     email = (email_address or "").strip().lower()
     dom = email.split("@")[-1] if "@" in email else ""
     prov = detect_mailbox_provider(email, provider, primary_host)
@@ -269,6 +274,15 @@ def build_imap_transport_candidates(
         if h_c and item not in candidates:
             candidates.append(item)
 
+    if prov == "google":
+        _add("imap.gmail.com", 993, "ssl")
+        return candidates
+
+    if prov == "microsoft365":
+        _add("outlook.office365.com", 993, "ssl")
+        _add("imap-mail.outlook.com", 993, "ssl")
+        return candidates
+
     if primary_host and primary_host.lower() not in ("graph.microsoft.com",):
         pp = int(primary_port or 993)
         if primary_security:
@@ -276,34 +290,28 @@ def build_imap_transport_candidates(
         if pp == 993:
             _add(primary_host, 993, "ssl")
             _add(primary_host, 143, "starttls")
-            _add(primary_host, 143, "plain")
         else:
             _add(primary_host, pp, "starttls")
             _add(primary_host, 993, "ssl")
-            _add(primary_host, 143, "plain")
 
     mx_hint = _safe_mx_hints(dom) if dom else {}
-    if mx_hint.get("imap_host"):
+    if mx_hint.get("provider_hint") == "microsoft365":
+        _add("outlook.office365.com", 993, "ssl")
+        _add("imap-mail.outlook.com", 993, "ssl")
+    elif mx_hint.get("provider_hint") == "google":
+        _add("imap.gmail.com", 993, "ssl")
+    elif mx_hint.get("imap_host"):
         ih = mx_hint["imap_host"]
         ip = int(mx_hint.get("imap_port") or 993)
         _add(ih, ip, "ssl" if ip == 993 else "starttls")
         if prov == "custom_smtp":
             _add(ih, 143 if ip == 993 else 993, "starttls" if ip == 993 else "ssl")
 
-    if prov == "google":
-        _add("imap.gmail.com", 993, "ssl")
-    elif prov == "microsoft365":
-        _add("outlook.office365.com", 993, "ssl")
-        _add("imap-mail.outlook.com", 993, "ssl")
-    else:
-        if dom:
-            for host_c in (f"mail.{dom}", f"imap.{dom}"):
-                _add(host_c, 993, "ssl")
-                _add(host_c, 143, "starttls")
-                _add(host_c, 143, "plain")
-        for relay_h in ("imap.secureserver.net", "imap.zoho.com", "imap.hostinger.com", "imap.titan.email", "mail.privateemail.com"):
-            _add(relay_h, 993, "ssl")
-    return candidates[:12]
+    if dom:
+        for host_c in (f"mail.{dom}", f"imap.{dom}"):
+            _add(host_c, 993, "ssl")
+            _add(host_c, 143, "starttls")
+    return candidates[:8]
 
 
 def build_imap_candidates(email_address: str, provider: Optional[str] = None, primary_host: str = "", primary_port: int = 993) -> List[tuple]:

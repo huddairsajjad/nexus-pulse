@@ -1388,7 +1388,22 @@ def get_kanban_leads(
                     pass
                 lead_meta_map[vr["id"]] = meta
 
-        # Hydrate queue items with tech metadata + 4 core lead fields
+        # Hydrate queue items with tech metadata + 4 core lead fields (never synthesize webmail as company website)
+        _pub_webmail_doms = {"gmail.com", "googlemail.com", "yahoo.com", "ymail.com", "hotmail.com", "outlook.com", "live.com", "msn.com", "aol.com", "icloud.com"}
+        mongo_lead_urls: Dict[str, str] = {}
+        try:
+            _ml_eng = get_mongo_engine()
+            if _ml_eng and _ml_eng.db is not None and lead_ids:
+                for _mld in _ml_eng.db.leads.find({"lead_id": {"$in": lead_ids}}, {"lead_id": 1, "website_url": 1, "domain": 1}):
+                    _l_id = _mld.get("lead_id")
+                    _l_url = (_mld.get("website_url") or "").strip()
+                    _l_dom = (_mld.get("domain") or "").strip().lower()
+                    if not _l_url and _l_dom and _l_dom not in _pub_webmail_doms:
+                        _l_url = f"https://{_l_dom}"
+                    if _l_id and _l_url:
+                        mongo_lead_urls[_l_id] = _l_url
+        except Exception:
+            pass
         for item in items:
             lid = item.get("lead_id")
             if lid and lid in lead_meta_map:
@@ -1399,9 +1414,15 @@ def get_kanban_leads(
                 item.setdefault("quality_tag", "TIER-1-ESTIMATING")
                 item.setdefault("priority_score", 85)
                 item.setdefault("tech_stack", [])
+            cur_site = (item.get("website_url") or "").strip()
+            cur_host = re.sub(r'^https?://(www\.)?', '', cur_site.lower()).split("/")[0]
+            if (not cur_site or cur_host in _pub_webmail_doms) and lid in mongo_lead_urls:
+                item["website_url"] = mongo_lead_urls[lid]
+            elif cur_host in _pub_webmail_doms:
+                item["website_url"] = ""
             if not item.get("website_url") and "@" in str(item.get("recipient") or ""):
                 _edom = str(item["recipient"]).split("@")[-1].strip().lower()
-                if _edom and _edom not in ("gmail.com", "yahoo.com", "hotmail.com", "outlook.com"):
+                if _edom and _edom not in _pub_webmail_doms:
                     item["website_url"] = f"https://{_edom}"
             item.setdefault("website_url", "")
             if not str(item.get("phone_number") or "").strip():
@@ -2123,36 +2144,94 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
 
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    # Microsoft 365: strictly HTTPS Port 443 Graph API / EWS (zero webhook, zero SMTP 587)
+    # Microsoft 365: HTTPS Port 443 Graph/EWS first + automatic Outlook SMTP (587) / IMAP (993) fallback (zero webhook UI)
     if eff_prov == "microsoft365":
         from core.outreach.m365_graph import test_m365_https_connection
         m365_t = test_m365_https_connection(mb)
-        ok_m365 = bool(m365_t.get("ok"))
+        ok_m365_https = bool(m365_t.get("ok"))
         m365_transport = m365_t.get("transport", "M365_GRAPH_443")
         is_graph = m365_transport == "M365_GRAPH_443"
-        webhook_res = {"configured": False, "ok": False, "detail": "Not used (Microsoft 365 uses HTTPS Port 443 Graph/EWS)"}
+        webhook_res = {"configured": False, "ok": False, "detail": "Not used (Microsoft 365 uses HTTPS Port 443 Graph/EWS or Outlook SMTP/IMAP)"}
+
         imap_res = {
-            "ok": ok_m365,
+            "ok": ok_m365_https,
             "host": m365_t.get("host", "graph.microsoft.com"),
             "port": 443,
             "detail": m365_t.get("detail", ""),
             "error_category": m365_t.get("error_category", ""),
         }
         smtp_res = {
-            "ok": ok_m365,
+            "ok": ok_m365_https,
             "host": m365_t.get("host", "graph.microsoft.com"),
             "port": 443,
             "detail": m365_t.get("detail", ""),
             "error_category": m365_t.get("error_category", ""),
         }
-        err_summary = "" if ok_m365 else f"HTTPS 443: {m365_t.get('detail', 'Microsoft 365 authentication failed')}"
+
+        if not ok_m365_https and smtp_user and smtp_pwd:
+            # Probe Outlook IMAP 993 SSL and Outlook SMTP 587 STARTTLS cleanly
+            m365_imap_err = None
+            for m_ih, m_ip, _ in build_imap_transport_candidates(email_addr, provider="microsoft365")[:2]:
+                try:
+                    mi = imaplib.IMAP4_SSL(m_ih, m_ip, timeout=3.5)
+                    mi.login(imap_user, imap_pwd)
+                    mi.logout()
+                    imap_res = {"ok": True, "host": m_ih, "port": m_ip, "security": "ssl", "detail": f"Authenticated {m_ih}:{m_ip} (SSL)"}
+                    break
+                except Exception as ie:
+                    m365_imap_err = ie
+                    if not isinstance(ie, (TimeoutError, ConnectionRefusedError, OSError)):
+                        break
+            if not imap_res["ok"] and m365_imap_err is not None:
+                ic, im = classify_mail_error(m365_imap_err, "outlook.office365.com", 993)
+                imap_res = {"ok": False, "host": "outlook.office365.com", "port": 993, "detail": im, "error_category": ic or m365_t.get("error_category", "")}
+
+            m365_smtp_err = None
+            last_ms_h, last_ms_p = "smtp-mail.outlook.com", 587
+            for m_sh, m_sp, m_sec in build_smtp_transport_candidates(email_addr, provider="microsoft365")[:3]:
+                last_ms_h, last_ms_p = m_sh, m_sp
+                ms = None
+                try:
+                    if m_sec == "ssl" or m_sp == 465:
+                        ms = smtplib.SMTP_SSL(m_sh, m_sp, timeout=3.0)
+                        ms.ehlo()
+                    else:
+                        ms = smtplib.SMTP(m_sh, m_sp, timeout=3.0)
+                        ms.ehlo()
+                        ms.starttls()
+                        ms.ehlo()
+                    ms.login(smtp_user, smtp_pwd)
+                    ms.quit()
+                    smtp_res = {"ok": True, "host": m_sh, "port": m_sp, "security": m_sec, "detail": f"Authenticated {m_sh}:{m_sp} ({m_sec.upper()})"}
+                    break
+                except Exception as se:
+                    m365_smtp_err = se
+                    try:
+                        if ms:
+                            ms.close()
+                    except Exception:
+                        pass
+                    if not isinstance(se, (TimeoutError, ConnectionRefusedError, OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)):
+                        break
+            if not smtp_res["ok"] and m365_smtp_err is not None:
+                sc, sm = classify_mail_error(m365_smtp_err, last_ms_h, last_ms_p)
+                smtp_res = {"ok": False, "host": last_ms_h, "port": last_ms_p, "detail": sm, "error_category": sc or m365_t.get("error_category", "")}
+
+        ok_m365 = bool(ok_m365_https or (smtp_res["ok"] and imap_res["ok"]))
+        eff_transport = m365_transport if ok_m365_https else ("OUTLOOK_SMTP_IMAP" if ok_m365 else m365_transport)
+        err_parts = []
+        if not smtp_res["ok"]:
+            err_parts.append(f"SMTP/443: {smtp_res['detail']}")
+        if not imap_res["ok"] and imap_res["detail"] != smtp_res["detail"]:
+            err_parts.append(f"IMAP/443: {imap_res['detail']}")
+        err_summary = "" if ok_m365 else " | ".join(err_parts or [m365_t.get("detail", "Microsoft 365 authentication failed")])
         health_snapshot = compute_mailbox_health({
             "provider": "microsoft365",
             "webhook_url": "",
-            "graph_ok": bool(ok_m365 and is_graph),
-            "ews_ok": bool(ok_m365 and not is_graph),
-            "smtp_ok": ok_m365,
-            "imap_ok": ok_m365,
+            "graph_ok": bool(ok_m365_https and is_graph),
+            "ews_ok": bool(ok_m365_https and not is_graph),
+            "smtp_ok": bool(smtp_res["ok"]),
+            "imap_ok": bool(imap_res["ok"]),
             "has_oauth_token": bool(mb.get("oauth_access_token") or mb.get("oauth_refresh_token")),
             "dns_health": dns_health,
             "last_tested_at": now_iso,
@@ -2164,17 +2243,17 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
                 _mx_persist.db.mailboxes.update_one(
                     {"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]},
                     {"$set": {
-                        "smtp_ok": ok_m365,
-                        "imap_ok": ok_m365,
-                        "graph_ok": bool(ok_m365 and is_graph),
-                        "ews_ok": bool(ok_m365 and not is_graph),
+                        "smtp_ok": bool(smtp_res["ok"]),
+                        "imap_ok": bool(imap_res["ok"]),
+                        "graph_ok": bool(ok_m365_https and is_graph),
+                        "ews_ok": bool(ok_m365_https and not is_graph),
                         "webhook_url": "",
                         "webhook_ok": None,
-                        "smtp_host": "graph.microsoft.com",
-                        "smtp_port": 443,
-                        "imap_host": "graph.microsoft.com",
-                        "imap_port": 443,
-                        "transport_mode": m365_transport,
+                        "smtp_host": smtp_res.get("host") or "graph.microsoft.com",
+                        "smtp_port": int(smtp_res.get("port") or 443),
+                        "imap_host": imap_res.get("host") or "graph.microsoft.com",
+                        "imap_port": int(imap_res.get("port") or 443),
+                        "transport_mode": eff_transport,
                         "dns_health": dns_health,
                         "last_tested_at": now_iso,
                         "last_test_error": err_summary,
@@ -2186,13 +2265,14 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
                 )
         except Exception:
             pass
+        eff_err_cat = "" if ok_m365 else (smtp_res.get("error_category") or imap_res.get("error_category") or m365_t.get("error_category", ""))
         return {
             "success": ok_m365,
             "mailbox": email_addr,
             "provider": "microsoft365",
-            "transport": m365_transport,
-            "error_category": m365_t.get("error_category", ""),
-            "recommended_relay": "HTTPS_GRAPH_443" if ok_m365 else (m365_t.get("error_category") or "M365_HTTPS_443_FAILED"),
+            "transport": eff_transport,
+            "error_category": eff_err_cat,
+            "recommended_relay": ("HTTPS_GRAPH_443" if ok_m365_https else ("OUTLOOK_SMTP_IMAP" if ok_m365 else (eff_err_cat or "M365_AUTH_OR_FIREWALL_BLOCKED"))),
             "webhook": webhook_res,
             "imap": imap_res,
             "smtp": smtp_res,
@@ -2564,6 +2644,11 @@ def start_m365_oauth(
         tenant_id=eff_tenant,
         client_id=eff_client,
     )
+    if not auth_url:
+        raise HTTPException(
+            status_code=400,
+            detail="Microsoft Graph OAuth requires M365_CLIENT_ID in server environment variables. Using Email + Password (EWS HTTPS 443 / Outlook SMTP & IMAP).",
+        )
     return {
         "success": True,
         "authorize_url": auth_url,
@@ -3339,12 +3424,17 @@ def sync_inbound_replies(current_user: Dict[str, Any] = Depends(get_current_user
         )
     except Exception:
         pass
+    errs = res.get("errors", [])
     return {
-        "success": True,
+        "success": len(errs) == 0,
         "new_replies_count": new_count,
         "processed_count": res.get("processed_count", 0),
-        "errors": res.get("errors", []),
-        "message": f"Sync complete: {new_count} new replies detected."
+        "errors": errs,
+        "message": (
+            f"Sync complete: {new_count} new replies detected."
+            if not errs
+            else f"Sync finished with {len(errs)} mailbox warning(s): {errs[0]}"
+        ),
     }
 
 
@@ -4715,7 +4805,9 @@ def run_full_pipeline_run(sample_targets: Optional[List[Dict[str, str]]] = None,
             tech_stack=lead_info.get("tech_stack"),
             operator_id=op_id,
             owner_username=owner_username,
-            tenant_id=tenant_id
+            tenant_id=tenant_id,
+            website_url=lead_info.get("website_url", ""),
+            phone_number=lead_info.get("phone_number", "N/A"),
         )
         queued_in_gate.append(q_item)
 

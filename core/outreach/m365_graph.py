@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 M365_GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 M365_LOGIN_BASE = "https://login.microsoftonline.com"
 M365_EWS_ENDPOINT = "https://outlook.office365.com/EWS/Exchange.asmx"
-M365_PUBLIC_CLIENT_ID = os.getenv("M365_CLIENT_ID", "").strip() or "d3590ed6-52b3-4102-aeff-aad2292ab01c"
+M365_PUBLIC_CLIENT_ID = os.getenv("M365_CLIENT_ID", "").strip()
 M365_GRAPH_SCOPE = "https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/Mail.Read offline_access"
 
 
@@ -74,10 +74,10 @@ def classify_entra_error(raw_err: str) -> Tuple[str, str]:
             "TENANT_POLICY_BLOCKED",
             "Microsoft 365 tenant Conditional Access / Security Defaults blocked password login. Authorize via Connect Microsoft 365 (OAuth 443) or configure M365 Client Credentials.",
         )
-    if any(k in low for k in ("aadsts700016", "aadsts7000218", "unauthorized_client", "invalid_client", "consent")):
+    if any(k in low for k in ("first party", "aadsts65002", "aadsts700016", "aadsts7000218", "unauthorized_client", "invalid_client", "consent")):
         return (
             "OAUTH_APP_CONFIG",
-            "Microsoft Entra app consent/client configuration required for Graph API on this tenant. Authorize via OAuth or supply M365 Client ID/Tenant ID.",
+            "Microsoft Graph OAuth client consent is not enabled for this server. Trying Email + Password (EWS/Outlook IMAP/SMTP) and platform relay automatically.",
         )
     if any(k in low for k in ("timed out", "connecttimeout", "connecterror", "connection refused", "network is unreachable")):
         return (
@@ -205,8 +205,8 @@ def acquire_m365_token(mb: Dict[str, Any], client: Optional[httpx.Client] = None
                     return {"ok": True, "access_token": acc, "auth_mode": "GRAPH_APP_ONLY", "token_updates": updates, "detail": "Acquired Graph App-Only token over HTTPS 443"}
             last_err = resp.text[:400]
 
-        # 4. ROPC (email + password -> Microsoft Identity HTTPS 443)
-        if email_addr and password:
+        # 4. ROPC (email + password -> Microsoft Identity HTTPS 443 when client_id is configured)
+        if email_addr and password and client_id:
             ropc_data: Dict[str, str] = {
                 "client_id": client_id,
                 "grant_type": "password",
@@ -690,7 +690,9 @@ def build_m365_oauth_authorize_url(
     client_id: str = "",
 ) -> str:
     """Builds the Microsoft Identity v2.0 interactive OAuth2 authorize URL (HTTPS 443)."""
-    eff_client = (client_id or "").strip() or M365_PUBLIC_CLIENT_ID
+    eff_client = (client_id or "").strip() or os.getenv("M365_CLIENT_ID", "").strip() or M365_PUBLIC_CLIENT_ID
+    if not eff_client:
+        return ""
     eff_tenant = (tenant_id or "").strip() or resolve_m365_tenant(None, login_hint)
     q = {
         "client_id": eff_client,
@@ -714,8 +716,10 @@ def exchange_m365_oauth_code(
     client_secret: str = "",
 ) -> Dict[str, Any]:
     """Exchanges an interactive Microsoft Identity OAuth2 authorization code for access + refresh tokens."""
-    eff_client = (client_id or "").strip() or M365_PUBLIC_CLIENT_ID
+    eff_client = (client_id or "").strip() or os.getenv("M365_CLIENT_ID", "").strip() or M365_PUBLIC_CLIENT_ID
     eff_secret = (client_secret or "").strip() or os.getenv("M365_CLIENT_SECRET", "").strip()
+    if not eff_client:
+        return {"ok": False, "error_category": "OAUTH_APP_CONFIG", "detail": "Server M365_CLIENT_ID environment variable is not configured."}
     eff_tenant = (tenant_id or "").strip() or os.getenv("M365_TENANT_ID", "").strip() or "common"
     data: Dict[str, str] = {
         "client_id": eff_client,
@@ -760,6 +764,12 @@ def start_m365_device_code(mb: Dict[str, Any], tenant_id: str = "", client_id: s
         or os.getenv("M365_CLIENT_ID", "").strip()
         or M365_PUBLIC_CLIENT_ID
     )
+    if not eff_client:
+        return {
+            "ok": False,
+            "error_category": "OAUTH_APP_CONFIG",
+            "detail": "Server M365_CLIENT_ID is not set in environment variables; using Email + Password (EWS HTTPS 443 / Outlook SMTP & IMAP / Relay).",
+        }
     try:
         with httpx.Client(timeout=15.0, follow_redirects=True) as hcl:
             resp = hcl.post(

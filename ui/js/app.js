@@ -1569,8 +1569,9 @@ function NexusPulseApp() {
       const data = await resp.json();
       if (resp.ok) {
         await fetchData();
+        const hasWarns = Array.isArray(data.errors) && data.errors.length > 0;
         setAlertBanner({
-          type: "success",
+          type: hasWarns ? "warning" : "success",
           message: data.message || `IMAP Sync Complete: ${data.new_replies_count || 0} new replies detected!`
         });
       } else {
@@ -1584,9 +1585,9 @@ function NexusPulseApp() {
   };
 
   const WEBHOOK_SCRIPT_TEMPLATE = `// =============================================================================
-// Nexus-Pulse Cloud Deliverability Webhook Dispatcher
-// Deploy this script as a Google Apps Script Web App to send outreach emails
-// with 100% cloud deliverability from Google's trusted infrastructure.
+// Nexus-Pulse Primary-Inbox Gmail Dispatcher (Apps Script HTTPS Relay)
+// Deploy as a Web App ("Execute as: Me", "Who has access: Anyone")
+// Sends from your real Gmail Sent folder with Reply-To alignment for Primary Inbox.
 // =============================================================================
 
 function doPost(e) {
@@ -1595,22 +1596,28 @@ function doPost(e) {
     var recipient = data.recipient || data.to;
     var subject = data.subject;
     var body = data.body;
-    var mailOpts = {
-      to: recipient,
-      subject: subject,
-      body: body
-    };
+    var gmOpts = {};
     if (data.sender_name) {
-      mailOpts.name = data.sender_name;
+      gmOpts.name = data.sender_name;
+    }
+    if (data.reply_to || data.from_email) {
+      gmOpts.replyTo = data.reply_to || data.from_email;
     }
     if (data.html_body) {
-      mailOpts.htmlBody = data.html_body;
+      gmOpts.htmlBody = data.html_body;
     }
-    MailApp.sendEmail(mailOpts);
-    
+    try {
+      GmailApp.sendEmail(recipient, subject, body, gmOpts);
+    } catch (gmErr) {
+      gmOpts.to = recipient;
+      gmOpts.subject = subject;
+      gmOpts.body = body;
+      MailApp.sendEmail(gmOpts);
+    }
+
     return ContentService.createTextOutput(JSON.stringify({
       status: "SUCCESS",
-      message: "Dispatched via Google Apps Script Webhook"
+      message: "Dispatched via GmailApp Sent Folder Relay"
     })).setMimeType(ContentService.MimeType.JSON);
   } catch (error) {
     return ContentService.createTextOutput(JSON.stringify({
@@ -7790,36 +7797,9 @@ function doPost(e) {
                 )}
 
                 {newMbProvider === "microsoft365" && (
-                  <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-theme-primary font-semibold">🌐 Microsoft 365 HTTPS (Port 443 — Graph API & EWS)</span>
-                      <button
-                        type="button"
-                        onClick={() => setShowNewMbAdvanced(v => !v)}
-                        className="text-theme-accent hover:underline shrink-0"
-                      >
-                        {showNewMbAdvanced ? "Hide Azure App" : "Optional Azure App"}
-                      </button>
-                    </div>
-                    <div>Dispatches outreach and syncs inbox replies strictly over HTTPS Port 443 (zero webhooks or SMTP 587). Use <strong>🔐 Connect OAuth</strong> (Device Code or Browser Sign-In) after saving for @outlook.com / MFA accounts.</div>
-                    {showNewMbAdvanced && (
-                      <div className="grid grid-cols-1 gap-2 pt-1.5 border-t border-[var(--border-subtle)]">
-                        <div>
-                          <label className="np-label">Azure Tenant ID <span className="text-theme-muted font-normal">(Blank = auto common/consumers)</span></label>
-                          <input type="text" value={newMbOAuthTenantId} onChange={(e) => setNewMbOAuthTenantId(e.target.value)} placeholder="common, consumers, or Directory (tenant) ID" className="np-input font-mono text-xs" />
-                        </div>
-                        <div className="grid grid-cols-2 gap-2">
-                          <div>
-                            <label className="np-label">Azure Client ID <span className="text-theme-muted font-normal">(Optional)</span></label>
-                            <input type="text" value={newMbOAuthClientId} onChange={(e) => setNewMbOAuthClientId(e.target.value)} placeholder="Application (client) ID" className="np-input font-mono text-xs" />
-                          </div>
-                          <div>
-                            <label className="np-label">Client Secret <span className="text-theme-muted font-normal">(Optional)</span></label>
-                            <input type="password" value={newMbOAuthClientSecret} onChange={(e) => setNewMbOAuthClientSecret(e.target.value)} placeholder="Optional secret" className="np-input font-mono text-xs" />
-                          </div>
-                        </div>
-                      </div>
-                    )}
+                  <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-1">
+                    <div className="text-theme-primary font-semibold">🌐 Zero-Config Microsoft 365 (Email + Password Only)</div>
+                    <div>Automatically configures Microsoft Graph / EWS HTTPS (443) and Outlook SMTP/IMAP (587/993) with zero manual Tenant ID, Client ID, or Webhook inputs.</div>
                   </div>
                 )}
 
@@ -8001,35 +7981,8 @@ function doPost(e) {
 
                 {editMbProvider === "microsoft365" ? (
                   <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-theme-primary font-semibold">🌐 Microsoft 365 HTTPS Transport (Port 443 — Graph API & EWS)</span>
-                      <button
-                        type="button"
-                        onClick={() => setShowEditMbAdvanced(v => !v)}
-                        className="text-theme-accent hover:underline shrink-0"
-                      >
-                        {showEditMbAdvanced ? "Hide Azure App" : "Optional Azure App"}
-                      </button>
-                    </div>
-                    <div>Sends and syncs replies directly over Port 443 HTTPS without webhooks or blocked SMTP 587.</div>
-                    {showEditMbAdvanced && (
-                      <div className="grid grid-cols-1 gap-2 pt-1.5 border-t border-[var(--border-subtle)]">
-                        <div>
-                          <label className="np-label">Azure Tenant ID <span className="text-theme-muted font-normal">(Blank = auto common/consumers)</span></label>
-                          <input type="text" value={editMbOAuthTenantId} onChange={(e) => setEditMbOAuthTenantId(e.target.value)} placeholder="common, consumers, or Directory (tenant) ID" className="np-input font-mono text-xs" />
-                        </div>
-                        <div className="grid grid-cols-2 gap-2">
-                          <div>
-                            <label className="np-label">Azure Client ID <span className="text-theme-muted font-normal">(Optional)</span></label>
-                            <input type="text" value={editMbOAuthClientId} onChange={(e) => setEditMbOAuthClientId(e.target.value)} placeholder="Application (client) ID" className="np-input font-mono text-xs" />
-                          </div>
-                          <div>
-                            <label className="np-label">Client Secret <span className="text-theme-muted font-normal">(Optional)</span></label>
-                            <input type="password" value={editMbOAuthClientSecret} onChange={(e) => setEditMbOAuthClientSecret(e.target.value)} placeholder={selectedMailboxForEdit?.has_oauth_client_secret ? "Saved — blank to keep" : "Optional secret"} className="np-input font-mono text-xs" />
-                          </div>
-                        </div>
-                      </div>
-                    )}
+                    <div className="text-theme-primary font-semibold">🌐 Zero-Config Microsoft 365 (Email + Password Only)</div>
+                    <div>Automatically handles Graph / EWS HTTPS (443) and Outlook SMTP/IMAP (587/993) with zero manual Client ID, Tenant ID, Host, or Port inputs.</div>
                     {selectedMailboxForEdit?.id && (
                       <button
                         type="button"
@@ -8656,9 +8609,8 @@ function doPost(e) {
                     <div className="flex justify-between"><span>Custom Domain Auto-Port:</span><strong className="text-theme-primary">SMTP 465 SSL / 587 / 2525 / 25 & IMAP 993 / 143</strong></div>
                   </div>
                   <ol className="list-decimal list-inside space-y-1.5 font-mono text-[11px]">
-                    <li><strong>Microsoft 365:</strong> Select <strong>Microsoft 365</strong>, enter your email & password, and save. Nexus-Pulse sends emails and fetches replies over HTTPS Port 443 (Graph API / EWS) so blocked SMTP port 587 and Make/Apps Script webhooks are never needed.</li>
-                    <li>If your Microsoft account uses <strong>@outlook.com / @hotmail.com</strong> or enforces MFA, click <strong>🔐 Connect OAuth</strong> on the mailbox card and complete the quick <strong>Microsoft Device Code Login</strong> (<code className="text-theme-primary">https://microsoft.com/devicelogin</code>) — zero Azure redirect URI setup required (or optionally enter your own Azure Client ID & Tenant ID under <em>Optional Azure App</em>).</li>
-                    <li><strong>Custom SMTP / Business Domain:</strong> Select <strong>Custom SMTP</strong> and enter only your Email + Password (optional custom host in Advanced). Nexus-Pulse automatically tests common ports (465 SSL, 587, 2525, 25 & IMAP 993, 143) and clearly reports if outbound mail ports are blocked vs. wrong credentials.</li>
+                    <li><strong>Microsoft 365 (Email + Password Only):</strong> Select <strong>Microsoft 365</strong>, enter only your email & password, and save. Nexus-Pulse automatically configures HTTPS Port 443 (Graph / EWS), Outlook SMTP/IMAP (587/993), and OAuth when configured — zero Tenant ID or Client ID entry needed.</li>
+                    <li><strong>Custom SMTP / Business Domain (Email + Password Only):</strong> Select <strong>Custom SMTP</strong> and enter only your Email + Password. Nexus-Pulse automatically resolves your domain's MX mail servers, probes SSL/STARTTLS ports (465, 587, 2525 & IMAP 993, 143), and clearly reports firewall vs. credential status.</li>
                   </ol>
                 </div>
               ) : setupGuideTab === "gmail_smtp" ? (

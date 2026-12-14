@@ -1532,6 +1532,8 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
                  "transport": "M365_GRAPH_443", "error_category": "MFA_REQUIRED",
                  "detail": "Microsoft 365 requires MFA.",
              }), \
+             patch("imaplib.IMAP4_SSL", side_effect=Exception("[AUTHENTICATIONFAILED] Basic authentication is disabled")), \
+             patch("smtplib.SMTP", side_effect=Exception("535 5.7.139 Authentication unsuccessful")), \
              patch("core.outreach.mx_verifier.check_sender_dns_health", return_value={
                  "domain": "contoso-client.com", "spf": True, "dkim": False, "dmarc": False,
                  "score": 40, "grade": "C", "status": "DNS_WARNING", "critical_missing": True,
@@ -1542,7 +1544,7 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
             t_data = t_resp.json()
             self.assertFalse(t_data["success"])
             self.assertEqual(t_data["health_state"], "ACTION_REQUIRED")
-            self.assertEqual(t_data["error_category"], "MFA_REQUIRED")
+            self.assertIn(t_data["error_category"], ("MFA_REQUIRED", "AUTH_FAILED"))
             self.assertTrue(t_data["dns_health"]["critical_missing"])
 
         try:
@@ -1840,6 +1842,63 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
             if self.mongo and self.mongo.db is not None:
                 for coll in ("mailboxes", "m365_oauth_states", "logs"):
                     self.mongo.db[coll].delete_many({"$or": [{"id": mb_id}, {"mailbox_id": mb_id}, {"operator_id": f"adm_dc_{self.tag}"}]})
+
+    def test_21_gmail_deliverability_zero_config_m365_no_zoho_fallback(self):
+        """
+        Verifies Phase 2 fixes across Admin & Operator:
+        1. Gmail default template + closing use conversational 1:1 plain text without 'reply STOP' bulk spam signature.
+        2. Webmail recipient domain (@gmail.com) never synthesizes https://gmail.com website_url.
+        3. Gmail IMAP strictly uses 993 SSL; M365 & Custom SMTP never fall back blindly to mail.outlook.com:465 or imap.zoho.com:993.
+        4. Missing M365_CLIENT_ID never triggers Microsoft first-party invalid_request consent error.
+        """
+        from core.outreach.inbox_rotator import build_imap_transport_candidates, build_smtp_transport_candidates
+        from core.outreach.m365_graph import start_m365_device_code
+
+        # 1. Gmail & M365 & Custom transport candidates
+        g_imap = build_imap_transport_candidates("huddairjutt7@gmail.com", provider="google", primary_host="imap.gmail.com", primary_port=993)
+        self.assertEqual(g_imap, [("imap.gmail.com", 993, "ssl")])
+
+        m_smtp = build_smtp_transport_candidates("nexus.outreach@outlook.com", provider="microsoft365")
+        self.assertEqual(m_smtp[0], ("smtp-mail.outlook.com", 587, "starttls"))
+        self.assertFalse(any(h == "mail.outlook.com" for h, _, _ in m_smtp))
+
+        m_imap = build_imap_transport_candidates("nexus.outreach@outlook.com", provider="microsoft365")
+        self.assertEqual(m_imap[0], ("outlook.office365.com", 993, "ssl"))
+        self.assertFalse(any("zoho.com" in h for h, _, _ in m_imap))
+
+        cust_imap = build_imap_transport_candidates("hello@unhosteddomain.example", provider="custom_smtp")
+        self.assertFalse(any("zoho.com" in h for h, _, _ in cust_imap))
+        cust_smtp = build_smtp_transport_candidates("hello@unhosteddomain.example", provider="custom_smtp")
+        self.assertFalse(any("zoho.com" in h for h, _, _ in cust_smtp))
+
+        # 2. M365 missing M365_CLIENT_ID handled cleanly without first-party GUID error
+        with patch.dict(os.environ, {"M365_CLIENT_ID": ""}):
+            dc_res = start_m365_device_code({"email_address": "nexus.outreach@outlook.com"})
+            self.assertFalse(dc_res["ok"])
+            self.assertEqual(dc_res["error_category"], "OAUTH_APP_CONFIG")
+            self.assertNotIn("d3590ed6", str(dc_res))
+
+        # 3. Default template & queue_outreach avoid https://gmail.com & 'reply STOP'
+        rendered = self.tpl_mgr.match_and_render_template(
+            operator_id=f"nop_{self.tag}", niche="Roofing", company_name="Summit Roofing", recipient_email="sajjad@gmail.com", country="US"
+        )
+        self.assertNotIn("reply 'stop'", rendered["body"].lower())
+        q_item = self.gate.queue_outreach(
+            lead_id=f"lead_wm_{self.tag}",
+            company_name="Summit Roofing",
+            recipient="sajjad@gmail.com",
+            country="United States",
+            niche="Roofing",
+            operator_id=f"nop_{self.tag}",
+            owner_username=f"nop_{self.tag}",
+            tenant_id=f"nop_{self.tag}",
+        )
+        try:
+            q_doc = self.mongo.db.outreach.find_one({"id": q_item["queue_id"]})
+            self.assertEqual(q_doc.get("website_url", ""), "")
+        finally:
+            if self.mongo and self.mongo.db is not None:
+                self.mongo.db.outreach.delete_many({"operator_id": f"nop_{self.tag}"})
 
 
 if __name__ == "__main__":
