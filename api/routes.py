@@ -43,6 +43,26 @@ def _persist_job_mongo(doc: Dict[str, Any]) -> None:
         pass
 
 
+def _sanitize_public_site_url(raw_url: Any, recipient: Any = "") -> str:
+    """Strips public webmail URLs like https://gmail.com from website_url display/export."""
+    from core.outreach.blacklist_manager import is_public_email_domain
+    import urllib.parse as _up_site
+
+    raw = str(raw_url or "").strip()
+    if raw:
+        try:
+            host = (_up_site.urlparse(raw if "://" in raw else f"https://{raw}").netloc or "").split(":")[0].lower().lstrip("www.")
+            if host and is_public_email_domain(host):
+                raw = ""
+        except Exception:
+            pass
+    if not raw and "@" in str(recipient or ""):
+        edom = str(recipient).split("@")[-1].strip().lower()
+        if edom and not is_public_email_domain(edom):
+            raw = f"https://{edom}"
+    return raw
+
+
 def _register_job(job_id: str, op_id: str) -> None:
     job_doc = {
         "job_id": job_id,
@@ -1219,11 +1239,7 @@ def get_kanban_leads(
                 }):
                     _phones = ld.get("phone_numbers") or []
                     _ph = (ld.get("phone_number") or (_phones[0] if _phones else "") or "").strip() or "N/A"
-                    _wurl = (ld.get("website_url") or "").strip()
-                    if not _wurl and ld.get("domain"):
-                        _dom = str(ld["domain"]).strip().lower()
-                        if _dom and _dom not in ("gmail.com", "yahoo.com", "hotmail.com", "outlook.com"):
-                            _wurl = f"https://{_dom}"
+                    _wurl = _sanitize_public_site_url(ld.get("website_url"), ld.get("domain") and f"a@{ld.get('domain')}" or "")
                     meta = {
                         "quality_tag": ld.get("quality_tag", "TIER-1-ESTIMATING"),
                         "priority_score": ld.get("priority_score", 85),
@@ -1256,11 +1272,7 @@ def get_kanban_leads(
                 item.setdefault("quality_tag", "TIER-1-ESTIMATING")
                 item.setdefault("priority_score", 85)
                 item.setdefault("tech_stack", [])
-            if not item.get("website_url") and "@" in str(item.get("recipient") or ""):
-                _edom = str(item["recipient"]).split("@")[-1].strip().lower()
-                if _edom and _edom not in ("gmail.com", "yahoo.com", "hotmail.com", "outlook.com"):
-                    item["website_url"] = f"https://{_edom}"
-            item.setdefault("website_url", "")
+            item["website_url"] = _sanitize_public_site_url(item.get("website_url"), item.get("recipient") or "")
             if not str(item.get("phone_number") or "").strip():
                 item["phone_number"] = "N/A"
             else:
@@ -1396,10 +1408,8 @@ def get_kanban_leads(
             if _ml_eng and _ml_eng.db is not None and lead_ids:
                 for _mld in _ml_eng.db.leads.find({"lead_id": {"$in": lead_ids}}, {"lead_id": 1, "website_url": 1, "domain": 1}):
                     _l_id = _mld.get("lead_id")
-                    _l_url = (_mld.get("website_url") or "").strip()
                     _l_dom = (_mld.get("domain") or "").strip().lower()
-                    if not _l_url and _l_dom and _l_dom not in _pub_webmail_doms:
-                        _l_url = f"https://{_l_dom}"
+                    _l_url = _sanitize_public_site_url(_mld.get("website_url"), _l_dom and f"a@{_l_dom}" or "")
                     if _l_id and _l_url:
                         mongo_lead_urls[_l_id] = _l_url
         except Exception:
@@ -1414,17 +1424,10 @@ def get_kanban_leads(
                 item.setdefault("quality_tag", "TIER-1-ESTIMATING")
                 item.setdefault("priority_score", 85)
                 item.setdefault("tech_stack", [])
-            cur_site = (item.get("website_url") or "").strip()
-            cur_host = re.sub(r'^https?://(www\.)?', '', cur_site.lower()).split("/")[0]
-            if (not cur_site or cur_host in _pub_webmail_doms) and lid in mongo_lead_urls:
-                item["website_url"] = mongo_lead_urls[lid]
-            elif cur_host in _pub_webmail_doms:
-                item["website_url"] = ""
-            if not item.get("website_url") and "@" in str(item.get("recipient") or ""):
-                _edom = str(item["recipient"]).split("@")[-1].strip().lower()
-                if _edom and _edom not in _pub_webmail_doms:
-                    item["website_url"] = f"https://{_edom}"
-            item.setdefault("website_url", "")
+            cur_site = _sanitize_public_site_url(item.get("website_url"), "")
+            if not cur_site and lid in mongo_lead_urls:
+                cur_site = mongo_lead_urls[lid]
+            item["website_url"] = _sanitize_public_site_url(cur_site, item.get("recipient") or "")
             if not str(item.get("phone_number") or "").strip():
                 item["phone_number"] = "N/A"
             if not str(item.get("workspace_mode") or "").strip():
@@ -1447,7 +1450,7 @@ def get_pending_outreach_approvals(
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
     op_id = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
-    return gate.get_pending_approvals(
+    items = gate.get_pending_approvals(
         operator_id=op_id,
         owner_username=owner_u,
         tenant_id=tenant_id,
@@ -1455,6 +1458,10 @@ def get_pending_outreach_approvals(
         current_user=current_user,
         workspace_mode=workspace_mode,
     )
+    for it in items:
+        if isinstance(it, dict):
+            it["website_url"] = _sanitize_public_site_url(it.get("website_url"), it.get("recipient") or "")
+    return items
 
 
 @router.post("/outreach/approve")
@@ -2839,6 +2846,65 @@ def get_hot_leads(
                 flags=re.IGNORECASE,
             ).strip() or it["company_name"]
     return items
+
+
+@router.delete("/outreach/replies/{reply_id}")
+@router.delete("/outreach/hot-leads/{reply_id}")
+def delete_hot_lead_reply(reply_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Deletes a reply/hot-lead card strictly within user scope and cleans up orphan lead references."""
+    tenant_id = (current_user.get("tenant_id") or current_user.get("id") or "").strip()
+    op_id = (current_user.get("id") or "").strip()
+    owner_u = (current_user.get("username") or "").strip().lower()
+    is_admin = current_user.get("role") == "admin"
+
+    deleted_reply = None
+    try:
+        mongo = get_mongo_engine()
+        if mongo and mongo.db is not None:
+            q: Dict[str, Any] = {"id": reply_id}
+            if not is_admin:
+                tf = mongo._build_tenant_filter(owner_username=owner_u, operator_id=op_id, tenant_id=tenant_id)
+                if tf:
+                    q = {"$and": [q, tf]}
+            doc = mongo.db.inbox_replies.find_one(q)
+            if doc:
+                deleted_reply = dict(doc)
+                deleted_reply.pop("_id", None)
+                mongo.db.inbox_replies.delete_many({"id": reply_id})
+                qid = (deleted_reply.get("queue_id") or "").strip()
+                lid = (deleted_reply.get("lead_id") or "").strip()
+                if qid:
+                    mongo.db.outreach.update_many(
+                        {"$or": [{"id": qid}, {"queue_id": qid}], "status": "HOT_LEAD"},
+                        {"$set": {"status": "SENT", "is_hot_lead": 0}},
+                    )
+                if lid and mongo.db.outreach.count_documents({"lead_id": lid}) == 0:
+                    mongo.db.leads.delete_many({"$or": [{"lead_id": lid}, {"id": lid}]})
+    except Exception as ex:
+        logger.warning(f"[DELETE REPLY] Mongo error: {ex}")
+
+    with get_db_engine().get_connection() as conn:
+        row = conn.execute("SELECT id, lead_id, operator_id, owner_username, tenant_id FROM inbox_replies WHERE id = ?", (reply_id,)).fetchone()
+        if row:
+            rd = dict(row)
+            if not is_admin:
+                r_op = (rd.get("operator_id") or "").strip()
+                r_own = (rd.get("owner_username") or "").strip().lower()
+                r_tid = (rd.get("tenant_id") or "").strip()
+                if op_id not in (r_op, r_tid) and owner_u != r_own and tenant_id not in (r_op, r_tid):
+                    raise HTTPException(status_code=403, detail="Unauthorized to delete this reply.")
+            if not deleted_reply:
+                deleted_reply = rd
+            conn.execute("DELETE FROM inbox_replies WHERE id = ?", (reply_id,))
+            lid_sq = (rd.get("lead_id") or "").strip()
+            if lid_sq:
+                conn.execute("UPDATE outreach_queue SET status = 'SENT', is_hot_lead = 0 WHERE lead_id = ? AND status = 'HOT_LEAD'", (lid_sq,))
+            conn.commit()
+
+    if not deleted_reply:
+        raise HTTPException(status_code=404, detail=f"Reply '{reply_id}' not found.")
+
+    return {"success": True, "deleted_id": reply_id, "lead_id": deleted_reply.get("lead_id")}
 
 
 @router.post("/outreach/send-hot-reply")

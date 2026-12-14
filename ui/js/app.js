@@ -2445,6 +2445,36 @@ function doPost(e) {
     }
   };
 
+  const handleDeleteHotLead = async (hl) => {
+    if (!hl || !hl.id) return;
+    try {
+      const targetEndpoint = hl.sender_email
+        ? `${API_BASE}/api/outreach/replies/${encodeURIComponent(hl.id)}`
+        : `${API_BASE}/api/outreach/queue/${encodeURIComponent(hl.queue_id || hl.id)}`;
+      const resp = await fetch(targetEndpoint, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (!resp.ok && hl.sender_email && hl.queue_id) {
+        await fetch(`${API_BASE}/api/outreach/queue/${encodeURIComponent(hl.queue_id)}`, {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${token}` }
+        });
+      }
+      setHotLeads(prev => prev.filter(h => h.id !== hl.id && !(hl.queue_id && h.queue_id === hl.queue_id)));
+      setPromotedToHotLeadIds(prev => {
+        const next = new Set(prev);
+        next.delete(hl.id);
+        if (hl.queue_id) next.delete(hl.queue_id);
+        return next;
+      });
+      setAlertBanner({ type: "success", message: `Removed hot lead alert for ${cleanCompanyDisplay(hl.company_name, hl.sender_email || hl.recipient)}.` });
+      fetchData();
+    } catch (e) {
+      setAlertBanner({ type: "danger", message: "Failed to remove hot lead item." });
+    }
+  };
+
   // ---------------------------------------------------------------------------
   // INBOX ROTATOR HANDLERS (Google / Microsoft 365 / Custom SMTP)
   // ---------------------------------------------------------------------------
@@ -5150,12 +5180,22 @@ function doPost(e) {
                         <p className="text-xs font-mono text-theme-accent mt-0.5">{hl.sender_email}</p>
                       </div>
 
-                      <button
-                        onClick={() => handleOpenHotLeadModal(hl)}
-                        className="btn btn-danger btn-sm"
-                      >
-                        ⚡ 1-Click AI Response
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={() => handleOpenHotLeadModal(hl)}
+                          className="btn btn-danger btn-sm"
+                        >
+                          ⚡ 1-Click AI Response
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteHotLead(hl)}
+                          title="Dismiss & Delete Hot Lead"
+                          className="btn btn-secondary btn-sm px-2.5 text-theme-muted hover:text-theme-danger"
+                        >
+                          🗑️
+                        </button>
+                      </div>
                     </div>
 
                     <div className="bg-elevated p-3 rounded-md border-theme text-xs font-mono">
@@ -8676,8 +8716,8 @@ function doPost(e) {
                   <div className="bg-elevated p-3 rounded border border-[var(--border-subtle)]">
                     <h4 className="font-semibold text-theme-primary mb-1">100% Deliverability Webhook Relay</h4>
                     <p>
-                      Deploy this 20-line Google Apps Script to relay emails directly through Google's native IP pool.
-                      Guarantees zero IP blocklisting or Railway datacenter reputation flags.
+                      Deploy this Google Apps Script to relay emails directly through Google's native IP pool.
+                      Guarantees zero IP blocklisting or cloud datacenter reputation flags.
                     </p>
                   </div>
 
@@ -8703,6 +8743,8 @@ function doPost(e) {
                     <li>Click <strong>Deploy ➔ New deployment</strong>. Click the gear icon and select <strong>Web app</strong>.</li>
                     <li>Set <strong>Execute as:</strong> <em>Me</em> and <strong>Who has access:</strong> <em>Anyone</em>.</li>
                     <li>Click <strong>Deploy</strong>, authorize permissions, and copy the <strong>Web App URL</strong> into the Nexus-Pulse mailbox form.</li>
+                    <li className="text-theme-accent"><strong>Updating an existing script?</strong> Click <strong>Deploy ➔ Manage deployments ➔ Edit (pencil icon) ➔ New version ➔ Deploy</strong> (saving Code.gs alone does not activate changes at the live URL).</li>
+                    <li className="text-theme-secondary"><strong>Inbox Tip:</strong> Use your real full name as the Mailbox Display Name (e.g. <em>Huddair Sajjad</em>) and keep cold messages short &amp; link-free without <em>&quot;reply STOP&quot;</em> footers.</li>
                   </ol>
                 </div>
               )}

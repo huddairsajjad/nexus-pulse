@@ -48,6 +48,20 @@ class TemplateManager:
         if found_triggers:
             warnings.append(f"High-risk spam words detected: {', '.join(found_triggers[:3])}")
 
+        legacy_stop_warn = bool(re.search(r"reply\s+['\"]?stop['\"]?\s+to\s+opt\s+out|prefer\s+not\s+to\s+receive\s+future\s+emails", body_lower))
+        if legacy_stop_warn:
+            warnings.append("Legacy mass-mailer 'reply STOP to opt out' footer detected — triggers Gmail Spam filters.")
+
+        template_subj_warn = "commercial estimation & tenders" in sub_lower
+        if template_subj_warn:
+            warnings.append("Generic 'Commercial Estimation & Tenders' template subject detected — use a short 1:1 subject line.")
+
+        b2b_pitch_terms = ["estimating team", "tender packages", "bill-of-quantities", "bills of quantities", "bid estimates", "takeoffs", "outside estimating support"]
+        matched_pitch_terms = [t for t in b2b_pitch_terms if t in body_lower]
+        dense_pitch_warn = len(matched_pitch_terms) >= 3
+        if dense_pitch_warn:
+            warnings.append("Dense B2B cold-pitch phrasing detected — simplify to 1:1 conversational language.")
+
         if re.search(r'https?://|www\.', subject or "", re.IGNORECASE):
             warnings.append("Subject contains URL/link. Never include links in subject lines.")
 
@@ -77,6 +91,9 @@ class TemplateManager:
             0,
             100
             - (len(found_triggers) * 20)
+            - (15 if legacy_stop_warn else 0)
+            - (10 if template_subj_warn else 0)
+            - (15 if dense_pitch_warn else 0)
             - (15 if (subject or "").count("!") > 1 else 0)
             - (10 if len(caps_words) >= 3 else 0)
             - (25 if (len(letters) >= 8 and (upper_count / len(letters)) >= 0.6) else 0),
@@ -98,6 +115,18 @@ class TemplateManager:
         """
         clean_subj = (subject or "").strip()
         clean_body = (body or "").strip()
+
+        # Strip fake reply/forward prefixes accidentally used on initial cold subjects
+        clean_subj = re.sub(r'^(?:(?:re|fw|fwd)\s*:\s*)+', '', clean_subj, flags=re.IGNORECASE).strip()
+
+        # Neutralize legacy automated mass-mailer opt-out boilerplate into natural 1:1 closing
+        clean_body = re.sub(
+            r"\n*-{3,}\s*\n*If you prefer not to receive future emails,?\s*please reply\s+['\"]?STOP['\"]?\s+to opt out\.?",
+            "\n\nLet me know if you'd prefer I not follow up.",
+            clean_body,
+            flags=re.IGNORECASE,
+        ).strip()
+        clean_body = re.sub(r'\n{3,}', '\n\n', clean_body)
 
         # Strip links from subject
         clean_subj = re.sub(r'https?://\S+|www\.\S+', '', clean_subj, flags=re.IGNORECASE).strip()
@@ -753,14 +782,14 @@ class TemplateManager:
             body_tpl = row["body_template"]
         else:
             # Conversational link-free 1:1 plain-text default template tuned for Primary Inbox placement
-            subject_tpl = "Quick question regarding {{company_name}}"
+            subject_tpl = "{Quick question about|Intro from H.Huddair -} {{company_name}}"
             body_tpl = (
                 "Hi {{company_name}} team,\n\n"
-                "I'm reaching out to see if your estimating team ever needs extra support on {{niche}} takeoffs or tender packages.\n\n"
-                "We help contractors in {{country}} turn around clean bills of quantities and bid estimates quickly.\n\n"
-                "Could you point me to the right person on your team who reviews outside estimating support?\n\n"
-                "Best regards,\n"
-                "Estimation Support Team\n\n"
+                "Do you ever bring in external estimating help when {{niche}} bidding gets busy?\n\n"
+                "We support contractors in {{country}} with project pricing and bid prep on an as-needed basis.\n\n"
+                "Happy to share how we work if you are the right contact — otherwise feel free to point me to whoever handles this.\n\n"
+                "Best,\n"
+                "H.Huddair\n\n"
                 "Let me know if you'd prefer I not follow up."
             )
 

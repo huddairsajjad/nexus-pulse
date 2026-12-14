@@ -1900,6 +1900,149 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
             if self.mongo and self.mongo.db is not None:
                 self.mongo.db.outreach.delete_many({"operator_id": f"nop_{self.tag}"})
 
+    def test_22_deliverability_stop_sanitization_public_url_and_orphan_cleanup(self):
+        """
+        Verifies Phase 1/Mode 1 live web observations are fixed:
+        1. analyze_spam_triggers flags legacy STOP/template spam signatures; sanitize_content neutralizes them + Re: prefixes.
+        2. Dispatching a legacy template over Webhook strips STOP boilerplate and includes non-empty message_id.
+        3. Public webmail website_url (https://gmail.com) is stripped in queue_outreach, /outreach/pending, and /kanban/leads.
+        4. Deleting queue items or hot-lead replies cascades to inbox_replies and orphaned leads cleanly.
+        """
+        from core.outreach.reply_listener import get_reply_listener
+
+        # 1. Spam analyzer & sanitizer
+        legacy_subj = "Re: Commercial Estimation & Tenders - Acme Builders"
+        legacy_body = "Hi team,\nWe help with takeoffs.\n\n---\nIf you prefer not to receive future emails, please reply 'STOP' to opt out."
+        trig = self.tpl_mgr.analyze_spam_triggers(legacy_subj, legacy_body)
+        self.assertFalse(trig["is_safe"])
+        self.assertLess(trig["score"], 100)
+        san = self.tpl_mgr.sanitize_content(legacy_subj, legacy_body)
+        self.assertFalse(san["subject"].lower().startswith("re:"))
+        self.assertNotIn("reply 'stop'", san["body"].lower())
+        self.assertIn("prefer I not follow up", san["body"])
+
+        # 2. Setup Admin operator + mailbox + queue item with explicit https://gmail.com + legacy STOP body
+        adm_id = f"adm_obs_{self.tag}"
+        adm_user = f"admob_{self.tag}"
+        adm_tok = create_access_token(adm_id, adm_user, "admin", "Obs Admin")
+        adm_hdrs = {"Authorization": f"Bearer {adm_tok}"}
+
+        mb = self.rotator.enroll_mailbox(
+            email_address=f"obs_{self.tag}@gmail.com",
+            display_name="Huddair Sajjad",
+            daily_limit=45,
+            operator_id=adm_id,
+            owner_username=adm_user,
+            tenant_id=adm_id,
+            provider="google",
+            smtp_password="app-pass-16chars",
+            webhook_url="https://script.google.com/macros/s/obs_test/exec",
+        )
+        lead_id = f"gmail.com_prospect_{self.tag}@gmail.com"
+        self.mongo.insert_lead({
+            "lead_id": lead_id,
+            "domain": "gmail.com",
+            "website_url": "https://gmail.com",
+            "primary_email": f"prospect_{self.tag}@gmail.com",
+            "company_name": "Obs Builders",
+            "workspace_mode": "google",
+            "operator_id": adm_id,
+            "owner_username": adm_user,
+            "tenant_id": adm_id,
+        })
+        q = self.gate.queue_outreach(
+            lead_id=lead_id,
+            company_name="Obs Builders",
+            recipient=f"prospect_{self.tag}@gmail.com",
+            country="United States",
+            niche="Roofing",
+            custom_subject=legacy_subj,
+            custom_body=legacy_body,
+            operator_id=adm_id,
+            owner_username=adm_user,
+            tenant_id=adm_id,
+            website_url="https://gmail.com",
+        )
+        qid = q["queue_id"]
+        try:
+            # Verify /outreach/pending & /kanban/leads strip https://gmail.com -> ""
+            pend_r = self.client.get("/api/outreach/pending?workspace_mode=google", headers=adm_hdrs)
+            self.assertEqual(pend_r.status_code, 200)
+            p_match = next((x for x in pend_r.json() if x.get("queue_id") == qid), None)
+            self.assertIsNotNone(p_match)
+            self.assertEqual(p_match.get("website_url", ""), "")
+
+            kb_r = self.client.get("/api/kanban/leads?workspace_mode=google", headers=adm_hdrs)
+            self.assertEqual(kb_r.status_code, 200)
+            k_match = next((x for x in kb_r.json() if x.get("queue_id") == qid), None)
+            self.assertIsNotNone(k_match)
+            self.assertEqual(k_match.get("website_url", ""), "")
+
+            # Dispatch via mocked webhook: assert STOP stripped and message_id populated
+            self.gate.approve_outreach_item(qid, approver=adm_user, operator_id=adm_id, owner_username=adm_user, tenant_id=adm_id)
+            captured_payloads = []
+
+            def _fake_wh(url, payload, max_retries=2):
+                captured_payloads.append(payload)
+                return {"status": "SUCCESS"}
+
+            with patch("core.outreach.approval_gate._send_webhook_request", side_effect=_fake_wh):
+                d_res = self.gate.dispatch_approved_outreach(
+                    qid, operator_id=adm_id, owner_username=adm_user, bypass_window=True, tenant_id=adm_id
+                )
+                self.assertTrue(d_res["success"], d_res)
+            self.assertEqual(len(captured_payloads), 1)
+            wh_p = captured_payloads[0]
+            self.assertTrue(bool(wh_p.get("message_id")))
+            self.assertNotIn("reply 'stop'", wh_p["body"].lower())
+            self.assertFalse(wh_p["subject"].lower().startswith("re:"))
+
+            # Record a hot-lead reply, then delete queue item -> verify reply & unreferenced lead cascade away
+            listener = get_reply_listener()
+            rep = listener.process_incoming_reply(
+                sender_email=f"prospect_{self.tag}@gmail.com",
+                subject="Re: Commercial Estimation & Tenders - Acme Builders",
+                body="Yes I am interested",
+                operator_id=adm_id,
+                owner_username=adm_user,
+                tenant_id=adm_id,
+            )
+            rep_id = rep["reply_id"]
+            self.assertIsNotNone(self.mongo.db.inbox_replies.find_one({"id": rep_id}))
+
+            del_q = self.client.delete(f"/api/outreach/queue/{qid}", headers=adm_hdrs)
+            self.assertEqual(del_q.status_code, 200)
+            self.assertIsNone(self.mongo.db.inbox_replies.find_one({"id": rep_id}))
+            self.assertIsNone(self.mongo.db.leads.find_one({"lead_id": lead_id}))
+
+            # Verify DELETE /api/outreach/replies/{reply_id} cleans up orphan replies too
+            orphan_rid = f"orph_{self.tag}"
+            self.mongo.db.inbox_replies.insert_one({
+                "id": orphan_rid,
+                "lead_id": f"orph_lead_{self.tag}",
+                "queue_id": f"gone_q_{self.tag}",
+                "sender_email": f"orph_{self.tag}@gmail.com",
+                "company_name": "Orphan Co",
+                "status": "HOT_LEAD",
+                "is_hot_lead": 1,
+                "operator_id": adm_id,
+                "owner_username": adm_user,
+                "tenant_id": adm_id,
+                "workspace_mode": "google",
+            })
+            del_rep = self.client.delete(f"/api/outreach/replies/{orphan_rid}", headers=adm_hdrs)
+            self.assertEqual(del_rep.status_code, 200)
+            self.assertIsNone(self.mongo.db.inbox_replies.find_one({"id": orphan_rid}))
+        finally:
+            with self.db.get_connection() as conn:
+                for tbl in ("outreach_queue", "mailbox_rotator", "inbox_replies", "vault_leads"):
+                    conn.execute(f"DELETE FROM {tbl} WHERE operator_id = ?", (adm_id,))
+                conn.execute("DELETE FROM followup_sequences WHERE recipient_email = ?", (f"prospect_{self.tag}@gmail.com",))
+                conn.commit()
+            if self.mongo and self.mongo.db is not None:
+                for coll in ("outreach", "leads", "mailboxes", "inbox_replies", "logs"):
+                    self.mongo.db[coll].delete_many({"operator_id": adm_id})
+
 
 if __name__ == "__main__":
     unittest.main()

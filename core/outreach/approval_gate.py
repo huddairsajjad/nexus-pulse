@@ -75,6 +75,24 @@ def _strip_contact_prefix(name: Optional[str], domain: str = "") -> str:
     return raw
 
 
+def _sanitize_website_url(website_url: Optional[str], domain: Optional[str] = None) -> str:
+    """Normalizes website_url and returns '' for public webmail domains such as gmail.com."""
+    raw = str(website_url or "").strip()
+    if raw:
+        try:
+            parsed = urllib.parse.urlparse(raw if "://" in raw else f"https://{raw}")
+            host = (parsed.netloc or "").split(":")[0].lower().lstrip("www.")
+            if host and is_public_email_domain(host):
+                return ""
+        except Exception:
+            pass
+        return raw
+    dom = str(domain or "").strip().lower().lstrip("www.")
+    if dom and not is_public_email_domain(dom):
+        return f"https://{dom}"
+    return ""
+
+
 def _decode_and_clean_phone(raw_phone: Optional[str]) -> str:
     """Decodes URL-encoded phone strings (e.g. %2B61...) into clean readable numbers."""
     s = urllib.parse.unquote(str(raw_phone or "").strip())
@@ -310,7 +328,7 @@ class HumanApprovalGate:
             body = rendered["body"]
 
         eff_mode = (workspace_mode or "google").strip().lower() or "google"
-        eff_site = (website_url or (f"https://{domain}" if (domain and not is_public_email_domain(domain)) else "")).strip()
+        eff_site = _sanitize_website_url(website_url, domain)
         eff_phone = _decode_and_clean_phone(phone_number)
 
         # Automatically map lead to matching available mailbox for this user & mode
@@ -613,7 +631,7 @@ class HumanApprovalGate:
         owner = (owner_username or "").strip().lower()
         t_id = (tenant_id or "").strip()
         with self.db.get_connection() as conn:
-            row = conn.execute("SELECT id, operator_id, owner_username, recipient, company_name, tenant_id FROM outreach_queue WHERE id = ?", (queue_id,)).fetchone()
+            row = conn.execute("SELECT id, lead_id, operator_id, owner_username, recipient, company_name, tenant_id FROM outreach_queue WHERE id = ?", (queue_id,)).fetchone()
             if not row:
                 row = self._hydrate_row_from_mongo(conn, queue_id)
             if not row:
@@ -621,12 +639,23 @@ class HumanApprovalGate:
             row_dict = dict(row)
             self._assert_tenant_access(row_dict, op_id, owner, action_label="delete outreach", tenant_id=t_id)
             conn.execute("DELETE FROM outreach_queue WHERE id = ?", (queue_id,))
+            try:
+                conn.execute("DELETE FROM inbox_replies WHERE queue_id = ?", (queue_id,))
+            except Exception:
+                pass
             conn.commit()
 
+        target_lid = (row_dict.get("lead_id") or "").strip()
         try:
             from database.mongo_engine import get_mongo_engine
             mongo = get_mongo_engine()
-            mongo.db["outreach"].delete_many({"$or": [{"id": queue_id}, {"queue_id": queue_id}]})
+            if mongo and mongo.db is not None:
+                mongo.db["outreach"].delete_many({"$or": [{"id": queue_id}, {"queue_id": queue_id}]})
+                mongo.db["inbox_replies"].delete_many({"queue_id": queue_id})
+                if target_lid:
+                    rem = mongo.db["outreach"].count_documents({"lead_id": target_lid})
+                    if rem == 0:
+                        mongo.db["leads"].delete_many({"$or": [{"lead_id": target_lid}, {"id": target_lid}]})
         except Exception:
             pass
 
@@ -1119,11 +1148,11 @@ class HumanApprovalGate:
                 # Anti-Spam Spintax + Link-Free Plain-Text Sanitization (FIX-SPAM):
                 raw_subj = self.template_manager.resolve_spintax(row["subject"] or "", seed=queue_id)
                 raw_body = self.template_manager.resolve_spintax(row["message_body"] or "", seed=queue_id)
-                msg_body = strip_links_and_html(raw_body)
+                sanitized = self.template_manager.sanitize_content(raw_subj, strip_links_and_html(raw_body))
+                clean_subject = sanitized["subject"]
+                msg_body = sanitized["body"]
                 if not re.search(r"reply\s+['\"]?stop['\"]?|prefer\s+(?:not|i\s+don'?t)|not\s+follow\s+up|opt[- ]?out|unsubscribe", msg_body, re.IGNORECASE):
                     msg_body = msg_body.rstrip() + "\n\nLet me know if you'd prefer I not follow up."
-
-                clean_subject = self.template_manager.sanitize_content(raw_subj, msg_body)["subject"]
                 recip_actual = recip_clean
                 tracking_id = row["tracking_id"] or str(uuid.uuid4())
                 env_webhook = (
@@ -1163,7 +1192,7 @@ class HumanApprovalGate:
                     m["Message-ID"] = mid
                     return m, mid
 
-                def _try_webhook(url_wh: str, from_addr: str, disp: str, prov_name: str, reply_addr: str) -> tuple[bool, Optional[str]]:
+                def _try_webhook(url_wh: str, from_addr: str, disp: str, prov_name: str, reply_addr: str, msg_id: str = "") -> tuple[bool, Optional[str]]:
                     payload = {
                         "secret": webhook_secret,
                         "to": recip_actual,
@@ -1173,7 +1202,7 @@ class HumanApprovalGate:
                         "sender_name": disp or "H.Huddair",
                         "from_email": from_addr,
                         "reply_to": reply_addr or from_addr,
-                        "message_id": c_mid if "c_mid" in locals() else "",
+                        "message_id": msg_id or "",
                         "provider": prov_name,
                     }
                     try:
@@ -1237,7 +1266,7 @@ class HumanApprovalGate:
                     is_google_prov = c_prov in ("google", "")
                     first_wh = (c_wh or (env_webhook if allow_env_wh_first else "")) if is_google_prov else ""
                     if first_wh:
-                        ok_w, w_err = _try_webhook(first_wh, c_sender, c_disp, c_prov, c_reply_to)
+                        ok_w, w_err = _try_webhook(first_wh, c_sender, c_disp, c_prov, c_reply_to, c_mid)
                         if ok_w:
                             return True, "WEBHOOK", None, None, c_mid
                         c_wh_err = w_err
@@ -1305,12 +1334,12 @@ class HumanApprovalGate:
 
                     # Google ONLY: env webhook fallback if Gmail SMTP failed; M365/Custom ONLY use explicit platform OUTBOUND_RELAY_WEBHOOK_URL if set
                     if is_google_prov and not c_wh and env_webhook and env_webhook != first_wh:
-                        ok_rel, rel_err = _try_webhook(env_webhook, c_sender, c_disp, c_prov, c_reply_to)
+                        ok_rel, rel_err = _try_webhook(env_webhook, c_sender, c_disp, c_prov, c_reply_to, c_mid)
                         if ok_rel:
                             return True, "WEBHOOK_RELAY", None, None, c_mid
                         c_wh_err = rel_err or c_wh_err
                     elif not is_google_prov and platform_relay_url:
-                        ok_rel, rel_err = _try_webhook(platform_relay_url, c_sender, c_disp, c_prov, c_reply_to)
+                        ok_rel, rel_err = _try_webhook(platform_relay_url, c_sender, c_disp, c_prov, c_reply_to, c_mid)
                         if ok_rel:
                             return True, "HTTPS_RELAY", None, None, c_mid
                         c_wh_err = rel_err or c_wh_err

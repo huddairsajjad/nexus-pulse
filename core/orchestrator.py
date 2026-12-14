@@ -20,7 +20,7 @@ from core.hygiene.zero_bounce_shield import get_hygiene_shield
 from database.deduplication_shield import get_dedup_shield
 from vault.vault_manager import get_vault_manager
 from core.models import Lead, HygieneStatus, EmailTier
-from core.outreach.blacklist_manager import get_blacklist_manager
+from core.outreach.blacklist_manager import get_blacklist_manager, is_public_email_domain
 from core.outreach.reply_listener import get_reply_listener
 from core.hygiene.lead_validator import LeadValidationFilter
 from database.db_engine import get_db_engine
@@ -251,7 +251,16 @@ class NexusPulseOrchestrator:
         lead_mode = (getattr(raw_lead, "workspace_mode", None) or (raw_lead.metadata or {}).get("workspace_mode") or "google").strip().lower()
         phone_list = [str(p).strip() for p in (raw_lead.phone_numbers or []) if str(p).strip()]
         primary_phone = phone_list[0] if phone_list else "N/A"
-        site_url = (raw_lead.website_url or (f"https://{raw_lead.domain}" if raw_lead.domain else "")).strip()
+        raw_site = (raw_lead.website_url or (f"https://{raw_lead.domain}" if raw_lead.domain else "")).strip()
+        site_url = raw_site
+        if raw_site:
+            try:
+                import urllib.parse as _up_orch
+                _host = (_up_orch.urlparse(raw_site if "://" in raw_site else f"https://{raw_site}").netloc or "").split(":")[0].lower().lstrip("www.")
+                if _host and is_public_email_domain(_host):
+                    site_url = ""
+            except Exception:
+                pass
         try:
             from database.mongo_engine import get_mongo_engine
             mongo = get_mongo_engine()
