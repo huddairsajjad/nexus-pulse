@@ -112,6 +112,42 @@ def resolve_m365_tenant(mb: Optional[Dict[str, Any]] = None, email_address: str 
     return "common"
 
 
+def resolve_m365_defaults(
+    email_address: str = "",
+    existing_mb: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Returns effective Microsoft 365 / Azure OAuth defaults (non-secret client/tenant + status)
+    using saved mailbox settings first, then environment variables (M365_CLIENT_ID / M365_TENANT_ID),
+    and finally domain-aware 'consumers' vs 'common' tenant resolution.
+    """
+    mb_d = existing_mb if isinstance(existing_mb, dict) else {}
+    eff_client_id = (
+        (mb_d.get("oauth_client_id") or "")
+        or (mb_d.get("m365_client_id") or "")
+        or os.getenv("M365_CLIENT_ID", "")
+        or M365_PUBLIC_CLIENT_ID
+    ).strip()
+    eff_tenant_id = resolve_m365_tenant(mb_d, email_address)
+    has_secret = bool(
+        (mb_d.get("has_oauth_client_secret"))
+        or (mb_d.get("oauth_client_secret") or "").strip()
+        or (mb_d.get("m365_client_secret") or "").strip()
+        or os.getenv("M365_CLIENT_SECRET", "").strip()
+    )
+    return {
+        "oauth_client_id": eff_client_id,
+        "oauth_tenant_id": eff_tenant_id,
+        "has_oauth_client_secret": has_secret,
+        "m365_oauth_configured": bool(eff_client_id),
+        "oauth_source": (
+            "mailbox"
+            if (mb_d.get("oauth_client_id") or mb_d.get("m365_client_id"))
+            else ("env" if (os.getenv("M365_CLIENT_ID", "").strip() or M365_PUBLIC_CLIENT_ID) else "none")
+        ),
+    }
+
+
 def acquire_m365_token(mb: Dict[str, Any], client: Optional[httpx.Client] = None) -> Dict[str, Any]:
     """
     Acquires a valid Microsoft Graph Bearer access_token purely over HTTPS (Port 443).

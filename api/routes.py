@@ -1842,6 +1842,27 @@ def get_target_timezone_preview(
 # -------------------------------------------------------------
 # 9. INBOX ROTATOR (MULTI-TENANT ENROLLMENT & LOAD BALANCING)
 # -------------------------------------------------------------
+@router.get("/mailboxes/m365/defaults")
+def get_m365_oauth_defaults(
+    email: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Returns effective saved/server Microsoft 365 OAuth defaults without leaking secrets."""
+    from core.outreach.m365_graph import resolve_m365_defaults
+    saved_mb = None
+    try:
+        mongo = get_mongo_engine()
+        if mongo and mongo.db is not None:
+            mbs = mongo.find_mailboxes(current_user=current_user, include_secrets=False)
+            saved_mb = next(
+                (m for m in mbs if (m.get("provider") or "").lower() == "microsoft365" and (m.get("oauth_client_id") or m.get("oauth_tenant_id"))),
+                next((m for m in mbs if (m.get("provider") or "").lower() == "microsoft365"), None),
+            )
+    except Exception:
+        saved_mb = None
+    return resolve_m365_defaults(email or (saved_mb or {}).get("email_address", ""), saved_mb)
+
+
 @router.get("/outreach/mailboxes")
 @router.get("/mailboxes")
 def list_enrolled_mailboxes(
@@ -2018,15 +2039,15 @@ def update_mailbox(mailbox_id: str, req: MailboxUpdateRequest, current_user: Dic
         if req.imap_password is not None and req.imap_password.strip() and req.imap_password.strip() != "[REDACTED]":
             fields.append("imap_password = ?"); values.append(req.imap_password.strip())
             mongo_updates["imap_password"] = req.imap_password.strip()
-        if req.smtp_security is not None:
+        if req.smtp_security is not None and req.smtp_security.strip():
             mongo_updates["smtp_security"] = req.smtp_security.strip().lower()
-        if req.imap_security is not None:
+        if req.imap_security is not None and req.imap_security.strip():
             mongo_updates["imap_security"] = req.imap_security.strip().lower()
-        if req.oauth_client_id is not None:
+        if req.oauth_client_id is not None and req.oauth_client_id.strip():
             mongo_updates["oauth_client_id"] = req.oauth_client_id.strip()
         if req.oauth_client_secret is not None and req.oauth_client_secret.strip() and req.oauth_client_secret.strip() != "[REDACTED]":
             mongo_updates["oauth_client_secret"] = req.oauth_client_secret.strip()
-        if req.oauth_tenant_id is not None:
+        if req.oauth_tenant_id is not None and req.oauth_tenant_id.strip():
             mongo_updates["oauth_tenant_id"] = req.oauth_tenant_id.strip()
 
         eff_upd_prov = (req.provider or existing.get("provider") or "").strip().lower()
@@ -2133,6 +2154,7 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
         build_smtp_transport_candidates,
         classify_mail_error,
         compute_mailbox_health,
+        prioritize_reachable_endpoints,
         resolve_provider_defaults,
     )
     prov_defs = resolve_provider_defaults(email_addr, provider=provider_val, smtp_host=smtp_host, smtp_port=smtp_port, imap_host=imap_host, imap_port=imap_port)
@@ -2307,7 +2329,10 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
         last_ih, last_ip = imap_host, imap_port
         imap_deadline = time.monotonic() + (12.0 if eff_prov == "custom_smtp" else 10.0)
         max_icands = 8 if eff_prov == "custom_smtp" else 4
-        for c_host, c_port, c_sec in build_imap_transport_candidates(email_addr, provider=eff_prov, primary_host=imap_host, primary_port=imap_port, primary_security=mb.get("imap_security", ""))[:max_icands]:
+        imap_cands = build_imap_transport_candidates(email_addr, provider=eff_prov, primary_host=imap_host, primary_port=imap_port, primary_security=mb.get("imap_security", ""))
+        if eff_prov == "custom_smtp":
+            imap_cands = prioritize_reachable_endpoints(imap_cands, timeout=1.6, max_probe=8)
+        for c_host, c_port, c_sec in imap_cands[:max_icands]:
             if time.monotonic() >= imap_deadline:
                 last_ie = TimeoutError("IMAP connection test exceeded budget")
                 break
@@ -2350,7 +2375,10 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
         last_sh, last_sp = smtp_host, smtp_port
         smtp_deadline = time.monotonic() + (14.0 if eff_prov == "custom_smtp" else 10.0)
         max_scands = 10 if eff_prov == "custom_smtp" else 4
-        for s_host, s_port, s_sec in build_smtp_transport_candidates(email_addr, provider=eff_prov, primary_host=smtp_host, primary_port=smtp_port, primary_security=mb.get("smtp_security", ""))[:max_scands]:
+        smtp_cands = build_smtp_transport_candidates(email_addr, provider=eff_prov, primary_host=smtp_host, primary_port=smtp_port, primary_security=mb.get("smtp_security", ""))
+        if eff_prov == "custom_smtp":
+            smtp_cands = prioritize_reachable_endpoints(smtp_cands, timeout=1.6, max_probe=10)
+        for s_host, s_port, s_sec in smtp_cands[:max_scands]:
             if time.monotonic() >= smtp_deadline:
                 last_se = TimeoutError("SMTP connection test exceeded budget")
                 break

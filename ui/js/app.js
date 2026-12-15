@@ -853,6 +853,8 @@ function NexusPulseApp() {
   const [selectedHotLead, setSelectedHotLead] = useState(null);
   const [hotLeadReplyBody, setHotLeadReplyBody] = useState("");
   const [incomingInquiryText, setIncomingInquiryText] = useState("");
+  const [expandedErrorIds, setExpandedErrorIds] = useState({});
+  const [m365SavedDefaults, setM365SavedDefaults] = useState(null);
 
   // Mailbox management modals (Multi-Provider: Google/Gmail, Microsoft 365, Custom SMTP)
   const [isAddMailboxOpen, setIsAddMailboxOpen] = useState(false);
@@ -2478,6 +2480,22 @@ function doPost(e) {
   // ---------------------------------------------------------------------------
   // INBOX ROTATOR HANDLERS (Google / Microsoft 365 / Custom SMTP)
   // ---------------------------------------------------------------------------
+  const fetchM365Defaults = async (emailHint = "") => {
+    if (!token) return null;
+    try {
+      const qs = emailHint ? `?email=${encodeURIComponent(emailHint)}` : "";
+      const r = await fetch(`${API_BASE}/api/mailboxes/m365/defaults${qs}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (!r.ok) return null;
+      const d = await r.json();
+      setM365SavedDefaults(d);
+      return d;
+    } catch (_) {
+      return null;
+    }
+  };
+
   const handleSelectNewMailboxProvider = (prov) => {
     setNewMbProvider(prov);
     setShowNewMbAdvanced(false);
@@ -2493,6 +2511,11 @@ function doPost(e) {
       setNewMbImapHost("graph.microsoft.com");
       setNewMbImapPort("443");
       setNewMbWebhookUrl("");
+      fetchM365Defaults(newMbEmail).then((defs) => {
+        if (!defs) return;
+        if (defs.oauth_client_id) setNewMbOAuthClientId(prev => prev || defs.oauth_client_id);
+        if (defs.oauth_tenant_id) setNewMbOAuthTenantId(prev => prev || defs.oauth_tenant_id);
+      });
     } else {
       // custom_smtp: Email + Password only by default (backend auto-detects 465/587/2525/25 & IMAP 993/143)
       setNewMbHost("");
@@ -2517,7 +2540,14 @@ function doPost(e) {
       setEditMbImapHost("graph.microsoft.com");
       setEditMbImapPort("443");
       setEditMbWebhookUrl("");
+      fetchM365Defaults(editMbEmail).then((defs) => {
+        if (!defs) return;
+        if (defs.oauth_client_id) setEditMbOAuthClientId(prev => prev || defs.oauth_client_id);
+        if (defs.oauth_tenant_id) setEditMbOAuthTenantId(prev => prev || defs.oauth_tenant_id);
+      });
     } else {
+      if (editMbHost === "smtp.gmail.com" || editMbHost === "graph.microsoft.com") setEditMbHost("");
+      if (editMbImapHost === "imap.gmail.com" || editMbImapHost === "graph.microsoft.com") setEditMbImapHost("");
       setEditMbWebhookUrl("");
     }
   };
@@ -2541,20 +2571,20 @@ function doPost(e) {
           email_address: newMbEmail,
           provider: newMbProvider,
           workspace_mode: newMbWorkspaceMode || workspaceModeRef.current || "google",
-          smtp_host: newMbHost,
-          smtp_port: parseInt(newMbPort, 10) || (newMbProvider === "microsoft365" ? 443 : 587),
+          smtp_host: newMbProvider === "custom_smtp" && !showNewMbAdvanced ? "" : newMbHost,
+          smtp_port: parseInt(newMbPort, 10) || (newMbProvider === "microsoft365" ? 443 : (newMbProvider === "custom_smtp" ? 0 : 587)),
           smtp_username: newMbUsername || newMbEmail,
           smtp_password: newMbPassword,
-          imap_host: newMbImapHost,
+          imap_host: newMbProvider === "custom_smtp" && !showNewMbAdvanced ? "" : newMbImapHost,
           imap_port: parseInt(newMbImapPort, 10) || (newMbProvider === "microsoft365" ? 443 : 993),
           imap_username: newMbImapUsername || newMbUsername || newMbEmail,
           imap_password: newMbImapPassword || newMbPassword,
           daily_limit: parseInt(newMbDailyLimit, 10) || 45,
           webhook_url: newMbProvider === "gmail" ? (newMbWebhookUrl || "").trim() : "",
           ...(newMbProvider === "microsoft365" ? {
-            oauth_client_id: (newMbOAuthClientId || "").trim(),
-            oauth_tenant_id: (newMbOAuthTenantId || "").trim(),
-            oauth_client_secret: (newMbOAuthClientSecret || "").trim(),
+            oauth_client_id: (newMbOAuthClientId || m365SavedDefaults?.oauth_client_id || "").trim() || undefined,
+            oauth_tenant_id: (newMbOAuthTenantId || m365SavedDefaults?.oauth_tenant_id || "").trim() || undefined,
+            oauth_client_secret: (newMbOAuthClientSecret || "").trim() || undefined,
           } : {})
         })
       });
@@ -2613,6 +2643,13 @@ function doPost(e) {
     setEditMbOAuthTenantId(mb.oauth_tenant_id || "");
     setEditMbOAuthClientSecret("");
     setShowEditMbAdvanced(false);
+    if (normProv === "microsoft365") {
+      fetchM365Defaults(mb.email_address || "").then((defs) => {
+        if (!defs) return;
+        if (!mb.oauth_client_id && defs.oauth_client_id) setEditMbOAuthClientId(defs.oauth_client_id);
+        if (!mb.oauth_tenant_id && defs.oauth_tenant_id) setEditMbOAuthTenantId(defs.oauth_tenant_id);
+      });
+    }
   };
 
   const handleUpdateMailbox = async (e) => {
@@ -2643,8 +2680,8 @@ function doPost(e) {
           daily_limit: parseInt(editMbDailyLimit, 10) || 45,
           webhook_url: editMbProvider === "gmail" ? (editMbWebhookUrl !== undefined ? editMbWebhookUrl : undefined) : "",
           ...(editMbProvider === "microsoft365" ? {
-            oauth_client_id: (editMbOAuthClientId || "").trim(),
-            oauth_tenant_id: (editMbOAuthTenantId || "").trim(),
+            oauth_client_id: (editMbOAuthClientId || "").trim() || undefined,
+            oauth_tenant_id: (editMbOAuthTenantId || "").trim() || undefined,
             oauth_client_secret: (editMbOAuthClientSecret || "").trim() || undefined,
           } : {})
         })
@@ -4790,14 +4827,32 @@ function doPost(e) {
                                 return (
                                   <>
                                     <div className="flex flex-wrap gap-1 mb-2">
-                                      {(lead.bounce_reason || String(lead.status).toUpperCase() === "FAILED") && !isSuppressed && (
-                                        <span
-                                          className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-red-950 text-red-300 border border-red-800"
-                                          title={lead.bounce_reason || "Dispatch Error"}
-                                        >
-                                          ⚠️ {lead.bounce_reason ? (lead.bounce_reason.length > 25 ? lead.bounce_reason.slice(0, 25) + "..." : lead.bounce_reason) : "Dispatch Failed"}
-                                        </span>
-                                      )}
+                                      {(lead.bounce_reason || String(lead.status).toUpperCase() === "FAILED") && !isSuppressed && (() => {
+                                        const rawErr = String(lead.bounce_reason || "Dispatch Failed").trim();
+                                        const isExpanded = Boolean(expandedErrorIds[lead.id]);
+                                        const isLong = rawErr.length > 110;
+                                        const shownErr = isLong && !isExpanded ? rawErr.slice(0, 110) + "..." : rawErr;
+                                        return (
+                                          <div
+                                            className="w-full text-[10px] font-mono px-2 py-1.5 rounded bg-red-950/90 text-red-200 border border-red-800/80 whitespace-normal break-words leading-snug space-y-1"
+                                            title={rawErr}
+                                          >
+                                            <div className="flex items-center justify-between gap-1 font-semibold text-red-300">
+                                              <span>⚠️ Dispatch Error</span>
+                                              {isLong && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => setExpandedErrorIds(prev => ({ ...prev, [lead.id]: !prev[lead.id] }))}
+                                                  className="text-[9px] underline text-red-200 hover:text-white shrink-0"
+                                                >
+                                                  {isExpanded ? "Less" : "Full error"}
+                                                </button>
+                                              )}
+                                            </div>
+                                            <div>{shownErr.replace(/^Dispatch Error:\s*/i, "")}</div>
+                                          </div>
+                                        );
+                                      })()}
                                       {!isSuppressed && (String(lead.status).toUpperCase() === "SCHEDULED" || (lead.scheduled_for && !lead.sent_at)) && (
                                         <span
                                           className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-blue-950 text-blue-300 border border-blue-800"
@@ -4965,7 +5020,7 @@ function doPost(e) {
                         <p className="text-[11px] font-mono text-theme-accent truncate">
                           {sLead.recipient || sLead.primary_email}
                         </p>
-                        <p className="text-[10px] text-theme-secondary line-clamp-1" title={sLead.bounce_reason || "Opt-out / Unsubscribe"}>
+                        <p className="text-[10px] text-theme-secondary whitespace-normal break-words leading-snug" title={sLead.bounce_reason || "Opt-out / Unsubscribe"}>
                           Reason: {sLead.bounce_reason || "Opt-out / Unsubscribe"}
                         </p>
                         <div className="flex items-center gap-1 pt-1">
@@ -5071,6 +5126,11 @@ function doPost(e) {
                           </span>
                         </div>
                         <p className="text-xs font-mono text-theme-accent mt-0.5">{item.recipient}</p>
+                        {item.bounce_reason && (
+                          <div className="mt-1.5 text-[10px] font-mono px-2 py-1 rounded bg-red-950/90 text-red-200 border border-red-800/80 whitespace-normal break-words leading-snug" title={item.bounce_reason}>
+                            ⚠️ {item.bounce_reason}
+                          </div>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-2">
@@ -5292,10 +5352,18 @@ function doPost(e) {
                 {mailboxes.map((mb) => {
                   const percent = Math.min(100, Math.round(((mb.sent_today || 0) / (mb.daily_limit || 45)) * 100));
                   const provLabel = mb.provider === "microsoft365" ? "Microsoft 365" : (mb.provider === "custom_smtp" ? "Custom SMTP" : "Google / Gmail");
+                  const modePoolLabel = mb.workspace_mode === "bluebook"
+                    ? "Bluebook Pool"
+                    : mb.workspace_mode === "linkedin"
+                      ? "LinkedIn Pool"
+                      : mb.workspace_mode === "all"
+                        ? "All Modes"
+                        : "Web Pool";
                   const dns = mb.dns_health && typeof mb.dns_health === "object" ? mb.dns_health : null;
                   const badgeClass = mb.badge_class || (mb.health_state === "HEALTHY" ? "badge-success" : mb.health_state === "ACTION_REQUIRED" ? "badge-danger" : (mb.health_state ? "badge-warning" : "badge-muted"));
                   const badgeLabel = mb.health_label || mb.health_state || "NEEDS TEST";
-                  const warnList = Array.isArray(mb.warnings) ? mb.warnings.filter(Boolean) : [];
+                  const warnList = Array.isArray(mb.warnings) ? Array.from(new Set(mb.warnings.filter(Boolean))) : [];
+                  const warnIsAmber = mb.health_state === "RELAY_ACTIVE" || mb.health_state === "DEGRADED" || mb.health_state === "DNS_WARNING" || mb.health_state === "UNVERIFIED";
                   return (
                     <div key={mb.id} className="np-card p-4 space-y-3">
                       <div className="flex items-start justify-between gap-2">
@@ -5303,7 +5371,7 @@ function doPost(e) {
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <h3 className="font-semibold text-sm text-theme-primary truncate">{mb.display_name}</h3>
                             <span className="badge badge-accent text-[9px] py-0 px-1.5">{provLabel}</span>
-                            <span className="badge badge-muted text-[9px] py-0 px-1.5 uppercase">{mb.workspace_mode || "google"}</span>
+                            <span className="badge badge-muted text-[9px] py-0 px-1.5" title="Workspace Isolation Pool">{modePoolLabel}</span>
                           </div>
                           <p className="text-xs font-mono text-theme-accent truncate">{mb.email_address}</p>
                           <p className="text-[10px] text-theme-muted font-mono mt-0.5">Domain: {mb.domain}</p>
@@ -5336,8 +5404,18 @@ function doPost(e) {
                       )}
 
                       {(warnList.length > 0 || mb.last_test_error) && (
-                        <div className="text-[10px] font-mono px-2.5 py-1.5 rounded bg-[var(--danger-muted)] text-theme-danger border border-[var(--danger)]/40 leading-snug">
-                          ⚠️ {warnList[0] || mb.last_test_error}
+                        <div
+                          className={`text-[10px] font-mono px-2.5 py-1.5 rounded border whitespace-normal break-words leading-snug space-y-1 ${
+                            warnIsAmber
+                              ? "bg-[var(--warning-muted)] text-[var(--warning)] border-[var(--warning)]/40"
+                              : "bg-[var(--danger-muted)] text-theme-danger border-[var(--danger)]/40"
+                          }`}
+                        >
+                          {warnList.length > 0 ? warnList.map((w, idx) => (
+                            <div key={idx}>⚠️ {w}</div>
+                          )) : (
+                            <div>⚠️ {mb.last_test_error}</div>
+                          )}
                         </div>
                       )}
 
@@ -7837,9 +7915,14 @@ function doPost(e) {
                 )}
 
                 {newMbProvider === "microsoft365" && (
-                  <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-1">
-                    <div className="text-theme-primary font-semibold">🌐 Zero-Config Microsoft 365 (Email + Password Only)</div>
-                    <div>Automatically configures Microsoft Graph / EWS HTTPS (443) and Outlook SMTP/IMAP (587/993) with zero manual Tenant ID, Client ID, or Webhook inputs.</div>
+                  <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-theme-primary font-semibold">🌐 Zero-Config Microsoft 365 (Email + Password Only)</span>
+                      {(newMbOAuthClientId || m365SavedDefaults?.m365_oauth_configured) && (
+                        <span className="badge badge-success text-[9px] py-0 px-1.5 shrink-0">Azure Defaults Loaded</span>
+                      )}
+                    </div>
+                    <div>Automatically configures Microsoft Graph / EWS HTTPS (443), Outlook SMTP/IMAP (587/993), and saved Azure defaults with zero manual re-entry.</div>
                   </div>
                 )}
 
@@ -8021,8 +8104,13 @@ function doPost(e) {
 
                 {editMbProvider === "microsoft365" ? (
                   <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-2">
-                    <div className="text-theme-primary font-semibold">🌐 Zero-Config Microsoft 365 (Email + Password Only)</div>
-                    <div>Automatically handles Graph / EWS HTTPS (443) and Outlook SMTP/IMAP (587/993) with zero manual Client ID, Tenant ID, Host, or Port inputs.</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-theme-primary font-semibold">🌐 Zero-Config Microsoft 365 (Email + Password Only)</span>
+                      {(editMbOAuthClientId || m365SavedDefaults?.m365_oauth_configured || selectedMailboxForEdit?.m365_oauth_configured) && (
+                        <span className="badge badge-success text-[9px] py-0 px-1.5 shrink-0">Azure Defaults Preserved</span>
+                      )}
+                    </div>
+                    <div>Automatically preserves saved Azure OAuth defaults, Graph / EWS HTTPS (443), and Outlook SMTP/IMAP (587/993) with zero manual re-entry.</div>
                     {selectedMailboxForEdit?.id && (
                       <button
                         type="button"
@@ -8032,6 +8120,13 @@ function doPost(e) {
                         {selectedMailboxForEdit?.has_oauth_token ? "🔐 Re-Authorize Microsoft 365 (OAuth 443)" : "🔐 Connect Microsoft 365 (OAuth 443)"}
                       </button>
                     )}
+                  </div>
+                ) : (editMbProvider === "custom_smtp" && !showEditMbAdvanced) ? (
+                  <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary flex items-center justify-between gap-2">
+                    <span>Email + Password only — backend auto-selects open SMTP/IMAP ports ({editMbHost || `mail.${(editMbEmail.split("@")[1] || "domain")}`}:{editMbPort || "auto"}).</span>
+                    <button type="button" onClick={() => setShowEditMbAdvanced(true)} className="text-theme-accent hover:underline shrink-0">
+                      Advanced
+                    </button>
                   </div>
                 ) : (
                   <div className="grid grid-cols-2 gap-3">

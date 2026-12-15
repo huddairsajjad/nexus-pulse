@@ -166,6 +166,52 @@ def classify_mail_error(exc: Exception, host: str = "", port: int = 0) -> tuple:
     return ("MAIL_ERROR", f"{type(exc).__name__}: {raw}")
 
 
+def prioritize_reachable_endpoints(
+    candidates: List[tuple],
+    timeout: float = 1.6,
+    max_probe: int = 8,
+) -> List[tuple]:
+    """
+    Reorders (host, port, security) candidates by live TCP reachability in parallel (<2s)
+    so open Custom SMTP/IMAP ports run first and firewalled ports do not exhaust serial budgets.
+    Skipped in test environments so mocked smtplib/imaplib unit tests stay deterministic.
+    """
+    if not candidates or len(candidates) <= 1:
+        return list(candidates)
+    if os.getenv("PYTEST_CURRENT_TEST") or os.getenv("NEXUS_TEST_MODE") or os.getenv("TESTING"):
+        return list(candidates)
+
+    import socket
+    from concurrent.futures import ThreadPoolExecutor
+
+    subset = list(candidates[:max_probe])
+    tail = list(candidates[max_probe:])
+    unique_pairs = list(dict.fromkeys((str(h), int(p)) for h, p, _ in subset))
+
+    def _probe(hp: tuple) -> tuple:
+        host, port = hp
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return (hp, True)
+        except Exception:
+            return (hp, False)
+
+    reach_map: Dict[tuple, bool] = {}
+    try:
+        with ThreadPoolExecutor(max_workers=min(8, len(unique_pairs))) as pool:
+            for hp, ok in pool.map(_probe, unique_pairs):
+                reach_map[hp] = ok
+    except Exception:
+        return list(candidates)
+
+    reachable = [c for c in subset if reach_map.get((str(c[0]), int(c[1])))]
+    unreachable = [c for c in subset if not reach_map.get((str(c[0]), int(c[1])))]
+    # If at least one endpoint is reachable, try reachable ones first (and keep 1 fallback)
+    if reachable:
+        return reachable + unreachable[:1] + tail
+    return subset + tail
+
+
 def build_smtp_transport_candidates(
     email_address: str,
     provider: Optional[str] = None,
@@ -575,7 +621,7 @@ class InboxRotator:
                        imap_host, imap_port, imap_username, imap_password,
                        COALESCE(webhook_url, '') as webhook_url,
                        COALESCE(tenant_id, operator_id) as tenant_id,
-                       COALESCE(provider, 'gmail') as provider,
+                       COALESCE(provider, '') as provider,
                        COALESCE(workspace_mode, 'google') as workspace_mode
                 FROM mailbox_rotator
                 WHERE is_active = 1 AND sent_today < daily_limit
@@ -698,7 +744,7 @@ class InboxRotator:
                        imap_host, imap_port, imap_username, imap_password,
                        COALESCE(webhook_url, '') as webhook_url,
                        COALESCE(tenant_id, operator_id) as tenant_id,
-                       COALESCE(provider, 'gmail') as provider,
+                       COALESCE(provider, '') as provider,
                        COALESCE(workspace_mode, 'google') as workspace_mode
                 FROM mailbox_rotator
                 WHERE is_active = 1 AND sent_today < daily_limit
@@ -843,9 +889,16 @@ class InboxRotator:
                     workspace_mode=w_mode,
                 )
                 if mongo.is_live_mongo():
+                    from .m365_graph import resolve_m365_defaults
                     enriched = []
                     for mmb in mongo_mailboxes:
                         safe_m = dict(mmb)
+                        if (safe_m.get("provider") or "").lower() == "microsoft365":
+                            m365_defs = resolve_m365_defaults(safe_m.get("email_address", ""), safe_m)
+                            safe_m["oauth_client_id"] = m365_defs["oauth_client_id"]
+                            safe_m["oauth_tenant_id"] = m365_defs["oauth_tenant_id"]
+                            safe_m["has_oauth_client_secret"] = m365_defs["has_oauth_client_secret"]
+                            safe_m["m365_oauth_configured"] = m365_defs["m365_oauth_configured"]
                         safe_m.update(compute_mailbox_health(safe_m))
                         enriched.append(safe_m)
                     return sorted(enriched, key=lambda x: (x.get("domain", ""), x.get("email_address", "")))
@@ -869,7 +922,7 @@ class InboxRotator:
                        COALESCE(imap_password, '') as imap_password,
                        COALESCE(webhook_url, '') as webhook_url,
                        COALESCE(tenant_id, operator_id) as tenant_id,
-                       COALESCE(provider, 'gmail') as provider,
+                       COALESCE(provider, '') as provider,
                        COALESCE(workspace_mode, 'google') as workspace_mode
                 FROM mailbox_rotator
             """
@@ -901,8 +954,9 @@ class InboxRotator:
                                 id, email_address, display_name, domain, daily_limit, sent_today,
                                 last_reset_date, is_active, operator_id, owner_username, tenant_id,
                                 smtp_host, smtp_port, smtp_username, smtp_password,
-                                imap_host, imap_port, imap_username, imap_password, webhook_url
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                imap_host, imap_port, imap_username, imap_password, webhook_url,
+                                provider, workspace_mode
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """, (
                             mb_id, mb_email, mb.get("display_name", mb_email.split("@")[0]),
                             mb.get("domain", mb_email.split("@")[-1]),
@@ -914,7 +968,9 @@ class InboxRotator:
                             mb.get("smtp_username", ""), mb.get("smtp_password", ""),
                             mb.get("imap_host", ""), int(mb.get("imap_port", 993)),
                             mb.get("imap_username", ""), mb.get("imap_password", ""),
-                            mb.get("webhook_url", "")
+                            mb.get("webhook_url", ""),
+                            mb.get("provider") or detect_mailbox_provider(mb_email, None, mb.get("smtp_host", ""), mb.get("webhook_url", "")),
+                            (mb.get("workspace_mode") or "google").strip().lower(),
                         ))
                         conn.commit()
                     except Exception:
@@ -957,7 +1013,20 @@ class InboxRotator:
                 safe_mb["oauth_client_secret"] = ""
                 if (safe_mb.get("provider") or "").lower() in ("microsoft365", "custom_smtp"):
                     safe_mb["webhook_url"] = ""
-                safe_mb.update(compute_mailbox_health(mb))
+                safe_mb["provider"] = detect_mailbox_provider(
+                    safe_mb.get("email_address", ""),
+                    safe_mb.get("provider"),
+                    safe_mb.get("smtp_host", ""),
+                    safe_mb.get("webhook_url", ""),
+                )
+                if safe_mb["provider"] == "microsoft365":
+                    from .m365_graph import resolve_m365_defaults
+                    m365_defs = resolve_m365_defaults(safe_mb.get("email_address", ""), mb)
+                    safe_mb["oauth_client_id"] = m365_defs["oauth_client_id"]
+                    safe_mb["oauth_tenant_id"] = m365_defs["oauth_tenant_id"]
+                    safe_mb["has_oauth_client_secret"] = m365_defs["has_oauth_client_secret"]
+                    safe_mb["m365_oauth_configured"] = m365_defs["m365_oauth_configured"]
+                safe_mb.update(compute_mailbox_health(safe_mb))
                 final_mb.append(safe_mb)
 
         return sorted(final_mb, key=lambda x: (x.get("domain", ""), x.get("email_address", "")))
@@ -1022,6 +1091,20 @@ class InboxRotator:
         eff_imap_sec = (imap_security or "").strip().lower() or ("ssl" if eff_imap_port == 993 else ("https" if eff_imap_port == 443 else "starttls"))
         eff_imap_user = imap_username.strip() or eff_smtp_user or email
         eff_imap_pwd = imap_password or smtp_password
+
+        eff_oauth_client_id = (oauth_client_id or "").strip()
+        eff_oauth_tenant_id = (oauth_tenant_id or "").strip()
+        eff_oauth_client_secret = (oauth_client_secret or "").strip()
+        if eff_provider == "microsoft365":
+            from .m365_graph import resolve_m365_defaults
+            m365_defs = resolve_m365_defaults(email, {
+                "oauth_client_id": eff_oauth_client_id,
+                "oauth_tenant_id": eff_oauth_tenant_id,
+            })
+            if not eff_oauth_client_id:
+                eff_oauth_client_id = m365_defs["oauth_client_id"]
+            if not eff_oauth_tenant_id:
+                eff_oauth_tenant_id = m365_defs["oauth_tenant_id"]
 
         with self.db.get_connection() as conn:
             if t_id or operator_id or owner:
@@ -1096,9 +1179,9 @@ class InboxRotator:
                         "imap_username": eff_imap_user,
                         "imap_password": eff_imap_pwd,
                         "webhook_url": eff_webhook,
-                        "oauth_client_id": (oauth_client_id or "").strip(),
-                        "oauth_client_secret": (oauth_client_secret or "").strip(),
-                        "oauth_tenant_id": (oauth_tenant_id or "").strip(),
+                        "oauth_client_id": eff_oauth_client_id,
+                        "oauth_client_secret": eff_oauth_client_secret,
+                        "oauth_tenant_id": eff_oauth_tenant_id,
                         "transport_mode": "M365_HTTPS_443" if eff_provider == "microsoft365" else ("AUTO_SMTP_IMAP" if eff_provider == "custom_smtp" else "GMAIL_WEBHOOK_OR_SMTP"),
                         "dns_health": dns_health,
                         "created_at": datetime.now(timezone.utc).isoformat()

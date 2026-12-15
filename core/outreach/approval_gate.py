@@ -1276,14 +1276,16 @@ class HumanApprovalGate:
                     last_ex: Optional[Exception] = None
                     last_host, last_port = c_host, c_port
                     if c_user and c_pwd:
-                        from .inbox_rotator import build_smtp_transport_candidates, classify_mail_error
+                        from .inbox_rotator import build_smtp_transport_candidates, classify_mail_error, prioritize_reachable_endpoints
                         smtp_cands = build_smtp_transport_candidates(
                             c_sender, provider=c_prov, primary_host=c_host, primary_port=c_port, primary_security=c_sec
                         )
+                        if c_prov == "custom_smtp":
+                            smtp_cands = prioritize_reachable_endpoints(smtp_cands, timeout=1.6, max_probe=8)
                         smtp_start = time.monotonic()
                         eff_budget = min(smtp_budget_s, 6.0) if c_prov == "microsoft365" else smtp_budget_s
                         max_cands = 6 if c_prov == "custom_smtp" else 4
-                        conn_timeout = 3.0 if c_prov in ("custom_smtp", "microsoft365") else 5.0
+                        conn_timeout = 3.5 if c_prov == "custom_smtp" else (3.0 if c_prov == "microsoft365" else 5.0)
                         for cand_h, cand_p, cand_sec in smtp_cands[:max_cands]:
                             if (time.monotonic() - smtp_start) >= eff_budget:
                                 last_ex = TimeoutError(f"SMTP dispatch exceeded {int(eff_budget)}s connection budget")

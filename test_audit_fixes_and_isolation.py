@@ -2050,6 +2050,115 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
                 for coll in ("outreach", "leads", "mailboxes", "inbox_replies", "logs"):
                     self.mongo.db[coll].delete_many({"operator_id": adm_id})
 
+    def test_23_custom_smtp_autoport_m365_defaults_preserve_and_ui_card_fixes(self):
+        """
+        Verifies:
+        1. Saved Microsoft 365 / Azure defaults load via GET /api/mailboxes/m365/defaults and persist across PUT updates even when blank.
+        2. Custom SMTP minimal enrollment (Email + Password only) resolves custom_smtp provider (never stale 'google') and probes open ports first.
+        3. UI JS preserves clean pool labels (no stale GOOGLE pill on Custom SMTP) and full wrapped Dispatch Error display.
+        """
+        from core.outreach.inbox_rotator import prioritize_reachable_endpoints
+        import socket as _sock
+
+        adm_id = f"adm_c23_{self.tag}"
+        adm_user = f"admc23_{self.tag}"
+        adm_tok = create_access_token(adm_id, adm_user, "admin", "C23 Admin")
+        adm_hdrs = {"Authorization": f"Bearer {adm_tok}"}
+        try:
+            # 1. Enroll M365 with Azure defaults, update with blank oauth_* fields -> saved defaults stay intact
+            r_m = self.client.post(
+                "/api/mailboxes",
+                headers=adm_hdrs,
+                json={
+                    "email_address": f"ops_{self.tag}@contoso.com",
+                    "display_name": "Ops M365",
+                    "provider": "microsoft365",
+                    "smtp_password": "M365Password!1",
+                    "oauth_client_id": "11111111-2222-3333-4444-555555555555",
+                    "oauth_tenant_id": "contoso-tenant-id",
+                    "oauth_client_secret": "top-secret-val",
+                },
+            )
+            self.assertEqual(r_m.status_code, 200, r_m.text)
+            mb_m_id = r_m.json()["id"]
+
+            r_defs = self.client.get("/api/mailboxes/m365/defaults", headers=adm_hdrs)
+            self.assertEqual(r_defs.status_code, 200)
+            self.assertEqual(r_defs.json()["oauth_client_id"], "11111111-2222-3333-4444-555555555555")
+            self.assertEqual(r_defs.json()["oauth_tenant_id"], "contoso-tenant-id")
+            self.assertTrue(r_defs.json()["m365_oauth_configured"])
+
+            # Blank PUT must preserve saved oauth_client_id, oauth_tenant_id, oauth_client_secret
+            r_put = self.client.put(
+                f"/api/mailboxes/{mb_m_id}",
+                headers=adm_hdrs,
+                json={
+                    "display_name": "Ops M365 Renamed",
+                    "provider": "microsoft365",
+                    "oauth_client_id": "",
+                    "oauth_tenant_id": "",
+                    "oauth_client_secret": "",
+                },
+            )
+            self.assertEqual(r_put.status_code, 200, r_put.text)
+            m_doc = self.mongo.db.mailboxes.find_one({"id": mb_m_id})
+            self.assertEqual(m_doc["oauth_client_id"], "11111111-2222-3333-4444-555555555555")
+            self.assertEqual(m_doc["oauth_tenant_id"], "contoso-tenant-id")
+            self.assertEqual(m_doc["oauth_client_secret"], "top-secret-val")
+
+            # 2. Custom SMTP minimal enrollment in google workspace_mode -> provider strictly custom_smtp
+            r_c = self.client.post(
+                "/api/mailboxes",
+                headers=adm_hdrs,
+                json={
+                    "email_address": f"hello_{self.tag}@acme-builders.com",
+                    "display_name": "Acme Custom",
+                    "provider": "custom_smtp",
+                    "workspace_mode": "google",
+                    "smtp_password": "CustomPass!2",
+                },
+            )
+            self.assertEqual(r_c.status_code, 200, r_c.text)
+            self.assertEqual(r_c.json()["provider"], "custom_smtp")
+            self.assertEqual(r_c.json()["workspace_mode"], "google")
+
+            list_r = self.client.get("/api/mailboxes?workspace_mode=google", headers=adm_hdrs)
+            self.assertEqual(list_r.status_code, 200)
+            c_item = next((x for x in list_r.json() if x["id"] == r_c.json()["id"]), None)
+            self.assertIsNotNone(c_item)
+            self.assertEqual(c_item["provider"], "custom_smtp")
+
+            # 3. Verify prioritize_reachable_endpoints promotes open ports before blocked ones
+            class _DummySock:
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+
+            def _fake_create_conn(addr, timeout=1.6):
+                host, port = addr
+                if port == 2525:
+                    return _DummySock()
+                raise TimeoutError("blocked")
+
+            cands = [("mail.acme.com", 465, "ssl"), ("mail.acme.com", 587, "starttls"), ("mail.acme.com", 2525, "starttls")]
+            with patch.dict(os.environ, {"PYTEST_CURRENT_TEST": "", "NEXUS_TEST_MODE": "", "TESTING": ""}):
+                with patch.object(_sock, "create_connection", side_effect=_fake_create_conn):
+                    ordered = prioritize_reachable_endpoints(cands, timeout=0.5)
+            self.assertEqual(ordered[0], ("mail.acme.com", 2525, "starttls"))
+
+            # 4. Verify UI fixes exist in app.js (Web Pool badge instead of bare GOOGLE pill + Dispatch Error wrap)
+            app_js_path = Path(__file__).resolve().parent / "ui" / "js" / "app.js"
+            app_txt = app_js_path.read_text(encoding="utf-8")
+            self.assertIn("Web Pool", app_txt)
+            self.assertNotIn("lead.bounce_reason.slice(0, 25)", app_txt)
+            self.assertIn("Azure Defaults Preserved", app_txt)
+        finally:
+            with self.db.get_connection() as conn:
+                conn.execute("DELETE FROM mailbox_rotator WHERE operator_id = ?", (adm_id,))
+                conn.commit()
+            if self.mongo and self.mongo.db is not None:
+                for coll in ("mailboxes", "logs"):
+                    self.mongo.db[coll].delete_many({"operator_id": adm_id})
+
 
 if __name__ == "__main__":
     unittest.main()
