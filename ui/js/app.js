@@ -855,6 +855,7 @@ function NexusPulseApp() {
   const [incomingInquiryText, setIncomingInquiryText] = useState("");
   const [expandedErrorIds, setExpandedErrorIds] = useState({});
   const [m365SavedDefaults, setM365SavedDefaults] = useState(null);
+  const [copiedBridgeItem, setCopiedBridgeItem] = useState("");
 
   // Mailbox management modals (Multi-Provider: Google/Gmail, Microsoft 365, Custom SMTP)
   const [isAddMailboxOpen, setIsAddMailboxOpen] = useState(false);
@@ -1652,6 +1653,35 @@ function doPost(e) {
       setTimeout(() => setCopiedWebhookScript(false), 2500);
     } catch (e) {
       alert("Please copy the script directly from the text area.");
+    }
+  };
+
+  const M365_WEBHOOK_PAYLOAD_SCHEMA = JSON.stringify({
+    to: "prospect@company.com",
+    subject: "Quick question about your team",
+    body: "Hi team, happy to share more details.",
+    from_name: "Sender Name",
+    reply_to: "name@outlook.com",
+    mailbox_id: "your-mailbox-id"
+  }, null, 2);
+
+  const handleCopyBridgeText = (textVal, tagKey) => {
+    const done = () => {
+      setCopiedBridgeItem(tagKey);
+      setTimeout(() => setCopiedBridgeItem(""), 2200);
+    };
+    if (navigator && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(textVal).then(done).catch(() => {
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = textVal;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+          done();
+        } catch (_) {}
+      });
     }
   };
 
@@ -2574,13 +2604,13 @@ function doPost(e) {
           smtp_host: newMbProvider === "custom_smtp" && !showNewMbAdvanced ? "" : newMbHost,
           smtp_port: parseInt(newMbPort, 10) || (newMbProvider === "microsoft365" ? 443 : (newMbProvider === "custom_smtp" ? 0 : 587)),
           smtp_username: newMbUsername || newMbEmail,
-          smtp_password: newMbPassword,
+          smtp_password: newMbProvider === "microsoft365" ? "" : newMbPassword,
           imap_host: newMbProvider === "custom_smtp" && !showNewMbAdvanced ? "" : newMbImapHost,
           imap_port: parseInt(newMbImapPort, 10) || (newMbProvider === "microsoft365" ? 443 : 993),
           imap_username: newMbImapUsername || newMbUsername || newMbEmail,
-          imap_password: newMbImapPassword || newMbPassword,
+          imap_password: newMbProvider === "microsoft365" ? "" : (newMbImapPassword || newMbPassword),
           daily_limit: parseInt(newMbDailyLimit, 10) || 45,
-          webhook_url: newMbProvider === "gmail" ? (newMbWebhookUrl || "").trim() : "",
+          webhook_url: (newMbWebhookUrl || "").trim(),
           ...(newMbProvider === "microsoft365" ? {
             oauth_client_id: (newMbOAuthClientId || m365SavedDefaults?.oauth_client_id || "").trim() || undefined,
             oauth_tenant_id: (newMbOAuthTenantId || m365SavedDefaults?.oauth_tenant_id || "").trim() || undefined,
@@ -2638,7 +2668,7 @@ function doPost(e) {
     setEditMbImapUsername(mb.imap_username || "");
     setEditMbImapPassword("");
     setEditMbDailyLimit(String(mb.daily_limit || 45));
-    setEditMbWebhookUrl(normProv === "gmail" ? (mb.webhook_url || "") : "");
+    setEditMbWebhookUrl(mb.webhook_url || "");
     setEditMbOAuthClientId(mb.oauth_client_id || "");
     setEditMbOAuthTenantId(mb.oauth_tenant_id || "");
     setEditMbOAuthClientSecret("");
@@ -2678,7 +2708,7 @@ function doPost(e) {
           imap_username: editMbImapUsername || undefined,
           imap_password: (cleanImapPwd && cleanImapPwd !== "[REDACTED]") ? cleanImapPwd : undefined,
           daily_limit: parseInt(editMbDailyLimit, 10) || 45,
-          webhook_url: editMbProvider === "gmail" ? (editMbWebhookUrl !== undefined ? editMbWebhookUrl : undefined) : "",
+          webhook_url: editMbWebhookUrl !== undefined ? (editMbWebhookUrl || "").trim() : undefined,
           ...(editMbProvider === "microsoft365" ? {
             oauth_client_id: (editMbOAuthClientId || "").trim() || undefined,
             oauth_tenant_id: (editMbOAuthTenantId || "").trim() || undefined,
@@ -2716,14 +2746,16 @@ function doPost(e) {
           : "";
         let connSummary = "";
         if (data.provider === "microsoft365") {
-          const m365Ok = Boolean(data.smtp?.ok && data.imap?.ok);
-          connSummary = m365Ok
-            ? `HTTPS 443 OK (${data.transport || "M365_GRAPH_443"}: ${data.smtp?.detail || "connected"})`
-            : `HTTPS 443 ERR (${data.smtp?.detail || data.imap?.detail || "authentication failed"})`;
+          const m365Ok = Boolean(data.webhook?.ok || (data.smtp?.ok && data.imap?.ok));
+          connSummary = data.webhook?.configured
+            ? (m365Ok ? `HTTPS 443 Bridge OK (${data.webhook.detail || "connected"})` : `HTTPS 443 Bridge ERR (${data.webhook.detail || "unreachable"})`)
+            : (m365Ok
+              ? `HTTPS 443 OK (${data.transport || "M365_GRAPH_443"}: ${data.smtp?.detail || "connected"})`
+              : `HTTPS 443 ERR (${data.smtp?.detail || data.imap?.detail || "authentication failed"})`);
         } else if (data.provider === "custom_smtp") {
-          const im = data.imap?.ok ? `IMAP OK (${data.imap?.host || ""}:${data.imap?.port || ""})` : `IMAP ERR (${data.imap?.detail || "failed"})`;
-          const sm = data.smtp?.ok ? `SMTP OK (${data.smtp?.host || ""}:${data.smtp?.port || ""})` : `SMTP ERR (${data.smtp?.detail || "failed"})`;
-          connSummary = `${im} | ${sm}`;
+          connSummary = data.webhook?.configured
+            ? (data.webhook.ok ? `HTTPS 443 Bridge OK (${data.webhook.detail || "connected"})` : `HTTPS 443 Bridge ERR (${data.webhook.detail || "unreachable"})`)
+            : `${data.imap?.ok ? `IMAP OK (${data.imap?.host || ""}:${data.imap?.port || ""})` : `IMAP ERR (${data.imap?.detail || "failed"})`} | ${data.smtp?.ok ? `SMTP OK (${data.smtp?.host || ""}:${data.smtp?.port || ""})` : `SMTP ERR (${data.smtp?.detail || "failed"})`}`;
         } else {
           const wh = data.webhook?.configured ? (data.webhook.ok ? "Webhook OK" : `Webhook ERR (${data.webhook.detail})`) : "Webhook unset";
           const im = data.imap?.ok ? `IMAP OK (${data.imap?.host || ""})` : `IMAP ERR (${data.imap?.detail || "failed"})`;
@@ -5434,13 +5466,17 @@ function doPost(e) {
 
                       <div className="text-[11px] font-mono bg-elevated p-2.5 rounded border-theme space-y-1">
                         <div className="flex justify-between text-theme-secondary">
-                          <span>{mb.provider === "microsoft365" ? "Endpoint:" : "Host:"}</span>
-                          <span className="text-theme-primary">{mb.provider === "microsoft365" ? "graph.microsoft.com" : (mb.smtp_host || `mail.${mb.domain} (auto)`)}</span>
+                          <span>{(mb.provider === "microsoft365" || (mb.provider === "custom_smtp" && mb.webhook_url)) ? "Endpoint:" : "Host:"}</span>
+                          <span className="text-theme-primary truncate max-w-[180px]" title={mb.webhook_url || mb.smtp_host}>
+                            {mb.webhook_url && (mb.provider === "microsoft365" || mb.provider === "custom_smtp")
+                              ? "HTTPS Webhook Bridge"
+                              : (mb.provider === "microsoft365" ? "graph.microsoft.com" : (mb.smtp_host || `mail.${mb.domain} (auto)`))}
+                          </span>
                         </div>
                         <div className="flex justify-between text-theme-secondary">
-                          <span>{mb.provider === "microsoft365" ? "Protocol:" : "Port / TLS:"}</span>
+                          <span>{(mb.provider === "microsoft365" || (mb.provider === "custom_smtp" && mb.webhook_url)) ? "Protocol:" : "Port / TLS:"}</span>
                           <span className="text-theme-primary">
-                            {mb.provider === "microsoft365"
+                            {(mb.provider === "microsoft365" || (mb.provider === "custom_smtp" && mb.webhook_url))
                               ? "HTTPS Port 443"
                               : `${mb.smtp_port || 465} (${(mb.smtp_security || ((mb.smtp_port || 465) === 465 ? "SSL" : "STARTTLS")).toUpperCase()})`}
                           </span>
@@ -5449,15 +5485,32 @@ function doPost(e) {
                           <span>Username:</span>
                           <span className="text-theme-primary truncate max-w-[160px]">{mb.smtp_username || mb.email_address}</span>
                         </div>
+                        {(mb.provider === "microsoft365" || mb.provider === "custom_smtp") && (
+                          <div className="flex justify-between items-center text-theme-secondary">
+                            <span>Mailbox ID:</span>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyBridgeText(mb.id, `mbid_${mb.id}`)}
+                              className="text-[10px] text-theme-accent hover:underline truncate max-w-[160px]"
+                              title="Copy Mailbox ID for Inbound Reply Webhook routing"
+                            >
+                              {copiedBridgeItem === `mbid_${mb.id}` ? "✓ Copied ID!" : `${String(mb.id || "").slice(0, 14)}… 📋`}
+                            </button>
+                          </div>
+                        )}
                         <div className="flex justify-between text-theme-secondary items-center pt-0.5 border-t border-theme/50">
                           <span>Transport Mode:</span>
                           <span>
                             {mb.provider === "microsoft365" ? (
-                              <span className="badge badge-accent text-[9px] py-0.5 px-1.5">
-                                {mb.has_oauth_token ? "🔐 Graph OAuth (443)" : "🌐 HTTPS 443 (Graph/EWS)"}
+                              <span className="badge badge-accent text-[9px] py-0.5 px-1.5" title={mb.webhook_url || "HTTPS Port 443"}>
+                                {mb.webhook_url ? "⚡ HTTPS Bridge (443)" : (mb.has_oauth_token ? "🔐 Graph OAuth (443)" : "🌐 HTTPS 443")}
                               </span>
                             ) : mb.provider === "custom_smtp" ? (
-                              <span className="text-theme-primary text-[10px]">⚙️ Auto-Port SMTP/IMAP</span>
+                              mb.webhook_url ? (
+                                <span className="badge badge-accent text-[9px] py-0.5 px-1.5" title={mb.webhook_url}>⚡ HTTPS Bridge (443)</span>
+                              ) : (
+                                <span className="text-theme-primary text-[10px]">⚙️ Auto-Port SMTP/IMAP</span>
+                              )
                             ) : mb.webhook_url ? (
                               <span className="badge badge-accent text-[9px] py-0.5 px-1.5" title={mb.webhook_url}>⚡ HTTPS Webhook</span>
                             ) : (
@@ -5468,7 +5521,7 @@ function doPost(e) {
                       </div>
 
                       <div className="pt-2 border-t-theme flex items-center justify-end gap-2 flex-wrap">
-                        {mb.provider === "microsoft365" && (
+                        {mb.provider === "microsoft365" && !mb.webhook_url && (mb.m365_oauth_configured || mb.has_oauth_token) && (
                           <button
                             onClick={() => handleConnectM365OAuth(mb)}
                             className="btn btn-secondary btn-sm text-theme-accent"
@@ -5482,8 +5535,8 @@ function doPost(e) {
                           disabled={testingMailboxId === mb.id}
                           className="btn btn-ghost btn-sm"
                           title={
-                            mb.provider === "microsoft365"
-                              ? "Test Microsoft 365 HTTPS Port 443 Graph/EWS connectivity and DNS"
+                            (mb.provider === "microsoft365" || (mb.provider === "custom_smtp" && mb.webhook_url))
+                              ? "Verify per-user HTTPS Bridge / Webhook (Port 443) and DNS"
                               : mb.provider === "custom_smtp"
                                 ? "Auto-detect & test Custom SMTP (465/587/2525/25) and IMAP (993/143)"
                                 : "Verify Webhook, IMAP 993, and SMTP connectivity"
@@ -7871,7 +7924,7 @@ function doPost(e) {
                       type="email"
                       value={newMbEmail}
                       onChange={(e) => setNewMbEmail(e.target.value)}
-                      placeholder={newMbProvider === "custom_smtp" ? "jason@company.com" : newMbProvider === "microsoft365" ? "name@company.com" : "sender@gmail.com"}
+                      placeholder={newMbProvider === "custom_smtp" ? "jason@company.com" : newMbProvider === "microsoft365" ? "name@outlook.com" : "sender@gmail.com"}
                       className="np-input font-mono"
                       required
                     />
@@ -7879,18 +7932,32 @@ function doPost(e) {
                 </div>
 
                 <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="np-label">{newMbProvider === "gmail" ? "Gmail App Password" : "Mailbox Password"}</label>
-                    <input
-                      type="password"
-                      value={newMbPassword}
-                      onChange={(e) => setNewMbPassword(e.target.value)}
-                      placeholder="••••••••••••"
-                      className="np-input font-mono"
-                      required={newMbProvider !== "gmail" || !newMbWebhookUrl}
-                    />
-                  </div>
-                  <div>
+                  {newMbProvider === "gmail" ? (
+                    <div>
+                      <label className="np-label">Gmail App Password</label>
+                      <input
+                        type="password"
+                        value={newMbPassword}
+                        onChange={(e) => setNewMbPassword(e.target.value)}
+                        placeholder="••••••••••••"
+                        className="np-input font-mono"
+                        required={!newMbWebhookUrl}
+                      />
+                    </div>
+                  ) : newMbProvider === "custom_smtp" ? (
+                    <div>
+                      <label className="np-label">Mailbox Password <span className="text-theme-muted font-normal">(Optional w/ Webhook)</span></label>
+                      <input
+                        type="password"
+                        value={newMbPassword}
+                        onChange={(e) => setNewMbPassword(e.target.value)}
+                        placeholder="Optional if using HTTPS Bridge"
+                        className="np-input font-mono"
+                        required={!newMbWebhookUrl}
+                      />
+                    </div>
+                  ) : null}
+                  <div className={newMbProvider === "microsoft365" ? "col-span-2" : ""}>
                     <label className="np-label">Target Workspace Pool</label>
                     <select
                       value={newMbWorkspaceMode}
@@ -7906,8 +7973,8 @@ function doPost(e) {
                 </div>
 
                 {newMbProvider === "custom_smtp" && !showNewMbAdvanced && (
-                  <div className="bg-elevated p-2 rounded border-theme text-[11px] font-mono text-theme-secondary flex items-center justify-between">
-                    <span>Backend automatically probes SSL/STARTTLS ports (465, 587, 2525, 25 & IMAP 993, 143) from your domain.</span>
+                  <div className="bg-elevated p-2 rounded border-theme text-[11px] font-mono text-theme-secondary flex items-center justify-between gap-2">
+                    <span>⚡ Recommended on Render: enter your HTTPS Bridge / Webhook URL below (Port 443), or use Advanced SMTP/IMAP ports on open hosts.</span>
                     <button type="button" onClick={() => setShowNewMbAdvanced(true)} className="text-theme-accent hover:underline ml-2 shrink-0">
                       Advanced
                     </button>
@@ -7917,12 +7984,16 @@ function doPost(e) {
                 {newMbProvider === "microsoft365" && (
                   <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-theme-primary font-semibold">🌐 Zero-Config Microsoft 365 (Email + Password Only)</span>
-                      {(newMbOAuthClientId || m365SavedDefaults?.m365_oauth_configured) && (
-                        <span className="badge badge-success text-[9px] py-0 px-1.5 shrink-0">Azure Defaults Loaded</span>
-                      )}
+                      <span className="text-theme-primary font-semibold">🌐 Microsoft 365 HTTPS Bridge / Webhook (Port 443)</span>
+                      <button
+                        type="button"
+                        onClick={() => { setSetupGuideTab("microsoft365_smtp"); setIsSetupGuideOpen(true); }}
+                        className="text-theme-accent hover:underline shrink-0 text-[10px]"
+                      >
+                        10s Power Automate / Make Guide ➔
+                      </button>
                     </div>
-                    <div>Automatically configures Microsoft Graph / EWS HTTPS (443), Outlook SMTP/IMAP (587/993), and saved Azure defaults with zero manual re-entry.</div>
+                    <div>Outbound dispatch &amp; reply sync run strictly over HTTPS Port 443 via your personal Outlook/M365 webhook bridge (zero Azure setup, zero blocked SMTP ports, strict per-user mailbox isolation).</div>
                   </div>
                 )}
 
@@ -7982,7 +8053,7 @@ function doPost(e) {
                   />
                 </div>
 
-                {newMbProvider === "gmail" && (
+                {newMbProvider === "gmail" ? (
                   <div>
                     <label className="np-label">HTTPS Relay / Webhook URL <span className="text-theme-muted font-normal">(Optional Auto-Fallback Relay)</span></label>
                     <input
@@ -7991,6 +8062,23 @@ function doPost(e) {
                       onChange={(e) => setNewMbWebhookUrl(e.target.value)}
                       placeholder="https://script.google.com/macros/s/.../exec"
                       className="np-input font-mono"
+                    />
+                  </div>
+                ) : (
+                  <div>
+                    <label className="np-label">
+                      HTTPS Bridge / Webhook URL{" "}
+                      <span className="text-theme-muted font-normal">
+                        {newMbProvider === "microsoft365" ? "(Required — Port 443 Power Automate / Make)" : "(Recommended Render-Safe Port 443)"}
+                      </span>
+                    </label>
+                    <input
+                      type="url"
+                      value={newMbWebhookUrl}
+                      onChange={(e) => setNewMbWebhookUrl(e.target.value)}
+                      placeholder={newMbProvider === "microsoft365" ? "https://prod-xx.logic.azure.com:443/workflows/..." : "https://hook.us1.make.com/... or Power Automate URL"}
+                      className="np-input font-mono"
+                      required={newMbProvider === "microsoft365"}
                     />
                   </div>
                 )}
@@ -8105,25 +8193,20 @@ function doPost(e) {
                 {editMbProvider === "microsoft365" ? (
                   <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-theme-primary font-semibold">🌐 Zero-Config Microsoft 365 (Email + Password Only)</span>
-                      {(editMbOAuthClientId || m365SavedDefaults?.m365_oauth_configured || selectedMailboxForEdit?.m365_oauth_configured) && (
-                        <span className="badge badge-success text-[9px] py-0 px-1.5 shrink-0">Azure Defaults Preserved</span>
-                      )}
-                    </div>
-                    <div>Automatically preserves saved Azure OAuth defaults, Graph / EWS HTTPS (443), and Outlook SMTP/IMAP (587/993) with zero manual re-entry.</div>
-                    {selectedMailboxForEdit?.id && (
+                      <span className="text-theme-primary font-semibold">🌐 Microsoft 365 HTTPS Bridge / Webhook (Port 443)</span>
                       <button
                         type="button"
-                        onClick={() => handleConnectM365OAuth(selectedMailboxForEdit)}
-                        className="btn btn-secondary btn-xs text-theme-accent"
+                        onClick={() => { setSetupGuideTab("microsoft365_smtp"); setIsSetupGuideOpen(true); }}
+                        className="text-theme-accent hover:underline shrink-0 text-[10px]"
                       >
-                        {selectedMailboxForEdit?.has_oauth_token ? "🔐 Re-Authorize Microsoft 365 (OAuth 443)" : "🔐 Connect Microsoft 365 (OAuth 443)"}
+                        Setup Guide ➔
                       </button>
-                    )}
+                    </div>
+                    <div>Dispatches strictly over HTTPS Port 443 via your personal Power Automate / Make.com webhook bridge with zero Azure app setup or blocked SMTP ports.</div>
                   </div>
                 ) : (editMbProvider === "custom_smtp" && !showEditMbAdvanced) ? (
                   <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary flex items-center justify-between gap-2">
-                    <span>Email + Password only — backend auto-selects open SMTP/IMAP ports ({editMbHost || `mail.${(editMbEmail.split("@")[1] || "domain")}`}:{editMbPort || "auto"}).</span>
+                    <span>Uses HTTPS Webhook Bridge (Port 443) when set, or auto-probes SMTP/IMAP ({editMbHost || `mail.${(editMbEmail.split("@")[1] || "domain")}`}:{editMbPort || "auto"}).</span>
                     <button type="button" onClick={() => setShowEditMbAdvanced(true)} className="text-theme-accent hover:underline shrink-0">
                       Advanced
                     </button>
@@ -8182,7 +8265,7 @@ function doPost(e) {
                   />
                 </div>
 
-                {editMbProvider === "gmail" && (
+                {editMbProvider === "gmail" ? (
                   <div>
                     <label className="np-label">HTTPS Relay / Webhook URL <span className="text-theme-muted font-normal">(Optional Auto-Fallback Relay)</span></label>
                     <input
@@ -8190,6 +8273,22 @@ function doPost(e) {
                       value={editMbWebhookUrl}
                       onChange={(e) => setEditMbWebhookUrl(e.target.value)}
                       placeholder="https://script.google.com/macros/s/.../exec"
+                      className="np-input font-mono"
+                    />
+                  </div>
+                ) : (
+                  <div>
+                    <label className="np-label">
+                      HTTPS Bridge / Webhook URL{" "}
+                      <span className="text-theme-muted font-normal">
+                        {editMbProvider === "microsoft365" ? "(Primary Port 443 Bridge)" : "(Recommended Render-Safe Port 443)"}
+                      </span>
+                    </label>
+                    <input
+                      type="url"
+                      value={editMbWebhookUrl}
+                      onChange={(e) => setEditMbWebhookUrl(e.target.value)}
+                      placeholder={editMbProvider === "microsoft365" ? "https://prod-xx.logic.azure.com:443/workflows/..." : "https://hook.us1.make.com/... or Power Automate URL"}
                       className="np-input font-mono"
                     />
                   </div>
@@ -8734,19 +8833,57 @@ function doPost(e) {
               </div>
 
               {setupGuideTab === "microsoft365_smtp" ? (
-                <div className="space-y-3 text-xs leading-relaxed text-theme-secondary">
-                  <div className="bg-elevated p-3 rounded border border-[var(--border-subtle)] space-y-1 font-mono text-[11px]">
-                    <div className="font-bold text-theme-primary pb-1 border-b border-[var(--border-subtle)]">
-                      Microsoft 365 (HTTPS Port 443 — Graph API & EWS, Zero Webhooks):
+                <div className="space-y-3 text-xs leading-relaxed text-theme-secondary max-h-[60vh] overflow-y-auto pr-1">
+                  <div className="bg-elevated p-3 rounded border border-[var(--border-subtle)] space-y-2">
+                    <h4 className="font-semibold text-theme-primary">Part A — Microsoft 365 / Outlook Webhook URL (No Azure Needed)</h4>
+                    <ol className="list-decimal list-inside space-y-1 font-mono text-[11px]">
+                      <li>Open <a href="https://make.powerautomate.com" target="_blank" rel="noreferrer" className="text-theme-accent underline">make.powerautomate.com</a> (or <strong>Make.com</strong>) and sign in with your Outlook/M365 account.</li>
+                      <li>Create an <strong>Instant cloud flow</strong> with trigger <strong>When an HTTP request is received</strong> (Who can trigger: <em>Anyone</em>).</li>
+                      <li>Click <strong>Use sample payload to generate schema</strong>, paste the JSON below, and add action <strong>Send an email (V2)</strong> mapped to <code>to</code>, <code>subject</code>, and <code>body</code>.</li>
+                      <li>Save the flow, copy the generated <strong>HTTP POST URL</strong>, and paste it into Nexus-Pulse <strong>HTTPS Bridge / Webhook URL</strong>.</li>
+                    </ol>
+                    <div className="pt-1">
+                      <div className="flex items-center justify-between bg-surface px-2.5 py-1 rounded-t border-t border-x border-[var(--border-subtle)] font-mono text-[11px]">
+                        <span>JSON Request Payload Schema</span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyBridgeText(M365_WEBHOOK_PAYLOAD_SCHEMA, "m365_schema")}
+                          className="btn btn-secondary btn-xs text-theme-accent font-semibold"
+                        >
+                          {copiedBridgeItem === "m365_schema" ? "✓ Copied JSON!" : "📋 Copy JSON Schema"}
+                        </button>
+                      </div>
+                      <pre className="bg-[#0d1117] text-[#c9d1d9] p-2.5 rounded-b border border-[var(--border-subtle)] font-mono text-[11px] overflow-x-auto">
+                        {M365_WEBHOOK_PAYLOAD_SCHEMA}
+                      </pre>
                     </div>
-                    <div className="flex justify-between"><span>Outbound Send:</span><strong className="text-theme-primary">graph.microsoft.com (HTTPS Port 443)</strong></div>
-                    <div className="flex justify-between"><span>Reply Sync:</span><strong className="text-theme-primary">Graph Mail.Read / EWS (HTTPS Port 443)</strong></div>
-                    <div className="flex justify-between"><span>Custom Domain Auto-Port:</span><strong className="text-theme-primary">SMTP 465 SSL / 587 / 2525 / 25 & IMAP 993 / 143</strong></div>
                   </div>
-                  <ol className="list-decimal list-inside space-y-1.5 font-mono text-[11px]">
-                    <li><strong>Microsoft 365 (Email + Password Only):</strong> Select <strong>Microsoft 365</strong>, enter only your email & password, and save. Nexus-Pulse automatically configures HTTPS Port 443 (Graph / EWS), Outlook SMTP/IMAP (587/993), and OAuth when configured — zero Tenant ID or Client ID entry needed.</li>
-                    <li><strong>Custom SMTP / Business Domain (Email + Password Only):</strong> Select <strong>Custom SMTP</strong> and enter only your Email + Password. Nexus-Pulse automatically resolves your domain's MX mail servers, probes SSL/STARTTLS ports (465, 587, 2525 & IMAP 993, 143), and clearly reports firewall vs. credential status.</li>
-                  </ol>
+
+                  <div className="bg-elevated p-3 rounded border border-[var(--border-subtle)] space-y-1.5">
+                    <h4 className="font-semibold text-theme-primary">Part B — Custom Domain Email Webhook URL</h4>
+                    <p className="text-[11px] font-mono">
+                      On cloud servers where outbound SMTP ports (465/587) are restricted, connect your business domain mailbox via <strong>Make.com</strong> (Webhook ➔ Email), <strong>Power Automate</strong>, or your own HTTPS relay, and paste the Webhook URL into <strong>Custom SMTP</strong>. For open servers/local setups, click <strong>Advanced</strong> to specify direct SMTP/IMAP host &amp; port fallback.
+                    </p>
+                  </div>
+
+                  <div className="bg-elevated p-3 rounded border border-[var(--border-subtle)] space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <h4 className="font-semibold text-theme-primary">Part C — Inbound Reply Sync &amp; Strict Per-User Isolation</h4>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyBridgeText(`${API_BASE || window.location.origin}/api/webhooks/inbound-reply`, "inbound_url")}
+                        className="btn btn-secondary btn-xs text-theme-accent font-semibold shrink-0"
+                      >
+                        {copiedBridgeItem === "inbound_url" ? "✓ Copied URL!" : "📋 Copy Reply Webhook URL"}
+                      </button>
+                    </div>
+                    <div className="font-mono text-[11px] bg-surface px-2.5 py-1.5 rounded border border-[var(--border-subtle)] text-theme-accent break-all">
+                      POST {`${API_BASE || window.location.origin}/api/webhooks/inbound-reply`}
+                    </div>
+                    <p className="text-[11px] font-mono">
+                      Forward incoming replies from Outlook/Custom rules via POST JSON with your <code>mailbox_id</code> and <code>user_id</code> (<code>{user?.id || "your-user-id"}</code>) alongside <code>from_email</code>, <code>subject</code>, and <code>body</code>. Every reply routes strictly to your own isolated dashboard in MongoDB with zero cross-user mixing.
+                    </p>
+                  </div>
                 </div>
               ) : setupGuideTab === "gmail_smtp" ? (
                 <div className="space-y-3 text-xs leading-relaxed text-theme-secondary">

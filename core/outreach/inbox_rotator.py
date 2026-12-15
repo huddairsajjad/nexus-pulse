@@ -373,8 +373,8 @@ def compute_mailbox_health(mb: Dict[str, Any]) -> Dict[str, Any]:
     """
     Computes an honest health status from live transport connectivity and DNS (SPF/DKIM/DMARC).
     - Google/Gmail: supports Apps Script Webhook + SMTP + IMAP (unchanged).
-    - Microsoft 365: strictly HTTPS Port 443 Graph API / EWS (zero webhook fallback).
-    - Custom SMTP: strictly direct auto-port SMTP/IMAP (zero webhook fallback).
+    - Microsoft 365: supports per-user HTTPS Bridge / Webhook (Port 443) or Graph API / EWS (Port 443).
+    - Custom SMTP: supports per-user HTTPS Bridge / Webhook (Port 443) or direct auto-port SMTP/IMAP.
     Never reports HEALTHY when connection checks failed or critical DNS records fail.
     """
     prov = (mb.get("provider") or "google").strip().lower()
@@ -384,7 +384,7 @@ def compute_mailbox_health(mb: Dict[str, Any]) -> Dict[str, Any]:
     imap_ok = mb.get("imap_ok")
     graph_ok = mb.get("graph_ok")
     webhook_ok = mb.get("webhook_ok")
-    webhook_url = (mb.get("webhook_url") or "").strip() if prov == "google" else ""
+    webhook_url = (mb.get("webhook_url") or "").strip()
     dns_health = mb.get("dns_health") if isinstance(mb.get("dns_health"), dict) else {}
     last_tested = mb.get("last_tested_at") or ""
     last_error = (mb.get("last_test_error") or "").strip()
@@ -396,7 +396,7 @@ def compute_mailbox_health(mb: Dict[str, Any]) -> Dict[str, Any]:
             or (os.getenv("OUTBOUND_RELAY_WEBHOOK_URL") or "").strip()
         )
     )
-    relay_ready = bool(prov == "google" and ((webhook_url and webhook_ok is not False) or has_env_relay))
+    relay_ready = bool((webhook_url and webhook_ok is not False) or has_env_relay)
     warnings: List[str] = []
     if isinstance(dns_health.get("warnings"), list):
         warnings.extend(str(w) for w in dns_health["warnings"] if w)
@@ -408,6 +408,38 @@ def compute_mailbox_health(mb: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     if prov == "microsoft365":
+        if webhook_url:
+            if last_tested and webhook_ok is True:
+                if crit_dns_missing:
+                    return {
+                        "health_state": "DNS_WARNING",
+                        "health_label": "DNS WARNING",
+                        "badge_class": "badge-warning",
+                        "fallback_active": False,
+                        "warnings": warnings or ["Critical DNS record (SPF or DMARC) missing."],
+                    }
+                return {
+                    "health_state": "HEALTHY",
+                    "health_label": "CONNECTED / HTTPS 443",
+                    "badge_class": "badge-success",
+                    "fallback_active": False,
+                    "warnings": warnings,
+                }
+            if last_tested and webhook_ok is False:
+                return {
+                    "health_state": "ACTION_REQUIRED",
+                    "health_label": "WEBHOOK ERR",
+                    "badge_class": "badge-danger",
+                    "fallback_active": False,
+                    "warnings": warnings or ["HTTPS Bridge / Webhook endpoint test failed; verify Power Automate / Make URL."],
+                }
+            return {
+                "health_state": "RELAY_ACTIVE",
+                "health_label": "HTTPS 443 READY",
+                "badge_class": "badge-accent",
+                "fallback_active": False,
+                "warnings": warnings,
+            }
         https_ok = bool(graph_ok is True or mb.get("ews_ok") is True or (smtp_ok is True and imap_ok is True))
         has_oauth = bool(mb.get("has_oauth_token") or mb.get("oauth_access_token") or mb.get("oauth_refresh_token"))
         if last_tested and not https_ok:
@@ -416,7 +448,7 @@ def compute_mailbox_health(mb: Dict[str, Any]) -> Dict[str, Any]:
                 "health_label": "M365 AUTH / HTTPS ERR",
                 "badge_class": "badge-danger",
                 "fallback_active": False,
-                "warnings": warnings or ["Microsoft 365 HTTPS (Port 443) Graph/EWS test failed; verify password or connect OAuth."],
+                "warnings": warnings or ["Microsoft 365 HTTPS (Port 443) Graph/EWS test failed; configure HTTPS Bridge / Webhook URL or OAuth."],
             }
         if crit_dns_missing:
             return {
@@ -439,10 +471,42 @@ def compute_mailbox_health(mb: Dict[str, Any]) -> Dict[str, Any]:
             "health_label": "NEEDS TEST",
             "badge_class": "badge-muted",
             "fallback_active": False,
-            "warnings": warnings or ["Run Test to verify Microsoft 365 HTTPS (Port 443) Graph/EWS and DNS."],
+            "warnings": warnings or ["Add an HTTPS Bridge / Webhook URL or run Test to verify Microsoft 365."],
         }
 
     if prov == "custom_smtp":
+        if webhook_url:
+            if last_tested and webhook_ok is True:
+                if crit_dns_missing:
+                    return {
+                        "health_state": "DNS_WARNING",
+                        "health_label": "DNS WARNING",
+                        "badge_class": "badge-warning",
+                        "fallback_active": False,
+                        "warnings": warnings or ["Critical DNS record (SPF or DMARC) missing."],
+                    }
+                return {
+                    "health_state": "HEALTHY",
+                    "health_label": "CONNECTED / HTTPS 443",
+                    "badge_class": "badge-success",
+                    "fallback_active": False,
+                    "warnings": warnings,
+                }
+            if last_tested and webhook_ok is False:
+                return {
+                    "health_state": "ACTION_REQUIRED",
+                    "health_label": "WEBHOOK ERR",
+                    "badge_class": "badge-danger",
+                    "fallback_active": False,
+                    "warnings": warnings or ["HTTPS Bridge / Webhook endpoint test failed; verify relay URL."],
+                }
+            return {
+                "health_state": "RELAY_ACTIVE",
+                "health_label": "HTTPS 443 READY",
+                "badge_class": "badge-accent",
+                "fallback_active": False,
+                "warnings": warnings,
+            }
         if last_tested:
             if smtp_ok is False and imap_ok is False:
                 return {
@@ -1011,8 +1075,6 @@ class InboxRotator:
                 safe_mb["oauth_access_token"] = ""
                 safe_mb["oauth_refresh_token"] = ""
                 safe_mb["oauth_client_secret"] = ""
-                if (safe_mb.get("provider") or "").lower() in ("microsoft365", "custom_smtp"):
-                    safe_mb["webhook_url"] = ""
                 safe_mb["provider"] = detect_mailbox_provider(
                     safe_mb.get("email_address", ""),
                     safe_mb.get("provider"),
@@ -1081,7 +1143,7 @@ class InboxRotator:
             webhook_url=webhook_url,
         )
         eff_provider = prov_defs["provider"]
-        eff_webhook = webhook_url.strip() if eff_provider == "google" else ""
+        eff_webhook = (webhook_url or "").strip()
         eff_smtp_host = prov_defs["smtp_host"]
         eff_smtp_port = int(prov_defs["smtp_port"] or 587)
         eff_smtp_sec = (smtp_security or "").strip().lower() or ("ssl" if eff_smtp_port == 465 else ("https" if eff_smtp_port == 443 else "starttls"))
@@ -1182,7 +1244,11 @@ class InboxRotator:
                         "oauth_client_id": eff_oauth_client_id,
                         "oauth_client_secret": eff_oauth_client_secret,
                         "oauth_tenant_id": eff_oauth_tenant_id,
-                        "transport_mode": "M365_HTTPS_443" if eff_provider == "microsoft365" else ("AUTO_SMTP_IMAP" if eff_provider == "custom_smtp" else "GMAIL_WEBHOOK_OR_SMTP"),
+                        "transport_mode": (
+                            ("M365_WEBHOOK_443" if eff_webhook else "M365_HTTPS_443")
+                            if eff_provider == "microsoft365"
+                            else (("CUSTOM_WEBHOOK_443" if eff_webhook else "AUTO_SMTP_IMAP") if eff_provider == "custom_smtp" else "GMAIL_WEBHOOK_OR_SMTP")
+                        ),
                         "dns_health": dns_health,
                         "created_at": datetime.now(timezone.utc).isoformat()
                     }},
@@ -1211,7 +1277,11 @@ class InboxRotator:
             "imap_port": eff_imap_port,
             "imap_security": eff_imap_sec,
             "webhook_url": eff_webhook,
-            "transport_mode": "M365_HTTPS_443" if eff_provider == "microsoft365" else ("AUTO_SMTP_IMAP" if eff_provider == "custom_smtp" else "GMAIL_WEBHOOK_OR_SMTP"),
+            "transport_mode": (
+                ("M365_WEBHOOK_443" if eff_webhook else "M365_HTTPS_443")
+                if eff_provider == "microsoft365"
+                else (("CUSTOM_WEBHOOK_443" if eff_webhook else "AUTO_SMTP_IMAP") if eff_provider == "custom_smtp" else "GMAIL_WEBHOOK_OR_SMTP")
+            ),
             "dns_health": dns_health,
         }
         res_payload.update(compute_mailbox_health(res_payload))

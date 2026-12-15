@@ -114,7 +114,7 @@ def _send_webhook_request(webhook_url: str, payload: dict, max_retries: int = 2)
     a 15-second per-attempt timeout and validates live 200 OK JSON/text confirmation.
     """
     def _parse_response(status_code: int, resp_obj) -> tuple[Optional[dict], Optional[str]]:
-        if status_code != 200:
+        if not (200 <= status_code < 300):
             text_preview = (getattr(resp_obj, "text", "") or "")[:120]
             return None, f"HTTP {status_code}: {text_preview}"
 
@@ -122,7 +122,11 @@ def _send_webhook_request(webhook_url: str, payload: dict, max_retries: int = 2)
         raw_low = raw_text.lower()
         # Reject Google login / Apps Script HTML error pages returned as HTTP 200
         if "<html" in raw_low or "<!doctype" in raw_low:
-            return None, "Webhook returned HTML page instead of JSON confirmation (check Apps Script deployment permissions)"
+            return None, "Webhook returned HTML page instead of JSON confirmation (check webhook endpoint permissions)"
+
+        # Microsoft Power Automate / Make.com triggers commonly respond with 202 Accepted + empty body
+        if status_code in (201, 202, 204) and not raw_text:
+            return {"status": "accepted", "http_status": status_code}, None
 
         try:
             data = resp_obj.json()
@@ -130,7 +134,9 @@ def _send_webhook_request(webhook_url: str, payload: dict, max_retries: int = 2)
                 return data, None
             return {"status": "success", "response": data}, None
         except Exception:
-            if raw_text and re.search(r"\b(ok|success|sent|delivered)\b", raw_low):
+            if not raw_text and status_code == 200:
+                return {"status": "success", "http_status": 200}, None
+            if raw_text and re.search(r"\b(ok|success|sent|delivered|accepted|queued)\b", raw_low):
                 return {"status": "success", "raw": raw_text}, None
             return {"status": "error", "message": raw_text[:200] or "Non-JSON non-success response"}, None
 
@@ -1192,7 +1198,7 @@ class HumanApprovalGate:
                     m["Message-ID"] = mid
                     return m, mid
 
-                def _try_webhook(url_wh: str, from_addr: str, disp: str, prov_name: str, reply_addr: str, msg_id: str = "") -> tuple[bool, Optional[str]]:
+                def _try_webhook(url_wh: str, from_addr: str, disp: str, prov_name: str, reply_addr: str, msg_id: str = "", mb_id_val: str = "", uid_val: str = "") -> tuple[bool, Optional[str]]:
                     payload = {
                         "secret": webhook_secret,
                         "to": recip_actual,
@@ -1200,9 +1206,12 @@ class HumanApprovalGate:
                         "subject": clean_subject,
                         "body": msg_body,
                         "sender_name": disp or "H.Huddair",
+                        "from_name": disp or "H.Huddair",
                         "from_email": from_addr,
                         "reply_to": reply_addr or from_addr,
                         "message_id": msg_id or "",
+                        "mailbox_id": mb_id_val or "",
+                        "user_id": uid_val or "",
                         "provider": prov_name,
                     }
                     try:
@@ -1215,11 +1224,11 @@ class HumanApprovalGate:
                             succ_val = resp_json.get("success")
                             if ok_val is False or succ_val is False or st in ("error", "failed", "unauthorized"):
                                 is_success = False
-                            elif ok_val is True or succ_val is True or st in ("success", "ok", "delivered", "sent"):
+                            elif ok_val is True or succ_val is True or st in ("success", "ok", "delivered", "sent", "accepted", "queued"):
                                 is_success = True
                             elif "raw" in resp_json:
                                 raw_low = str(resp_json["raw"]).lower()
-                                if "<html" not in raw_low and "<!doctype" not in raw_low and re.search(r"\b(ok|success|sent|delivered)\b", raw_low):
+                                if "<html" not in raw_low and "<!doctype" not in raw_low and re.search(r"\b(ok|success|sent|delivered|accepted|queued)\b", raw_low):
                                     is_success = True
                         if is_success:
                             return True, None
@@ -1231,6 +1240,8 @@ class HumanApprovalGate:
                 def _try_mailbox_transport(cand_mb: Dict[str, Any], allow_env_wh_first: bool = True, smtp_budget_s: float = 14.0) -> tuple[bool, str, Optional[str], Optional[Exception], str]:
                     c_sender = (cand_mb.get("email_address") or "").strip()
                     c_disp = (cand_mb.get("display_name") or "").strip()
+                    c_mb_id = str(cand_mb.get("id") or cand_mb.get("mailbox_id") or "")
+                    c_uid = str(cand_mb.get("operator_id") or target_op or effective_tid or "")
                     c_host = (cand_mb.get("smtp_host") or "").strip() or "smtp.gmail.com"
                     c_port = int(cand_mb.get("smtp_port") or 587)
                     c_sec = (cand_mb.get("smtp_security") or "").strip().lower()
@@ -1244,9 +1255,14 @@ class HumanApprovalGate:
                     c_msg, c_mid = _build_mime(c_sender, c_disp, c_reply_to)
                     c_wh_err: Optional[str] = None
 
-                    # Microsoft 365: HTTPS Port 443 Graph/EWS first -> automatic Outlook SMTP (587) -> platform HTTPS relay
+                    # Microsoft 365: Per-user HTTPS Bridge / Webhook (Port 443) first if configured -> else Graph/EWS 443 -> Outlook SMTP
                     m365_https_err: Optional[str] = None
                     if c_prov == "microsoft365":
+                        if c_wh:
+                            ok_m_wh, m_wh_err = _try_webhook(c_wh, c_sender, c_disp, c_prov, c_reply_to, c_mid, c_mb_id, c_uid)
+                            if ok_m_wh:
+                                return True, "M365_WEBHOOK_443", None, None, c_mid
+                            return False, "M365_WEBHOOK_443", m_wh_err, RuntimeError(f"Microsoft 365 HTTPS Webhook Bridge failed: {m_wh_err}"), c_mid
                         from .m365_graph import send_m365_https_mail
                         m365_res = send_m365_https_mail(
                             cand_mb,
@@ -1262,11 +1278,18 @@ class HumanApprovalGate:
                         if not (c_user and c_pwd) and not platform_relay_url:
                             return False, m365_res.get("transport", "M365_GRAPH_443"), None, RuntimeError(m365_https_err), c_mid
 
+                    # Custom SMTP with per-user HTTPS Bridge / Webhook configured -> route strictly over HTTPS 443 (skip blocked 465/587)
+                    if c_prov == "custom_smtp" and c_wh:
+                        ok_c_wh, c_wh_e = _try_webhook(c_wh, c_sender, c_disp, c_prov, c_reply_to, c_mid, c_mb_id, c_uid)
+                        if ok_c_wh:
+                            return True, "CUSTOM_WEBHOOK_443", None, None, c_mid
+                        return False, "CUSTOM_WEBHOOK_443", c_wh_e, RuntimeError(f"Custom HTTPS Webhook Bridge failed: {c_wh_e}"), c_mid
+
                     # Google / Gmail ONLY: preserve existing Webhook Priority 1 & SMTP fallback intact
                     is_google_prov = c_prov in ("google", "")
                     first_wh = (c_wh or (env_webhook if allow_env_wh_first else "")) if is_google_prov else ""
                     if first_wh:
-                        ok_w, w_err = _try_webhook(first_wh, c_sender, c_disp, c_prov, c_reply_to, c_mid)
+                        ok_w, w_err = _try_webhook(first_wh, c_sender, c_disp, c_prov, c_reply_to, c_mid, c_mb_id, c_uid)
                         if ok_w:
                             return True, "WEBHOOK", None, None, c_mid
                         c_wh_err = w_err
@@ -1336,12 +1359,12 @@ class HumanApprovalGate:
 
                     # Google ONLY: env webhook fallback if Gmail SMTP failed; M365/Custom ONLY use explicit platform OUTBOUND_RELAY_WEBHOOK_URL if set
                     if is_google_prov and not c_wh and env_webhook and env_webhook != first_wh:
-                        ok_rel, rel_err = _try_webhook(env_webhook, c_sender, c_disp, c_prov, c_reply_to, c_mid)
+                        ok_rel, rel_err = _try_webhook(env_webhook, c_sender, c_disp, c_prov, c_reply_to, c_mid, c_mb_id, c_uid)
                         if ok_rel:
                             return True, "WEBHOOK_RELAY", None, None, c_mid
                         c_wh_err = rel_err or c_wh_err
                     elif not is_google_prov and platform_relay_url:
-                        ok_rel, rel_err = _try_webhook(platform_relay_url, c_sender, c_disp, c_prov, c_reply_to, c_mid)
+                        ok_rel, rel_err = _try_webhook(platform_relay_url, c_sender, c_disp, c_prov, c_reply_to, c_mid, c_mb_id, c_uid)
                         if ok_rel:
                             return True, "HTTPS_RELAY", None, None, c_mid
                         c_wh_err = rel_err or c_wh_err

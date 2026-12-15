@@ -1137,7 +1137,7 @@ class IMAPReplyListener:
                         "owner_username": (doc.get("owner_username") or owner or "").strip().lower(),
                         "tenant_id": doc.get("tenant_id") or t_id_filter,
                         "provider": (doc.get("provider") or "").strip().lower(),
-                        "webhook_url": (doc.get("webhook_url") or "").strip() if (doc.get("provider") or "").strip().lower() in ("google", "gmail", "") else "",
+                        "webhook_url": (doc.get("webhook_url") or "").strip(),
                         "imap_security": (doc.get("imap_security") or "").strip().lower(),
                         "oauth_access_token": doc.get("oauth_access_token") or "",
                         "oauth_refresh_token": doc.get("oauth_refresh_token") or "",
@@ -1193,6 +1193,11 @@ class IMAPReplyListener:
             mb_owner = (mb["owner_username"] or owner or "").strip().lower()
             op_id = mb["operator_id"] or operator_id
             mb_tid = mb.get("tenant_id") or t_id_filter
+
+            # Skip legacy IMAP polling when M365 or Custom SMTP mailbox uses HTTPS Webhook Bridge without password/OAuth
+            if mb_prov in ("microsoft365", "custom_smtp") and (mb.get("webhook_url") or "").strip():
+                if not (mb.get("oauth_access_token") or mb.get("oauth_refresh_token")) and not (user and pwd):
+                    continue
 
             # Microsoft 365: try HTTPS Port 443 Graph/EWS first, then automatic Outlook IMAP 993 fallback
             if mb_prov == "microsoft365":

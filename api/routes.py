@@ -505,6 +505,22 @@ class OperatorBillingRequest(BaseModel):
     duration_days: int
 
 
+class InboundReplyWebhookRequest(BaseModel):
+    mailbox_id: Optional[str] = ""
+    user_id: Optional[str] = ""
+    to_email: Optional[str] = ""
+    from_email: Optional[str] = ""
+    sender_email: Optional[str] = ""
+    subject: Optional[str] = "Re: Inquiry"
+    body: Optional[str] = ""
+    text: Optional[str] = ""
+    html: Optional[str] = ""
+    in_reply_to: Optional[str] = ""
+    references: Optional[str] = ""
+    message_id: Optional[str] = ""
+    secret: Optional[str] = ""
+
+
 class UnblockLeadRequest(BaseModel):
     queue_id: str
     notes: Optional[str] = None
@@ -1895,7 +1911,7 @@ def enroll_mailbox(req: MailboxCreateRequest, current_user: Dict[str, Any] = Dep
     owner_u = (current_user.get("username") or "").strip().lower()
     from core.outreach.inbox_rotator import detect_mailbox_provider
     det_prov = detect_mailbox_provider(req.email_address, req.provider, req.smtp_host or "", webhook_url=req.webhook_url or "")
-    eff_webhook = (req.webhook_url or "").strip() if det_prov == "google" else ""
+    eff_webhook = (req.webhook_url or "").strip()
     if eff_webhook and not eff_webhook.startswith("https://"):
         raise HTTPException(status_code=400, detail="Webhook URL must be a valid HTTPS endpoint (starting with https://).")
     try:
@@ -2051,19 +2067,20 @@ def update_mailbox(mailbox_id: str, req: MailboxUpdateRequest, current_user: Dic
             mongo_updates["oauth_tenant_id"] = req.oauth_tenant_id.strip()
 
         eff_upd_prov = (req.provider or existing.get("provider") or "").strip().lower()
-        if eff_upd_prov in ("microsoft365", "custom_smtp"):
-            fields.append("webhook_url = ?"); values.append("")
-            mongo_updates["webhook_url"] = ""
-            if eff_upd_prov == "microsoft365":
-                mongo_updates["transport_mode"] = "M365_HTTPS_443"
-            else:
-                mongo_updates["transport_mode"] = "AUTO_SMTP_IMAP"
-        elif req.webhook_url is not None:
+        if req.webhook_url is not None:
             wh_val = req.webhook_url.strip()
             if wh_val and not wh_val.startswith("https://"):
                 raise HTTPException(status_code=400, detail="Webhook URL must be a valid HTTPS endpoint (starting with https://).")
             fields.append("webhook_url = ?"); values.append(wh_val)
             mongo_updates["webhook_url"] = wh_val
+            if eff_upd_prov == "microsoft365":
+                mongo_updates["transport_mode"] = "M365_WEBHOOK_443" if wh_val else "M365_HTTPS_443"
+            elif eff_upd_prov == "custom_smtp":
+                mongo_updates["transport_mode"] = "CUSTOM_WEBHOOK_443" if wh_val else "AUTO_SMTP_IMAP"
+        elif eff_upd_prov == "microsoft365":
+            mongo_updates.setdefault("transport_mode", "M365_HTTPS_443")
+        elif eff_upd_prov == "custom_smtp":
+            mongo_updates.setdefault("transport_mode", "AUTO_SMTP_IMAP")
 
         if not fields and not mongo_updates:
             raise HTTPException(status_code=400, detail="No fields provided to update.")
@@ -2173,7 +2190,140 @@ def test_mailbox_connection(mailbox_id: str, current_user: Dict[str, Any] = Depe
 
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    # Microsoft 365: HTTPS Port 443 Graph/EWS first + automatic Outlook SMTP (587) / IMAP (993) fallback (zero webhook UI)
+    def _probe_https_bridge_url(url_val: str) -> Dict[str, Any]:
+        import urllib.error as _uerr
+        try:
+            r_probe = urllib.request.Request(url_val, method="GET")
+            with urllib.request.urlopen(r_probe, timeout=8) as r_ok:
+                ok_flag = 200 <= getattr(r_ok, "status", 200) < 400
+                return {"configured": True, "ok": ok_flag, "detail": f"HTTPS 443 endpoint reachable (HTTP {getattr(r_ok, 'status', 200)})"}
+        except _uerr.HTTPError as he:
+            # Power Automate / Make HTTP triggers frequently return 405 Method Not Allowed on GET while POST (443) is live
+            if he.code in (405,):
+                return {"configured": True, "ok": True, "detail": f"HTTPS 443 endpoint reachable (HTTP {he.code} POST-ready)"}
+            return {"configured": True, "ok": False, "detail": f"HTTP {he.code}: {he.reason}"}
+        except Exception as we:
+            return {"configured": True, "ok": False, "detail": f"{type(we).__name__}: {str(we)}"}
+
+    # Microsoft 365 with per-user HTTPS Bridge / Webhook URL -> validate HTTPS Port 443 cleanly without SMTP 465/587 or Basic Auth IMAP
+    if eff_prov == "microsoft365" and webhook_url:
+        wh_bridge_res = _probe_https_bridge_url(webhook_url)
+        wh_host = ""
+        try:
+            import urllib.parse as _up_wh
+            wh_host = (_up_wh.urlparse(webhook_url).netloc or "").split(":")[0] or "webhook.https"
+        except Exception:
+            wh_host = "webhook.https"
+        ok_wh = bool(wh_bridge_res["ok"])
+        err_wh = "" if ok_wh else f"Webhook: {wh_bridge_res['detail']}"
+        imap_bridge = {"ok": ok_wh, "host": "inbound-reply-webhook", "port": 443, "security": "https", "detail": "Inbound Reply Webhook active (HTTPS 443)" if ok_wh else err_wh, "error_category": "" if ok_wh else "WEBHOOK_UNREACHABLE"}
+        smtp_bridge = {"ok": ok_wh, "host": wh_host, "port": 443, "security": "https", "detail": wh_bridge_res["detail"], "error_category": "" if ok_wh else "WEBHOOK_UNREACHABLE"}
+        health_snapshot = compute_mailbox_health({
+            "provider": "microsoft365",
+            "webhook_url": webhook_url,
+            "webhook_ok": ok_wh,
+            "smtp_ok": ok_wh,
+            "imap_ok": ok_wh,
+            "dns_health": dns_health,
+            "last_tested_at": now_iso,
+            "last_test_error": err_wh,
+        })
+        try:
+            _mx_p = get_mongo_engine()
+            if _mx_p and _mx_p.db is not None:
+                _mx_p.db.mailboxes.update_one(
+                    {"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]},
+                    {"$set": {
+                        "smtp_ok": ok_wh,
+                        "imap_ok": ok_wh,
+                        "webhook_ok": ok_wh,
+                        "webhook_url": webhook_url,
+                        "transport_mode": "M365_WEBHOOK_443",
+                        "dns_health": dns_health,
+                        "last_tested_at": now_iso,
+                        "last_test_error": err_wh,
+                        "health_state": health_snapshot["health_state"],
+                        "health_label": health_snapshot["health_label"],
+                        "fallback_active": False,
+                        "provider": "microsoft365",
+                    }},
+                )
+        except Exception:
+            pass
+        return {
+            "success": ok_wh,
+            "mailbox": email_addr,
+            "provider": "microsoft365",
+            "transport": "M365_WEBHOOK_443",
+            "error_category": "" if ok_wh else "WEBHOOK_UNREACHABLE",
+            "recommended_relay": "HTTPS_WEBHOOK_443" if ok_wh else "CHECK_WEBHOOK_URL",
+            "webhook": wh_bridge_res,
+            "imap": imap_bridge,
+            "smtp": smtp_bridge,
+            "dns_health": dns_health,
+            **health_snapshot,
+        }
+
+    # Custom SMTP with per-user HTTPS Bridge / Webhook URL -> validate HTTPS Port 443 cleanly without probing blocked 465/587 ports
+    if eff_prov == "custom_smtp" and webhook_url:
+        wh_bridge_res = _probe_https_bridge_url(webhook_url)
+        wh_host = ""
+        try:
+            import urllib.parse as _up_wh2
+            wh_host = (_up_wh_2 := _up_wh2.urlparse(webhook_url)).netloc.split(":")[0] or "webhook.https"
+        except Exception:
+            wh_host = "webhook.https"
+        ok_wh = bool(wh_bridge_res["ok"])
+        err_wh = "" if ok_wh else f"Webhook: {wh_bridge_res['detail']}"
+        imap_bridge = {"ok": ok_wh, "host": "inbound-reply-webhook", "port": 443, "security": "https", "detail": "Inbound Reply Webhook active (HTTPS 443)" if ok_wh else err_wh, "error_category": "" if ok_wh else "WEBHOOK_UNREACHABLE"}
+        smtp_bridge = {"ok": ok_wh, "host": wh_host, "port": 443, "security": "https", "detail": wh_bridge_res["detail"], "error_category": "" if ok_wh else "WEBHOOK_UNREACHABLE"}
+        health_snapshot = compute_mailbox_health({
+            "provider": "custom_smtp",
+            "webhook_url": webhook_url,
+            "webhook_ok": ok_wh,
+            "smtp_ok": ok_wh,
+            "imap_ok": ok_wh,
+            "dns_health": dns_health,
+            "last_tested_at": now_iso,
+            "last_test_error": err_wh,
+        })
+        try:
+            _mx_p2 = get_mongo_engine()
+            if _mx_p2 and _mx_p2.db is not None:
+                _mx_p2.db.mailboxes.update_one(
+                    {"$or": [{"id": mailbox_id}, {"mailbox_id": mailbox_id}]},
+                    {"$set": {
+                        "smtp_ok": ok_wh,
+                        "imap_ok": ok_wh,
+                        "webhook_ok": ok_wh,
+                        "webhook_url": webhook_url,
+                        "transport_mode": "CUSTOM_WEBHOOK_443",
+                        "dns_health": dns_health,
+                        "last_tested_at": now_iso,
+                        "last_test_error": err_wh,
+                        "health_state": health_snapshot["health_state"],
+                        "health_label": health_snapshot["health_label"],
+                        "fallback_active": False,
+                        "provider": "custom_smtp",
+                    }},
+                )
+        except Exception:
+            pass
+        return {
+            "success": ok_wh,
+            "mailbox": email_addr,
+            "provider": "custom_smtp",
+            "transport": "CUSTOM_WEBHOOK_443",
+            "error_category": "" if ok_wh else "WEBHOOK_UNREACHABLE",
+            "recommended_relay": "HTTPS_WEBHOOK_443" if ok_wh else "CHECK_WEBHOOK_URL",
+            "webhook": wh_bridge_res,
+            "imap": imap_bridge,
+            "smtp": smtp_bridge,
+            "dns_health": dns_health,
+            **health_snapshot,
+        }
+
+    # Microsoft 365 (Graph/OAuth): HTTPS Port 443 Graph/EWS first + automatic Outlook SMTP (587) / IMAP (993) fallback
     if eff_prov == "microsoft365":
         from core.outreach.m365_graph import test_m365_https_connection
         m365_t = test_m365_https_connection(mb)
@@ -3038,12 +3188,11 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
     if mb_prov == "gmail":
         mb_prov = "google"
 
-    # Webhook relay ONLY for Google/Gmail (never for M365 or Custom SMTP)
-    mailbox_webhook = (mb.get("webhook_url") or "").strip() if mb_prov in ("google", "") else ""
+    mailbox_webhook = (mb.get("webhook_url") or "").strip()
     env_webhook = (
         (os.getenv("GMAIL_WEBHOOK_URL", "").strip() or os.getenv("OUTBOUND_RELAY_WEBHOOK_URL", "").strip())
         if mb_prov in ("google", "")
-        else ""
+        else os.getenv("OUTBOUND_RELAY_WEBHOOK_URL", "").strip()
     )
     active_webhook = mailbox_webhook or env_webhook
 
@@ -3069,12 +3218,16 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
             "subject": subject,
             "body": req.response_body,
             "sender_name": disp or "H.Huddair",
+            "from_name": disp or "H.Huddair",
             "from_email": from_addr,
             "reply_to": from_addr,
+            "mailbox_id": str(mb_id or ""),
+            "user_id": str(target_op or ""),
+            "provider": mb_prov,
         }
         try:
             resp_json = _send_webhook_request(wh_url, payload, max_retries=2)
-            if isinstance(resp_json, dict) and str(resp_json.get("status", "")).strip().lower() in ("success", "ok", "sent", "delivered"):
+            if isinstance(resp_json, dict) and str(resp_json.get("status", "")).strip().lower() in ("success", "ok", "sent", "delivered", "accepted", "queued"):
                 return True, None
             err_w = resp_json.get("message") or resp_json.get("error") if isinstance(resp_json, dict) else str(resp_json)
             return False, str(err_w)
@@ -3469,6 +3622,122 @@ def update_outreach_lead_status(req: UpdateLeadStatusRequest, current_user: Dict
     except Exception:
         pass
     return {"success": True, "queue_id": _queue_id, "status": new_status}
+
+
+@router.post("/webhooks/inbound-reply/{mailbox_id}")
+@router.post("/webhooks/inbound-reply")
+def ingest_inbound_reply_webhook(
+    req: InboundReplyWebhookRequest,
+    mailbox_id: Optional[str] = None,
+    user_id: Optional[str] = Query(None),
+    token_secret: Optional[str] = Query(None),
+):
+    """
+    Per-user isolated HTTPS inbound reply webhook (Port 443) for Microsoft 365 / Custom SMTP bridges
+    (e.g. Microsoft Power Automate or Make.com). Resolves mailbox_id / user_id strictly in live MongoDB
+    so replies route exclusively to that owner's Hot Leads and Pipeline without cross-user mixing.
+    """
+    eff_mb_id = (mailbox_id or req.mailbox_id or "").strip()
+    eff_uid = (user_id or req.user_id or "").strip()
+    eff_to = (req.to_email or "").strip().lower()
+    if not eff_mb_id and not (eff_to and eff_uid):
+        raise HTTPException(status_code=400, detail="mailbox_id (or user_id + to_email) is required for isolated reply routing.")
+
+    mb_doc: Optional[Dict[str, Any]] = None
+    try:
+        mongo = get_mongo_engine()
+        if mongo and mongo.db is not None:
+            if eff_mb_id:
+                mb_doc = mongo.db.mailboxes.find_one({"$or": [{"id": eff_mb_id}, {"mailbox_id": eff_mb_id}]})
+            elif eff_to and eff_uid:
+                mb_doc = mongo.db.mailboxes.find_one({
+                    "email_address": eff_to,
+                    "$or": [{"operator_id": eff_uid}, {"tenant_id": eff_uid}, {"owner_username": eff_uid.lower()}],
+                })
+            if mb_doc:
+                mb_doc = dict(mb_doc)
+                mb_doc.pop("_id", None)
+    except Exception:
+        mb_doc = None
+
+    if not mb_doc:
+        with get_db_engine().get_connection() as sconn:
+            if eff_mb_id:
+                srow = sconn.execute("SELECT * FROM mailbox_rotator WHERE id = ?", (eff_mb_id,)).fetchone()
+            else:
+                srow = sconn.execute(
+                    "SELECT * FROM mailbox_rotator WHERE lower(email_address) = ? AND (operator_id = ? OR tenant_id = ? OR lower(owner_username) = ?)",
+                    (eff_to, eff_uid, eff_uid, eff_uid.lower()),
+                ).fetchone()
+            if srow:
+                mb_doc = dict(srow)
+
+    if not mb_doc:
+        raise HTTPException(status_code=404, detail="Target mailbox not found for inbound reply webhook.")
+
+    mb_op = str(mb_doc.get("operator_id") or "").strip()
+    mb_tid = str(mb_doc.get("tenant_id") or mb_op).strip()
+    mb_owner = str(mb_doc.get("owner_username") or "").strip().lower()
+
+    # Enforce strict per-user isolation if user_id was supplied
+    if eff_uid:
+        allowed_ids = {v for v in (mb_op, mb_tid, mb_owner) if v}
+        if eff_uid not in allowed_ids and eff_uid.lower() not in allowed_ids:
+            raise HTTPException(status_code=403, detail="Forbidden: mailbox_id does not belong to the supplied user_id.")
+
+    # Optional per-mailbox or server shared webhook secret verification
+    expected_sec = (mb_doc.get("webhook_secret") or os.getenv("INBOUND_WEBHOOK_SECRET", "")).strip()
+    supplied_sec = (req.secret or token_secret or "").strip()
+    if expected_sec and supplied_sec != expected_sec:
+        raise HTTPException(status_code=403, detail="Invalid inbound webhook secret.")
+
+    sender_em = (req.from_email or req.sender_email or "").strip().lower()
+    if not sender_em or "@" not in sender_em:
+        raise HTTPException(status_code=400, detail="Valid from_email (or sender_email) is required.")
+
+    raw_body = (req.body or req.text or "").strip()
+    if not raw_body and req.html:
+        import html as _h_wh
+        txt_h = re.sub(r"<br\s*/?>|</p>|</div>", "\n", req.html, flags=re.IGNORECASE)
+        txt_h = re.sub(r"<[^>]+>", " ", txt_h)
+        raw_body = _h_wh.unescape(txt_h).strip()
+    if not raw_body:
+        raw_body = "(Empty reply body)"
+
+    listener = get_reply_listener()
+    proc = listener.process_incoming_reply(
+        sender_email=sender_em,
+        subject=(req.subject or "Re: Inquiry").strip(),
+        body=raw_body,
+        operator_id=mb_op or mb_tid,
+        in_reply_to=(req.in_reply_to or "").strip(),
+        references=(req.references or "").strip(),
+        message_id=(req.message_id or "").strip(),
+        owner_username=mb_owner,
+        require_lead_match=False,
+        tenant_id=mb_tid or mb_op,
+    )
+    try:
+        get_mongo_engine().log_audit_event(
+            action="INBOUND_WEBHOOK_REPLY",
+            operator_id=mb_op or mb_tid,
+            owner_username=mb_owner,
+            detail=f"Inbound webhook reply from {sender_em} -> mailbox {mb_doc.get('id') or eff_mb_id} ({proc.get('classification')})",
+            tenant_id=mb_tid or mb_op,
+        )
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "mailbox_id": mb_doc.get("id") or mb_doc.get("mailbox_id") or eff_mb_id,
+        "user_id": mb_op or mb_tid,
+        "reply_id": proc.get("reply_id"),
+        "matched_queue_id": proc.get("matched_queue_id"),
+        "matched_lead_id": proc.get("matched_lead_id"),
+        "classification": proc.get("classification"),
+        "is_hot_lead": bool(proc.get("is_hot_lead")),
+    }
 
 
 @router.post("/replies/simulate")

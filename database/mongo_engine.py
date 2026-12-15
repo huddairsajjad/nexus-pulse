@@ -2102,8 +2102,6 @@ class MongoDatabaseEngine:
                         d["provider"] = "google"
                     else:
                         d["provider"] = "custom_smtp"
-                if d["provider"] in ("microsoft365", "custom_smtp"):
-                    d["webhook_url"] = ""
                 if not include_secrets:
                     d["smtp_password"] = ""
                     d["imap_password"] = ""
