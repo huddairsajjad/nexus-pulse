@@ -428,6 +428,7 @@ class MailboxCreateRequest(BaseModel):
     imap_username: Optional[str] = ""
     imap_password: Optional[str] = ""
     webhook_url: Optional[str] = ""
+    inbound_webhook_url: Optional[str] = ""
     oauth_client_id: Optional[str] = ""
     oauth_client_secret: Optional[str] = ""
     oauth_tenant_id: Optional[str] = ""
@@ -451,6 +452,7 @@ class MailboxUpdateRequest(BaseModel):
     imap_username: Optional[str] = None
     imap_password: Optional[str] = None
     webhook_url: Optional[str] = None
+    inbound_webhook_url: Optional[str] = None
     oauth_client_id: Optional[str] = None
     oauth_client_secret: Optional[str] = None
     oauth_tenant_id: Optional[str] = None
@@ -506,18 +508,22 @@ class OperatorBillingRequest(BaseModel):
 
 
 class InboundReplyWebhookRequest(BaseModel):
+    model_config = {"extra": "allow"}
     mailbox_id: Optional[str] = ""
     user_id: Optional[str] = ""
     to_email: Optional[str] = ""
-    from_email: Optional[str] = ""
-    sender_email: Optional[str] = ""
+    from_email: Optional[Any] = ""
+    sender_email: Optional[Any] = ""
+    sender: Optional[Any] = ""
     subject: Optional[str] = "Re: Inquiry"
-    body: Optional[str] = ""
+    body: Optional[Any] = ""
+    bodyPreview: Optional[str] = ""
     text: Optional[str] = ""
     html: Optional[str] = ""
     in_reply_to: Optional[str] = ""
     references: Optional[str] = ""
     message_id: Optional[str] = ""
+    internetMessageId: Optional[str] = ""
     secret: Optional[str] = ""
 
 
@@ -1909,12 +1915,22 @@ def enroll_mailbox(req: MailboxCreateRequest, current_user: Dict[str, Any] = Dep
     tenant_id = current_user.get("tenant_id") or current_user.get("id")
     op_id = current_user["id"]
     owner_u = (current_user.get("username") or "").strip().lower()
-    from core.outreach.inbox_rotator import detect_mailbox_provider
+    from core.outreach.inbox_rotator import detect_mailbox_provider, validate_mailbox_provider_email_isolation
     det_prov = detect_mailbox_provider(req.email_address, req.provider, req.smtp_host or "", webhook_url=req.webhook_url or "")
     eff_webhook = (req.webhook_url or "").strip()
+    eff_inbound_wh = (req.inbound_webhook_url or "").strip()
     if eff_webhook and not eff_webhook.startswith("https://"):
         raise HTTPException(status_code=400, detail="Webhook URL must be a valid HTTPS endpoint (starting with https://).")
+    if eff_inbound_wh and not eff_inbound_wh.startswith("https://"):
+        raise HTTPException(status_code=400, detail="Inbound Sync Pull URL must be a valid HTTPS endpoint (starting with https://).")
     try:
+        validate_mailbox_provider_email_isolation(
+            email_address=req.email_address,
+            provider=det_prov,
+            smtp_host=req.smtp_host or "",
+            imap_host=req.imap_host or "",
+            webhook_url=eff_webhook,
+        )
         mb_res = rotator.enroll_mailbox(
             email_address=req.email_address,
             display_name=req.display_name,
@@ -1926,11 +1942,20 @@ def enroll_mailbox(req: MailboxCreateRequest, current_user: Dict[str, Any] = Dep
             smtp_port=443 if det_prov == "microsoft365" else (req.smtp_port if req.smtp_port is not None else (587 if det_prov == "google" else 0)),
             smtp_username=req.smtp_username or req.email_address,
             smtp_password=req.smtp_password or "",
-            imap_host="graph.microsoft.com" if det_prov == "microsoft365" else (req.imap_host or ""),
-            imap_port=443 if det_prov == "microsoft365" else (req.imap_port if req.imap_port is not None else 993),
+            imap_host=(
+                "outlook.office365.com"
+                if (det_prov == "microsoft365" and (req.imap_host or "").strip() and "gmail" not in (req.imap_host or "").lower())
+                else ("graph.microsoft.com" if det_prov == "microsoft365" else (req.imap_host or ""))
+            ),
+            imap_port=(
+                req.imap_port
+                if (det_prov == "microsoft365" and req.imap_port in (993, 143))
+                else (443 if det_prov == "microsoft365" else (req.imap_port if req.imap_port is not None else 993))
+            ),
             imap_username=req.imap_username or req.email_address,
             imap_password=req.imap_password or "",
             webhook_url=eff_webhook,
+            inbound_webhook_url=eff_inbound_wh,
             tenant_id=tenant_id,
             provider=det_prov,
             workspace_mode=req.workspace_mode or "google",
@@ -2067,6 +2092,44 @@ def update_mailbox(mailbox_id: str, req: MailboxUpdateRequest, current_user: Dic
             mongo_updates["oauth_tenant_id"] = req.oauth_tenant_id.strip()
 
         eff_upd_prov = (req.provider or existing.get("provider") or "").strip().lower()
+        if eff_upd_prov == "gmail":
+            eff_upd_prov = "google"
+        eff_upd_email = (req.email_address if req.email_address is not None else existing.get("email_address") or "").strip()
+        try:
+            from core.outreach.inbox_rotator import detect_mailbox_provider as _det_u, validate_mailbox_provider_email_isolation as _val_iso
+            eff_upd_prov = _det_u(eff_upd_email, eff_upd_prov, req.smtp_host or "", req.webhook_url or "")
+            _val_iso(
+                email_address=eff_upd_email,
+                provider=eff_upd_prov,
+                smtp_host=req.smtp_host or "",
+                imap_host=req.imap_host or "",
+                webhook_url=req.webhook_url or "",
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+
+        if req.provider is not None:
+            mongo_updates["provider"] = eff_upd_prov
+            if "provider = ?" in fields:
+                idx_p = fields.index("provider = ?")
+                values[idx_p] = eff_upd_prov
+
+        if eff_upd_prov != "google":
+            if "gmail.com" in str(mongo_updates.get("smtp_host", "")).lower():
+                mongo_updates["smtp_host"] = "graph.microsoft.com" if eff_upd_prov == "microsoft365" else ""
+                if "smtp_host = ?" in fields:
+                    values[fields.index("smtp_host = ?")] = mongo_updates["smtp_host"]
+            if "gmail.com" in str(mongo_updates.get("imap_host", "")).lower():
+                mongo_updates["imap_host"] = "graph.microsoft.com" if eff_upd_prov == "microsoft365" else ""
+                if "imap_host = ?" in fields:
+                    values[fields.index("imap_host = ?")] = mongo_updates["imap_host"]
+
+        if req.inbound_webhook_url is not None:
+            inb_val = req.inbound_webhook_url.strip()
+            if inb_val and not inb_val.startswith("https://"):
+                raise HTTPException(status_code=400, detail="Inbound Sync Pull URL must be a valid HTTPS endpoint (starting with https://).")
+            mongo_updates["inbound_webhook_url"] = inb_val
+
         if req.webhook_url is not None:
             wh_val = req.webhook_url.strip()
             if wh_val and not wh_val.startswith("https://"):
@@ -2108,7 +2171,16 @@ def update_mailbox(mailbox_id: str, req: MailboxUpdateRequest, current_user: Dic
         except Exception:
             pass
 
-    return {"success": True, "id": mailbox_id, "message": "Mailbox updated successfully."}
+    return {
+        "success": True,
+        "id": mailbox_id,
+        "email_address": eff_upd_email,
+        "provider": eff_upd_prov,
+        "workspace_mode": mongo_updates.get("workspace_mode"),
+        "webhook_url": mongo_updates.get("webhook_url"),
+        "inbound_webhook_url": mongo_updates.get("inbound_webhook_url"),
+        "message": "Mailbox updated successfully.",
+    }
 
 
 @router.post("/mailboxes/{mailbox_id}/test")
@@ -3101,26 +3173,14 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
     owner_u = (current_user.get("username") or "").strip().lower()
     tenant_id = (current_user.get("tenant_id") or target_op or "").strip()
 
-    # Retrieve live mailbox credentials dynamically from database (SQLite or MongoDB via get_next_available_mailbox)
-    mb_avail = rotator.get_next_available_mailbox(operator_id=target_op, owner_username=owner_u, tenant_id=tenant_id)
-    if not mb_avail:
-        raise HTTPException(status_code=400, detail="No active sending mailbox with remaining quota available.")
-
-    mb = dict(mb_avail)
-    mb_id = mb.get("id") or mb.get("mailbox_id")
-    sender = (mb.get("email_address") or "").strip()
-    smtp_host = (mb.get("smtp_host") or "").strip() or "smtp.gmail.com"
-    smtp_port = int(mb.get("smtp_port") or 587)
-    smtp_user = (mb.get("smtp_username") or sender).strip()
-    raw_pwd = mb.get("smtp_password") or ""
-    smtp_pwd = re.sub(r'\s+', '', raw_pwd)
-
-    # Resolve original reply / outreach record from SQLite + MongoDB (req.reply_id can be reply id OR kanban queue_id)
+    # Resolve original reply / outreach record first so Hot Reply uses the exact originating mailbox & workspace_mode
     orig_subj = None
     orig_msg_id = None
     _rep_lead_id = None
     _rep_sender_email = (req.recipient or "").strip().lower()
     _rep_queue_id = None
+    _orig_mailbox_used = None
+    _orig_workspace_mode = None
 
     with db.get_connection() as conn:
         rep_row = conn.execute(
@@ -3138,7 +3198,7 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
             _rep_lead_id = rep_row["lead_id"] or _rep_lead_id
             _rep_sender_email = (rep_row["sender_email"] or _rep_sender_email).strip().lower()
         q_row = conn.execute(
-            "SELECT id, lead_id, recipient, subject, message_id FROM outreach_queue WHERE id = ? OR lead_id = ? LIMIT 1",
+            "SELECT id, lead_id, recipient, subject, message_id, mailbox_used, COALESCE(workspace_mode, 'google') as workspace_mode FROM outreach_queue WHERE id = ? OR lead_id = ? LIMIT 1",
             (req.reply_id, _rep_lead_id or req.reply_id)
         ).fetchone()
         if q_row:
@@ -3147,6 +3207,8 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
             _rep_sender_email = _rep_sender_email or (q_row["recipient"] or "").strip().lower()
             orig_subj = orig_subj or q_row["subject"]
             orig_msg_id = orig_msg_id or q_row["message_id"]
+            _orig_mailbox_used = _orig_mailbox_used or q_row["mailbox_used"]
+            _orig_workspace_mode = _orig_workspace_mode or q_row["workspace_mode"]
 
     # MongoDB fallback for metadata resolution
     try:
@@ -3154,30 +3216,67 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
         _mm = _mge_meta()
         if _mm and _mm.db is not None:
             _mtf = _mm._build_tenant_filter(owner_username=owner_u, operator_id=target_op, tenant_id=tenant_id)
-            if not orig_subj or not _rep_lead_id:
-                _mr_q: Dict[str, Any] = {"$or": [{"id": req.reply_id}, {"reply_id": req.reply_id}, {"lead_id": req.reply_id}]}
-                if _rep_sender_email:
-                    _mr_q["$or"].append({"sender_email": _rep_sender_email})
-                if _mtf:
-                    _mr_q = {"$and": [_mr_q, _mtf]}
-                _mr_doc = _mm.db.inbox_replies.find_one(_mr_q)
-                if _mr_doc:
-                    orig_subj = orig_subj or _mr_doc.get("subject")
-                    orig_msg_id = orig_msg_id or _mr_doc.get("message_id")
-                    _rep_lead_id = _rep_lead_id or _mr_doc.get("lead_id")
-                    _rep_sender_email = (_mr_doc.get("sender_email") or _rep_sender_email).strip().lower()
-            if not _rep_queue_id or not orig_subj:
-                _mo_q: Dict[str, Any] = {"$or": [{"id": req.reply_id}, {"queue_id": req.reply_id}, {"lead_id": _rep_lead_id or req.reply_id}]}
-                if _mtf:
-                    _mo_q = {"$and": [_mo_q, _mtf]}
-                _mo_doc = _mm.db.outreach.find_one(_mo_q)
-                if _mo_doc:
-                    _rep_queue_id = _rep_queue_id or _mo_doc.get("id") or _mo_doc.get("queue_id")
-                    _rep_lead_id = _rep_lead_id or _mo_doc.get("lead_id")
-                    orig_subj = orig_subj or _mo_doc.get("subject")
-                    orig_msg_id = orig_msg_id or _mo_doc.get("message_id")
+            _mr_q: Dict[str, Any] = {"$or": [{"id": req.reply_id}, {"reply_id": req.reply_id}, {"lead_id": req.reply_id}]}
+            if _rep_sender_email:
+                _mr_q["$or"].append({"sender_email": _rep_sender_email})
+            if _mtf:
+                _mr_q = {"$and": [_mr_q, _mtf]}
+            _mr_doc = _mm.db.inbox_replies.find_one(_mr_q)
+            if _mr_doc:
+                orig_subj = orig_subj or _mr_doc.get("subject")
+                orig_msg_id = orig_msg_id or _mr_doc.get("message_id")
+                _rep_lead_id = _rep_lead_id or _mr_doc.get("lead_id")
+                _rep_sender_email = (_mr_doc.get("sender_email") or _rep_sender_email).strip().lower()
+                _orig_workspace_mode = _orig_workspace_mode or _mr_doc.get("workspace_mode")
+            _mo_q: Dict[str, Any] = {"$or": [{"id": req.reply_id}, {"queue_id": req.reply_id}, {"lead_id": _rep_lead_id or req.reply_id}]}
+            if _mtf:
+                _mo_q = {"$and": [_mo_q, _mtf]}
+            _mo_doc = _mm.db.outreach.find_one(_mo_q)
+            if _mo_doc:
+                _rep_queue_id = _rep_queue_id or _mo_doc.get("id") or _mo_doc.get("queue_id")
+                _rep_lead_id = _rep_lead_id or _mo_doc.get("lead_id")
+                orig_subj = orig_subj or _mo_doc.get("subject")
+                orig_msg_id = orig_msg_id or _mo_doc.get("message_id")
+                _orig_mailbox_used = _orig_mailbox_used or _mo_doc.get("mailbox_used")
+                _orig_workspace_mode = _orig_workspace_mode or _mo_doc.get("workspace_mode")
     except Exception:
         pass
+
+    # Prefer the exact originating mailbox (`_orig_mailbox_used`) when available, else workspace_mode rotator
+    mb_avail = None
+    if _orig_mailbox_used:
+        try:
+            all_user_mbs = rotator.find_fallback_mailboxes(
+                exclude_ids=[],
+                operator_id=target_op,
+                owner_username=owner_u,
+                tenant_id=tenant_id,
+                workspace_mode=_orig_workspace_mode,
+            )
+            mb_avail = next(
+                (m for m in all_user_mbs if (m.get("email_address") or "").strip().lower() == str(_orig_mailbox_used).strip().lower()),
+                None,
+            )
+        except Exception:
+            mb_avail = None
+    if not mb_avail:
+        mb_avail = rotator.get_next_available_mailbox(
+            operator_id=target_op,
+            owner_username=owner_u,
+            tenant_id=tenant_id,
+            workspace_mode=_orig_workspace_mode,
+        )
+    if not mb_avail:
+        raise HTTPException(status_code=400, detail="No active sending mailbox with remaining quota available.")
+
+    mb = dict(mb_avail)
+    mb_id = mb.get("id") or mb.get("mailbox_id")
+    sender = (mb.get("email_address") or "").strip()
+    smtp_host = (mb.get("smtp_host") or "").strip() or ("graph.microsoft.com" if (mb.get("provider") or "").lower() == "microsoft365" else "smtp.gmail.com")
+    smtp_port = int(mb.get("smtp_port") or (443 if (mb.get("provider") or "").lower() == "microsoft365" else 587))
+    smtp_user = (mb.get("smtp_username") or sender).strip()
+    raw_pwd = mb.get("smtp_password") or ""
+    smtp_pwd = re.sub(r'\s+', '', raw_pwd)
 
     orig_subj = orig_subj or "Response to your inquiry"
     subject = orig_subj if orig_subj.lower().startswith("re:") else f"Re: {orig_subj}"
@@ -3691,19 +3790,34 @@ def ingest_inbound_reply_webhook(
     if expected_sec and supplied_sec != expected_sec:
         raise HTTPException(status_code=403, detail="Invalid inbound webhook secret.")
 
-    sender_em = (req.from_email or req.sender_email or "").strip().lower()
+    # Extract sender & body flexibly across clean schema + Make.com Outlook Watch Messages raw objects
+    extra_fields = getattr(req, "model_extra", None) or {}
+    raw_from = req.from_email or req.sender_email or req.sender or extra_fields.get("from") or ""
+    if isinstance(raw_from, dict):
+        raw_from = (raw_from.get("emailAddress") or {}).get("address") or raw_from.get("address") or ""
+    sender_em = str(raw_from or "").strip().lower()
+    if "<" in sender_em and ">" in sender_em:
+        from email.utils import parseaddr as _pa_wh
+        _, _pa_addr = _pa_wh(sender_em)
+        if _pa_addr:
+            sender_em = _pa_addr.strip().lower()
     if not sender_em or "@" not in sender_em:
         raise HTTPException(status_code=400, detail="Valid from_email (or sender_email) is required.")
 
-    raw_body = (req.body or req.text or "").strip()
-    if not raw_body and req.html:
+    raw_b_val = req.body
+    if isinstance(raw_b_val, dict):
+        raw_b_val = raw_b_val.get("content") or raw_b_val.get("text") or ""
+    raw_body = str(raw_b_val or req.text or req.bodyPreview or extra_fields.get("body_text") or "").strip()
+    html_src = req.html or extra_fields.get("body_html") or (raw_body if ("<html" in raw_body.lower() or "<div" in raw_body.lower() or "<p>" in raw_body.lower()) else "")
+    if (not raw_body or raw_body == html_src) and html_src:
         import html as _h_wh
-        txt_h = re.sub(r"<br\s*/?>|</p>|</div>", "\n", req.html, flags=re.IGNORECASE)
+        txt_h = re.sub(r"<br\s*/?>|</p>|</div>", "\n", str(html_src), flags=re.IGNORECASE)
         txt_h = re.sub(r"<[^>]+>", " ", txt_h)
         raw_body = _h_wh.unescape(txt_h).strip()
     if not raw_body:
         raw_body = "(Empty reply body)"
 
+    mb_w_mode = (mb_doc.get("workspace_mode") or "google").strip().lower() or "google"
     listener = get_reply_listener()
     proc = listener.process_incoming_reply(
         sender_email=sender_em,
@@ -3712,10 +3826,11 @@ def ingest_inbound_reply_webhook(
         operator_id=mb_op or mb_tid,
         in_reply_to=(req.in_reply_to or "").strip(),
         references=(req.references or "").strip(),
-        message_id=(req.message_id or "").strip(),
+        message_id=(req.message_id or req.internetMessageId or "").strip(),
         owner_username=mb_owner,
         require_lead_match=False,
         tenant_id=mb_tid or mb_op,
+        default_workspace_mode=mb_w_mode,
     )
     try:
         get_mongo_engine().log_audit_event(
@@ -3761,11 +3876,14 @@ def simulate_inbound_reply(req: SimulateReplyRequest, current_user: Dict[str, An
 
 
 @router.post("/outreach/sync-replies")
-def sync_inbound_replies(current_user: Dict[str, Any] = Depends(get_current_user)):
+def sync_inbound_replies(
+    workspace_mode: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
     """
-    Manual trigger to scan recent messages across inboxes via IMAP (Port 993, SSL/TLS).
-    Matches incoming From addresses against leads currently in 'Dispatched' (SENT) status,
-    transitions matched leads to 'REPLIED' / 'HOT_LEAD', and returns count of newly detected replies.
+    Synchronizes inbound replies across all active mailboxes in the target workspace mode
+    (Google IMAP/Webhook, Microsoft 365 Inbound Pull/Push Bridge/Graph/IMAP, Custom SMTP/Bridge),
+    matching replies against dispatched leads cleanly inside MongoDB.
     """
     enforce_active_plan(current_user)
     listener = get_reply_listener()
@@ -3778,26 +3896,30 @@ def sync_inbound_replies(current_user: Dict[str, Any] = Depends(get_current_user
         owner_username=owner_u,
         is_admin=is_admin,
         tenant_id=tenant_id,
+        workspace_mode=workspace_mode,
     )
     new_count = res.get("new_replies_count", 0)
+    bridge_notes = res.get("bridge_notes", []) or []
     try:
         get_mongo_engine().log_audit_event(
             action="SYNC_REPLIES",
             operator_id=target_op,
             owner_username=owner_u,
-            detail=f"IMAP reply sync: new={new_count}, processed={res.get('processed_count', 0)}",
+            detail=f"Reply sync ({workspace_mode or 'all'}): new={new_count}, processed={res.get('processed_count', 0)}",
             tenant_id=tenant_id,
         )
     except Exception:
         pass
     errs = res.get("errors", [])
+    note_suffix = f" ({bridge_notes[0]})" if bridge_notes else ""
     return {
         "success": len(errs) == 0,
         "new_replies_count": new_count,
         "processed_count": res.get("processed_count", 0),
+        "bridge_notes": bridge_notes,
         "errors": errs,
         "message": (
-            f"Sync complete: {new_count} new replies detected."
+            f"Sync complete: {new_count} new replies detected.{note_suffix}"
             if not errs
             else f"Sync finished with {len(errs)} mailbox warning(s): {errs[0]}"
         ),

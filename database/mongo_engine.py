@@ -2093,15 +2093,19 @@ class MongoDatabaseEngine:
                 d["has_oauth_token"] = bool(d.get("oauth_access_token") or d.get("oauth_refresh_token"))
                 d["has_oauth_client_secret"] = bool(d.get("oauth_client_secret"))
                 d["workspace_mode"] = (d.get("workspace_mode") or "google").strip().lower()
+                d.setdefault("inbound_webhook_url", "")
                 if not d.get("provider"):
                     em_l = (d.get("email_address") or "").lower()
                     sh_l = (d.get("smtp_host") or "").lower()
-                    if "office365" in sh_l or "outlook" in sh_l:
+                    wh_l = (d.get("webhook_url") or "").lower()
+                    if "office365" in sh_l or "outlook." in sh_l or "graph.microsoft.com" in sh_l or "logic.azure.com" in wh_l or em_l.endswith(("@outlook.com", "@hotmail.com", "@live.com", "@msn.com")):
                         d["provider"] = "microsoft365"
-                    elif "gmail" in em_l or "googlemail" in em_l or "gmail" in sh_l:
+                    elif "gmail" in em_l or "googlemail" in em_l or "gmail" in sh_l or "script.google.com" in wh_l:
                         d["provider"] = "google"
                     else:
                         d["provider"] = "custom_smtp"
+                elif str(d.get("provider")).strip().lower() == "gmail":
+                    d["provider"] = "google"
                 if not include_secrets:
                     d["smtp_password"] = ""
                     d["imap_password"] = ""

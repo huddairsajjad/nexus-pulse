@@ -857,6 +857,71 @@ function NexusPulseApp() {
   const [m365SavedDefaults, setM365SavedDefaults] = useState(null);
   const [copiedBridgeItem, setCopiedBridgeItem] = useState("");
 
+  const makeFreshProviderDraft = (prov, wMode = "google") => {
+    const p = (prov === "google" || !prov) ? "gmail" : prov;
+    if (p === "microsoft365") {
+      return {
+        workspaceMode: wMode || "google",
+        displayName: "",
+        email: "",
+        host: "graph.microsoft.com",
+        port: "443",
+        username: "",
+        password: "",
+        imapHost: "outlook.office365.com",
+        imapPort: "993",
+        imapUsername: "",
+        imapPassword: "",
+        dailyLimit: "45",
+        webhookUrl: "",
+        inboundWebhookUrl: "",
+        oauthClientId: "",
+        oauthTenantId: "",
+        oauthClientSecret: "",
+      };
+    }
+    if (p === "custom_smtp") {
+      return {
+        workspaceMode: wMode || "google",
+        displayName: "",
+        email: "",
+        host: "",
+        port: "465",
+        username: "",
+        password: "",
+        imapHost: "",
+        imapPort: "993",
+        imapUsername: "",
+        imapPassword: "",
+        dailyLimit: "45",
+        webhookUrl: "",
+        inboundWebhookUrl: "",
+        oauthClientId: "",
+        oauthTenantId: "",
+        oauthClientSecret: "",
+      };
+    }
+    return {
+      workspaceMode: wMode || "google",
+      displayName: "",
+      email: "",
+      host: "smtp.gmail.com",
+      port: "587",
+      username: "",
+      password: "",
+      imapHost: "imap.gmail.com",
+      imapPort: "993",
+      imapUsername: "",
+      imapPassword: "",
+      dailyLimit: "45",
+      webhookUrl: "",
+      inboundWebhookUrl: "",
+      oauthClientId: "",
+      oauthTenantId: "",
+      oauthClientSecret: "",
+    };
+  };
+
   // Mailbox management modals (Multi-Provider: Google/Gmail, Microsoft 365, Custom SMTP)
   const [isAddMailboxOpen, setIsAddMailboxOpen] = useState(false);
   const [newMbProvider, setNewMbProvider] = useState("gmail"); // 'gmail' | 'microsoft365' | 'custom_smtp'
@@ -873,10 +938,12 @@ function NexusPulseApp() {
   const [newMbImapPassword, setNewMbImapPassword] = useState("");
   const [newMbDailyLimit, setNewMbDailyLimit] = useState("45");
   const [newMbWebhookUrl, setNewMbWebhookUrl] = useState("");
+  const [newMbInboundWebhookUrl, setNewMbInboundWebhookUrl] = useState("");
   const [newMbOAuthClientId, setNewMbOAuthClientId] = useState("");
   const [newMbOAuthTenantId, setNewMbOAuthTenantId] = useState("");
   const [newMbOAuthClientSecret, setNewMbOAuthClientSecret] = useState("");
   const [showNewMbAdvanced, setShowNewMbAdvanced] = useState(false);
+  const [newMbDrafts, setNewMbDrafts] = useState({});
 
   const [selectedMailboxForEdit, setSelectedMailboxForEdit] = useState(null);
   const [editMbProvider, setEditMbProvider] = useState("gmail");
@@ -893,10 +960,12 @@ function NexusPulseApp() {
   const [editMbImapPassword, setEditMbImapPassword] = useState("");
   const [editMbDailyLimit, setEditMbDailyLimit] = useState("45");
   const [editMbWebhookUrl, setEditMbWebhookUrl] = useState("");
+  const [editMbInboundWebhookUrl, setEditMbInboundWebhookUrl] = useState("");
   const [editMbOAuthClientId, setEditMbOAuthClientId] = useState("");
   const [editMbOAuthTenantId, setEditMbOAuthTenantId] = useState("");
   const [editMbOAuthClientSecret, setEditMbOAuthClientSecret] = useState("");
   const [showEditMbAdvanced, setShowEditMbAdvanced] = useState(false);
+  const [editMbDrafts, setEditMbDrafts] = useState({});
   const [testingMailboxId, setTestingMailboxId] = useState(null);
   const [m365AuthMb, setM365AuthMb] = useState(null);
   const [m365DeviceFlow, setM365DeviceFlow] = useState(null);
@@ -1558,7 +1627,7 @@ function NexusPulseApp() {
     setIsSyncingReplies(true);
     setAlertBanner({
       type: "info",
-      message: `🔄 Connecting to ${activeMode.toUpperCase()} mailboxes on Port 993 (SSL/TLS)... Scanning recent replies...`
+      message: `🔄 Syncing ${activeMode.toUpperCase()} mailboxes (HTTPS Bridge, Graph & IMAP)...`
     });
     try {
       const resp = await fetch(`${API_BASE}/api/outreach/sync-replies?workspace_mode=${encodeURIComponent(activeMode)}`, {
@@ -1663,6 +1732,16 @@ function doPost(e) {
     from_name: "Sender Name",
     reply_to: "name@outlook.com",
     mailbox_id: "your-mailbox-id"
+  }, null, 2);
+
+  const M365_INBOUND_WATCH_SCHEMA = JSON.stringify({
+    mailbox_id: "your-mailbox-id",
+    user_id: user?.id || "your-user-id",
+    from_email: "{{1.from.emailAddress.address}}",
+    subject: "{{1.subject}}",
+    body: "{{1.bodyPreview}}",
+    message_id: "{{1.internetMessageId}}",
+    in_reply_to: "{{1.conversationId}}"
   }, null, 2);
 
   const handleCopyBridgeText = (textVal, tagKey) => {
@@ -2526,64 +2605,158 @@ function doPost(e) {
     }
   };
 
+  const validateProviderEmailInput = (prov, emailVal, smtpHostVal, webhookVal) => {
+    const em = (emailVal || "").trim().toLowerCase();
+    const dom = em.includes("@") ? em.split("@")[1] : "";
+    const sh = (smtpHostVal || "").trim().toLowerCase();
+    const wh = (webhookVal || "").trim().toLowerCase();
+    const nonGoogleDoms = ["outlook.com", "hotmail.com", "live.com", "msn.com", "yahoo.com", "ymail.com", "aol.com", "icloud.com", "me.com", "zoho.com", "proton.me", "protonmail.com"];
+    if (prov === "gmail") {
+      if (nonGoogleDoms.includes(dom) || dom.startsWith("outlook.") || sh.includes("office365") || sh.includes("outlook.") || wh.includes("logic.azure.com")) {
+        return "Provider mismatch: Microsoft/Outlook and non-Google emails must be enrolled under Microsoft 365 or Custom SMTP, not inside Google / Gmail.";
+      }
+    } else if (prov === "microsoft365" || prov === "custom_smtp") {
+      if (dom === "gmail.com" || dom === "googlemail.com" || sh.includes("gmail.com") || wh.includes("script.google.com")) {
+        return "Provider mismatch: Gmail addresses and Apps Script URLs belong strictly in the Google / Gmail tab.";
+      }
+    }
+    return "";
+  };
+
+  const applyNewDraftToState = (draft) => {
+    setNewMbWorkspaceMode(draft.workspaceMode || workspaceModeRef.current || "google");
+    setNewMbDisplayName(draft.displayName || "");
+    setNewMbEmail(draft.email || "");
+    setNewMbHost(draft.host || "");
+    setNewMbPort(draft.port || "587");
+    setNewMbUsername(draft.username || "");
+    setNewMbPassword(draft.password || "");
+    setNewMbImapHost(draft.imapHost || "");
+    setNewMbImapPort(draft.imapPort || "993");
+    setNewMbImapUsername(draft.imapUsername || "");
+    setNewMbImapPassword(draft.imapPassword || "");
+    setNewMbDailyLimit(draft.dailyLimit || "45");
+    setNewMbWebhookUrl(draft.webhookUrl || "");
+    setNewMbInboundWebhookUrl(draft.inboundWebhookUrl || "");
+    setNewMbOAuthClientId(draft.oauthClientId || "");
+    setNewMbOAuthTenantId(draft.oauthTenantId || "");
+    setNewMbOAuthClientSecret(draft.oauthClientSecret || "");
+  };
+
+  const handleOpenAddMailboxModal = (initialProv = "gmail") => {
+    const baseMode = workspaceModeRef.current || "google";
+    const freshDrafts = {
+      gmail: makeFreshProviderDraft("gmail", baseMode),
+      microsoft365: makeFreshProviderDraft("microsoft365", baseMode),
+      custom_smtp: makeFreshProviderDraft("custom_smtp", baseMode),
+    };
+    setNewMbDrafts(freshDrafts);
+    setNewMbProvider(initialProv);
+    setShowNewMbAdvanced(false);
+    applyNewDraftToState(freshDrafts[initialProv] || freshDrafts.gmail);
+    setIsAddMailboxOpen(true);
+  };
+
   const handleSelectNewMailboxProvider = (prov) => {
+    const currentSnapshot = {
+      workspaceMode: newMbWorkspaceMode,
+      displayName: newMbDisplayName,
+      email: newMbEmail,
+      host: newMbHost,
+      port: newMbPort,
+      username: newMbUsername,
+      password: newMbPassword,
+      imapHost: newMbImapHost,
+      imapPort: newMbImapPort,
+      imapUsername: newMbImapUsername,
+      imapPassword: newMbImapPassword,
+      dailyLimit: newMbDailyLimit,
+      webhookUrl: newMbWebhookUrl,
+      inboundWebhookUrl: newMbInboundWebhookUrl,
+      oauthClientId: newMbOAuthClientId,
+      oauthTenantId: newMbOAuthTenantId,
+      oauthClientSecret: newMbOAuthClientSecret,
+    };
+    const nextDrafts = { ...newMbDrafts, [newMbProvider]: currentSnapshot };
+    const targetDraft = nextDrafts[prov] || makeFreshProviderDraft(prov, workspaceModeRef.current || "google");
+    nextDrafts[prov] = targetDraft;
+    setNewMbDrafts(nextDrafts);
     setNewMbProvider(prov);
     setShowNewMbAdvanced(false);
-    if (prov === "gmail") {
-      setNewMbHost("smtp.gmail.com");
-      setNewMbPort("587");
-      setNewMbImapHost("imap.gmail.com");
-      setNewMbImapPort("993");
-    } else if (prov === "microsoft365") {
-      // M365 operates purely over HTTPS Port 443 (Graph API / EWS) — zero SMTP 587 / zero webhook
-      setNewMbHost("graph.microsoft.com");
-      setNewMbPort("443");
-      setNewMbImapHost("graph.microsoft.com");
-      setNewMbImapPort("443");
-      setNewMbWebhookUrl("");
-      fetchM365Defaults(newMbEmail).then((defs) => {
+    applyNewDraftToState(targetDraft);
+    if (prov === "microsoft365") {
+      fetchM365Defaults(targetDraft.email || "").then((defs) => {
         if (!defs) return;
         if (defs.oauth_client_id) setNewMbOAuthClientId(prev => prev || defs.oauth_client_id);
         if (defs.oauth_tenant_id) setNewMbOAuthTenantId(prev => prev || defs.oauth_tenant_id);
       });
-    } else {
-      // custom_smtp: Email + Password only by default (backend auto-detects 465/587/2525/25 & IMAP 993/143)
-      setNewMbHost("");
-      setNewMbPort("465");
-      setNewMbImapHost("");
-      setNewMbImapPort("993");
-      setNewMbWebhookUrl("");
     }
   };
 
+  const applyEditDraftToState = (draft) => {
+    setEditMbWorkspaceMode(draft.workspaceMode || "google");
+    setEditMbDisplayName(draft.displayName || "");
+    setEditMbEmail(draft.email || "");
+    setEditMbHost(draft.host || "");
+    setEditMbPort(draft.port || "587");
+    setEditMbUsername(draft.username || "");
+    setEditMbPassword(draft.password || "");
+    setEditMbImapHost(draft.imapHost || "");
+    setEditMbImapPort(draft.imapPort || "993");
+    setEditMbImapUsername(draft.imapUsername || "");
+    setEditMbImapPassword(draft.imapPassword || "");
+    setEditMbDailyLimit(draft.dailyLimit || "45");
+    setEditMbWebhookUrl(draft.webhookUrl || "");
+    setEditMbInboundWebhookUrl(draft.inboundWebhookUrl || "");
+    setEditMbOAuthClientId(draft.oauthClientId || "");
+    setEditMbOAuthTenantId(draft.oauthTenantId || "");
+    setEditMbOAuthClientSecret(draft.oauthClientSecret || "");
+  };
+
   const handleSelectEditMailboxProvider = (prov) => {
+    const currentSnapshot = {
+      workspaceMode: editMbWorkspaceMode,
+      displayName: editMbDisplayName,
+      email: editMbEmail,
+      host: editMbHost,
+      port: editMbPort,
+      username: editMbUsername,
+      password: editMbPassword,
+      imapHost: editMbImapHost,
+      imapPort: editMbImapPort,
+      imapUsername: editMbImapUsername,
+      imapPassword: editMbImapPassword,
+      dailyLimit: editMbDailyLimit,
+      webhookUrl: editMbWebhookUrl,
+      inboundWebhookUrl: editMbInboundWebhookUrl,
+      oauthClientId: editMbOAuthClientId,
+      oauthTenantId: editMbOAuthTenantId,
+      oauthClientSecret: editMbOAuthClientSecret,
+    };
+    const nextDrafts = { ...editMbDrafts, [editMbProvider]: currentSnapshot };
+    const fallbackPool = editMbWorkspaceMode || selectedMailboxForEdit?.workspace_mode || workspaceModeRef.current || "google";
+    const targetDraft = nextDrafts[prov] || makeFreshProviderDraft(prov, fallbackPool);
+    nextDrafts[prov] = targetDraft;
+    setEditMbDrafts(nextDrafts);
     setEditMbProvider(prov);
     setShowEditMbAdvanced(false);
-    if (prov === "gmail") {
-      setEditMbHost("smtp.gmail.com");
-      setEditMbPort("587");
-      setEditMbImapHost("imap.gmail.com");
-      setEditMbImapPort("993");
-    } else if (prov === "microsoft365") {
-      setEditMbHost("graph.microsoft.com");
-      setEditMbPort("443");
-      setEditMbImapHost("graph.microsoft.com");
-      setEditMbImapPort("443");
-      setEditMbWebhookUrl("");
-      fetchM365Defaults(editMbEmail).then((defs) => {
+    applyEditDraftToState(targetDraft);
+    if (prov === "microsoft365") {
+      fetchM365Defaults(targetDraft.email || "").then((defs) => {
         if (!defs) return;
         if (defs.oauth_client_id) setEditMbOAuthClientId(prev => prev || defs.oauth_client_id);
         if (defs.oauth_tenant_id) setEditMbOAuthTenantId(prev => prev || defs.oauth_tenant_id);
       });
-    } else {
-      if (editMbHost === "smtp.gmail.com" || editMbHost === "graph.microsoft.com") setEditMbHost("");
-      if (editMbImapHost === "imap.gmail.com" || editMbImapHost === "graph.microsoft.com") setEditMbImapHost("");
-      setEditMbWebhookUrl("");
     }
   };
 
   const handleAddMailbox = async (e) => {
     if (e) e.preventDefault();
+    const mismatchErr = validateProviderEmailInput(newMbProvider, newMbEmail, newMbHost, newMbWebhookUrl);
+    if (mismatchErr) {
+      alert(mismatchErr);
+      return;
+    }
     const autoDisplay = (newMbDisplayName || "").trim() || (
       newMbEmail && newMbEmail.includes("@")
         ? newMbEmail.split("@")[0].replace(/[._-]+/g, " ").replace(/\b\w/g, c => c.toUpperCase())
@@ -2605,12 +2778,13 @@ function doPost(e) {
           smtp_port: parseInt(newMbPort, 10) || (newMbProvider === "microsoft365" ? 443 : (newMbProvider === "custom_smtp" ? 0 : 587)),
           smtp_username: newMbUsername || newMbEmail,
           smtp_password: newMbProvider === "microsoft365" ? "" : newMbPassword,
-          imap_host: newMbProvider === "custom_smtp" && !showNewMbAdvanced ? "" : newMbImapHost,
-          imap_port: parseInt(newMbImapPort, 10) || (newMbProvider === "microsoft365" ? 443 : 993),
+          imap_host: (newMbProvider === "custom_smtp" || newMbProvider === "microsoft365") && !showNewMbAdvanced ? (newMbProvider === "microsoft365" ? "graph.microsoft.com" : "") : newMbImapHost,
+          imap_port: parseInt(newMbImapPort, 10) || (newMbProvider === "microsoft365" ? (showNewMbAdvanced ? 993 : 443) : 993),
           imap_username: newMbImapUsername || newMbUsername || newMbEmail,
-          imap_password: newMbProvider === "microsoft365" ? "" : (newMbImapPassword || newMbPassword),
+          imap_password: newMbProvider === "microsoft365" ? (newMbImapPassword || "") : (newMbImapPassword || newMbPassword),
           daily_limit: parseInt(newMbDailyLimit, 10) || 45,
           webhook_url: (newMbWebhookUrl || "").trim(),
+          inbound_webhook_url: (newMbInboundWebhookUrl || "").trim(),
           ...(newMbProvider === "microsoft365" ? {
             oauth_client_id: (newMbOAuthClientId || m365SavedDefaults?.oauth_client_id || "").trim() || undefined,
             oauth_tenant_id: (newMbOAuthTenantId || m365SavedDefaults?.oauth_tenant_id || "").trim() || undefined,
@@ -2624,23 +2798,9 @@ function doPost(e) {
           setMailboxes(prev => [data, ...prev.filter(m => m.id !== data.id)]);
         }
         setIsAddMailboxOpen(false);
+        setNewMbDrafts({});
         setNewMbProvider("gmail");
-        setNewMbWorkspaceMode(workspaceModeRef.current || "google");
-        setNewMbDisplayName("");
-        setNewMbEmail("");
-        setNewMbHost("smtp.gmail.com");
-        setNewMbPort("587");
-        setNewMbUsername("");
-        setNewMbPassword("");
-        setNewMbImapHost("imap.gmail.com");
-        setNewMbImapPort("993");
-        setNewMbImapUsername("");
-        setNewMbImapPassword("");
-        setNewMbDailyLimit("45");
-        setNewMbWebhookUrl("");
-        setNewMbOAuthClientId("");
-        setNewMbOAuthTenantId("");
-        setNewMbOAuthClientSecret("");
+        applyNewDraftToState(makeFreshProviderDraft("gmail", workspaceModeRef.current || "google"));
         setShowNewMbAdvanced(false);
         setAlertBanner({ type: "success", message: `Mailbox '${data.email_address}' (${data.provider || newMbProvider}) enrolled into rotator!` });
         fetchData();
@@ -2653,26 +2813,41 @@ function doPost(e) {
   };
 
   const handleOpenEditMailbox = (mb) => {
-    const normProv = (mb.provider === "google" || !mb.provider) ? "gmail" : mb.provider;
+    const emLow = (mb.email_address || "").toLowerCase();
+    let normProv = (mb.provider === "google" || !mb.provider) ? "gmail" : mb.provider;
+    if (!mb.provider && (emLow.endsWith("@outlook.com") || emLow.endsWith("@hotmail.com") || emLow.endsWith("@live.com"))) {
+      normProv = "microsoft365";
+    }
+    const mbPool = (mb.workspace_mode || workspaceModeRef.current || "google").toLowerCase();
+    const activeDraft = {
+      workspaceMode: mbPool,
+      displayName: mb.display_name || "",
+      email: mb.email_address || "",
+      host: normProv === "microsoft365" ? (mb.smtp_host && !String(mb.smtp_host).includes("gmail") ? mb.smtp_host : "graph.microsoft.com") : (mb.smtp_host || ""),
+      port: String(mb.smtp_port || (normProv === "microsoft365" ? 443 : 587)),
+      username: mb.smtp_username || mb.email_address || "",
+      password: "",
+      imapHost: normProv === "microsoft365" ? (mb.imap_host && !String(mb.imap_host).includes("gmail") ? mb.imap_host : "outlook.office365.com") : (mb.imap_host || ""),
+      imapPort: String(mb.imap_port || (normProv === "microsoft365" ? 443 : 993)),
+      imapUsername: mb.imap_username || mb.email_address || "",
+      imapPassword: "",
+      dailyLimit: String(mb.daily_limit || 45),
+      webhookUrl: mb.webhook_url || "",
+      inboundWebhookUrl: mb.inbound_webhook_url || "",
+      oauthClientId: mb.oauth_client_id || "",
+      oauthTenantId: mb.oauth_tenant_id || "",
+      oauthClientSecret: "",
+    };
+    const isolatedBuckets = {
+      gmail: normProv === "gmail" ? activeDraft : makeFreshProviderDraft("gmail", mbPool),
+      microsoft365: normProv === "microsoft365" ? activeDraft : makeFreshProviderDraft("microsoft365", mbPool),
+      custom_smtp: normProv === "custom_smtp" ? activeDraft : makeFreshProviderDraft("custom_smtp", mbPool),
+    };
     setSelectedMailboxForEdit(mb);
+    setEditMbDrafts(isolatedBuckets);
     setEditMbProvider(normProv);
-    setEditMbWorkspaceMode(mb.workspace_mode || workspaceModeRef.current || "google");
-    setEditMbDisplayName(mb.display_name || "");
-    setEditMbEmail(mb.email_address || "");
-    setEditMbHost(normProv === "microsoft365" ? (mb.smtp_host || "graph.microsoft.com") : (mb.smtp_host || ""));
-    setEditMbPort(String(mb.smtp_port || (normProv === "microsoft365" ? 443 : 587)));
-    setEditMbUsername(mb.smtp_username || "");
-    setEditMbPassword("");
-    setEditMbImapHost(normProv === "microsoft365" ? (mb.imap_host || "graph.microsoft.com") : (mb.imap_host || ""));
-    setEditMbImapPort(String(mb.imap_port || (normProv === "microsoft365" ? 443 : 993)));
-    setEditMbImapUsername(mb.imap_username || "");
-    setEditMbImapPassword("");
-    setEditMbDailyLimit(String(mb.daily_limit || 45));
-    setEditMbWebhookUrl(mb.webhook_url || "");
-    setEditMbOAuthClientId(mb.oauth_client_id || "");
-    setEditMbOAuthTenantId(mb.oauth_tenant_id || "");
-    setEditMbOAuthClientSecret("");
     setShowEditMbAdvanced(false);
+    applyEditDraftToState(activeDraft);
     if (normProv === "microsoft365") {
       fetchM365Defaults(mb.email_address || "").then((defs) => {
         if (!defs) return;
@@ -2685,6 +2860,11 @@ function doPost(e) {
   const handleUpdateMailbox = async (e) => {
     if (e) e.preventDefault();
     if (!selectedMailboxForEdit) return;
+    const mismatchErr = validateProviderEmailInput(editMbProvider, editMbEmail, editMbHost, editMbWebhookUrl);
+    if (mismatchErr) {
+      alert(mismatchErr);
+      return;
+    }
     try {
       const cleanPwd = (editMbPassword || "").trim();
       const cleanImapPwd = (editMbImapPassword || "").trim();
@@ -2704,11 +2884,12 @@ function doPost(e) {
           smtp_username: editMbUsername,
           smtp_password: (cleanPwd && cleanPwd !== "[REDACTED]") ? cleanPwd : undefined,
           imap_host: editMbImapHost,
-          imap_port: parseInt(editMbImapPort, 10) || (editMbProvider === "microsoft365" ? 443 : 993),
+          imap_port: parseInt(editMbImapPort, 10) || (editMbProvider === "microsoft365" ? (showEditMbAdvanced ? 993 : 443) : 993),
           imap_username: editMbImapUsername || undefined,
           imap_password: (cleanImapPwd && cleanImapPwd !== "[REDACTED]") ? cleanImapPwd : undefined,
           daily_limit: parseInt(editMbDailyLimit, 10) || 45,
           webhook_url: editMbWebhookUrl !== undefined ? (editMbWebhookUrl || "").trim() : undefined,
+          inbound_webhook_url: editMbInboundWebhookUrl !== undefined ? (editMbInboundWebhookUrl || "").trim() : undefined,
           ...(editMbProvider === "microsoft365" ? {
             oauth_client_id: (editMbOAuthClientId || "").trim() || undefined,
             oauth_tenant_id: (editMbOAuthTenantId || "").trim() || undefined,
@@ -2719,7 +2900,8 @@ function doPost(e) {
       const data = await resp.json();
       if (resp.ok) {
         setSelectedMailboxForEdit(null);
-        setAlertBanner({ type: "success", message: `Mailbox '${data.email_address || editMbEmail}' updated successfully!` });
+        setEditMbDrafts({});
+        setAlertBanner({ type: "success", message: `Mailbox '${data.email_address || editMbEmail}' updated cleanly!` });
         fetchData();
       } else {
         alert(data.detail || "Failed to update mailbox.");
@@ -5324,11 +5506,7 @@ function doPost(e) {
                   <span>📘 Setup Guide & Webhook Script</span>
                 </button>
                 <button
-                  onClick={() => {
-                    handleSelectNewMailboxProvider("gmail");
-                    setNewMbWorkspaceMode(workspaceModeRef.current || "google");
-                    setIsAddMailboxOpen(true);
-                  }}
+                  onClick={() => handleOpenAddMailboxModal("gmail")}
                   className="btn btn-primary btn-sm"
                 >
                   + Enroll Mailbox
@@ -5369,11 +5547,7 @@ function doPost(e) {
                   Enroll a Google / Gmail, Microsoft 365, or Custom Domain SMTP inbox into the rotation pool for automated outreach and IMAP reply sync.
                 </p>
                 <button
-                  onClick={() => {
-                    handleSelectNewMailboxProvider("gmail");
-                    setNewMbWorkspaceMode(workspaceModeRef.current || "google");
-                    setIsAddMailboxOpen(true);
-                  }}
+                  onClick={() => handleOpenAddMailboxModal("gmail")}
                   className="btn btn-primary btn-sm mt-4 shadow-md"
                 >
                   + Enroll First Mailbox
@@ -7546,6 +7720,41 @@ function doPost(e) {
                         <span className="badge badge-warning text-xs">⚡ Fallback: {huntProgress.fallback_source}</span>
                       )}
                     </div>
+                    {editMbProvider !== "gmail" && (
+                      <div>
+                        <label className="np-label">Inbound Sync / Pull URL <span className="text-theme-muted font-normal">(Optional HTTPS Pull Endpoint)</span></label>
+                        <input
+                          type="url"
+                          value={editMbInboundWebhookUrl}
+                          onChange={(e) => setEditMbInboundWebhookUrl(e.target.value)}
+                          placeholder="Optional HTTPS endpoint returning { replies: [...] } for Sync Replies Now"
+                          className="np-input font-mono"
+                        />
+                      </div>
+                    )}
+                    {editMbProvider === "microsoft365" && (
+                      <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-theme-primary font-semibold">📥 Inbound M365 Reply Sync (Make.com Watch Messages)</span>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyBridgeText(`${API_BASE || window.location.origin}/api/webhooks/inbound-reply/${selectedMailboxForEdit?.id || ""}`, "edit_inb_mb_url")}
+                            className="btn btn-secondary btn-xs text-theme-accent font-semibold shrink-0"
+                          >
+                            {copiedBridgeItem === "edit_inb_mb_url" ? "✓ Copied URL!" : "📋 Copy Inbound Push URL"}
+                          </button>
+                        </div>
+                        <div className="bg-surface px-2 py-1 rounded border border-[var(--border-subtle)] text-[10px] text-theme-accent break-all">
+                          POST {`${API_BASE || window.location.origin}/api/webhooks/inbound-reply/${selectedMailboxForEdit?.id || ""}`}
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px]">Forward incoming Outlook Inbox replies from Make.com directly to this isolated URL (zero IMAP needed).</span>
+                          <button type="button" onClick={() => setShowEditMbAdvanced(v => !v)} className="text-theme-accent hover:underline shrink-0 text-[10px]">
+                            {showEditMbAdvanced ? "Hide IMAP" : "Optional M365 IMAP"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -8080,6 +8289,82 @@ function doPost(e) {
                       className="np-input font-mono"
                       required={newMbProvider === "microsoft365"}
                     />
+                    {newMbProvider === "microsoft365" && showNewMbAdvanced && (
+                      <div className="grid grid-cols-2 gap-3 pt-1 border-t border-[var(--border-subtle)] mt-2">
+                        <div>
+                          <label className="np-label">Incoming IMAP Host (M365)</label>
+                          <input
+                            type="text"
+                            value={newMbImapHost}
+                            onChange={(e) => setNewMbImapHost(e.target.value)}
+                            placeholder="outlook.office365.com"
+                            className="np-input font-mono"
+                          />
+                        </div>
+                        <div>
+                          <label className="np-label">IMAP Port</label>
+                          <input
+                            type="number"
+                            value={newMbImapPort}
+                            onChange={(e) => setNewMbImapPort(e.target.value)}
+                            className="np-input font-mono"
+                          />
+                        </div>
+                        <div>
+                          <label className="np-label">IMAP Username</label>
+                          <input
+                            type="text"
+                            value={newMbImapUsername}
+                            onChange={(e) => setNewMbImapUsername(e.target.value)}
+                            placeholder="Optional (defaults to email)"
+                            className="np-input font-mono"
+                          />
+                        </div>
+                        <div>
+                          <label className="np-label">IMAP App Password</label>
+                          <input
+                            type="password"
+                            value={newMbImapPassword}
+                            onChange={(e) => setNewMbImapPassword(e.target.value)}
+                            placeholder="Optional for direct IMAP poll"
+                            className="np-input font-mono"
+                          />
+                        </div>
+                      </div>
+                    )}
+                    <div>
+                      <label className="np-label">Inbound Sync / Pull URL <span className="text-theme-muted font-normal">(Optional HTTPS Pull Endpoint)</span></label>
+                      <input
+                        type="url"
+                        value={newMbInboundWebhookUrl}
+                        onChange={(e) => setNewMbInboundWebhookUrl(e.target.value)}
+                        placeholder="Optional HTTPS endpoint returning { replies: [...] } for Sync Replies Now"
+                        className="np-input font-mono"
+                      />
+                    </div>
+                    {newMbProvider === "microsoft365" && (
+                      <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-theme-primary font-semibold">📥 Inbound M365 Reply Sync (Make.com Watch Messages)</span>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyBridgeText(`${API_BASE || window.location.origin}/api/webhooks/inbound-reply`, "new_inb_mb_url")}
+                            className="btn btn-secondary btn-xs text-theme-accent font-semibold shrink-0"
+                          >
+                            {copiedBridgeItem === "new_inb_mb_url" ? "✓ Copied URL!" : "📋 Copy Inbound Push URL"}
+                          </button>
+                        </div>
+                        <div className="bg-surface px-2 py-1 rounded border border-[var(--border-subtle)] text-[10px] text-theme-accent break-all">
+                          POST {`${API_BASE || window.location.origin}/api/webhooks/inbound-reply/<mailbox_id>`}
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px]">Forward incoming Outlook Inbox replies via Make.com Watch Messages (copy Mailbox ID from card after enrolling).</span>
+                          <button type="button" onClick={() => setShowNewMbAdvanced(v => !v)} className="text-theme-accent hover:underline shrink-0 text-[10px]">
+                            {showNewMbAdvanced ? "Hide IMAP" : "Optional M365 IMAP"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -8202,7 +8487,49 @@ function doPost(e) {
                         Setup Guide ➔
                       </button>
                     </div>
-                    <div>Dispatches strictly over HTTPS Port 443 via your personal Power Automate / Make.com webhook bridge with zero Azure app setup or blocked SMTP ports.</div>
+                    <div>Dispatches strictly over HTTPS Port 443 via your personal Make.com / Power Automate webhook bridge with zero Azure app setup or blocked SMTP ports.</div>
+                    {showEditMbAdvanced && (
+                      <div className="grid grid-cols-2 gap-3 pt-2 border-t border-[var(--border-subtle)]">
+                        <div>
+                          <label className="np-label">Incoming IMAP Host (M365)</label>
+                          <input
+                            type="text"
+                            value={editMbImapHost}
+                            onChange={(e) => setEditMbImapHost(e.target.value)}
+                            placeholder="outlook.office365.com"
+                            className="np-input font-mono"
+                          />
+                        </div>
+                        <div>
+                          <label className="np-label">IMAP Port</label>
+                          <input
+                            type="number"
+                            value={editMbImapPort}
+                            onChange={(e) => setEditMbImapPort(e.target.value)}
+                            className="np-input font-mono"
+                          />
+                        </div>
+                        <div>
+                          <label className="np-label">IMAP Username</label>
+                          <input
+                            type="text"
+                            value={editMbImapUsername}
+                            onChange={(e) => setEditMbImapUsername(e.target.value)}
+                            className="np-input font-mono"
+                          />
+                        </div>
+                        <div>
+                          <label className="np-label">IMAP Password (blank to keep)</label>
+                          <input
+                            type="password"
+                            value={editMbImapPassword}
+                            onChange={(e) => setEditMbImapPassword(e.target.value)}
+                            placeholder={selectedMailboxForEdit?.has_imap_password ? "Saved — leave blank to keep" : "Optional"}
+                            className="np-input font-mono"
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ) : (editMbProvider === "custom_smtp" && !showEditMbAdvanced) ? (
                   <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary flex items-center justify-between gap-2">
@@ -8291,6 +8618,41 @@ function doPost(e) {
                       placeholder={editMbProvider === "microsoft365" ? "https://prod-xx.logic.azure.com:443/workflows/..." : "https://hook.us1.make.com/... or Power Automate URL"}
                       className="np-input font-mono"
                     />
+                    {editMbProvider !== "gmail" && (
+                      <div>
+                        <label className="np-label">Inbound Sync / Pull URL <span className="text-theme-muted font-normal">(Optional HTTPS Pull Endpoint)</span></label>
+                        <input
+                          type="url"
+                          value={editMbInboundWebhookUrl}
+                          onChange={(e) => setEditMbInboundWebhookUrl(e.target.value)}
+                          placeholder="Optional HTTPS endpoint returning { replies: [...] } for Sync Replies Now"
+                          className="np-input font-mono"
+                        />
+                      </div>
+                    )}
+                    {editMbProvider === "microsoft365" && (
+                      <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-theme-primary font-semibold">📥 Inbound M365 Reply Sync (Make.com Watch Messages)</span>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyBridgeText(`${API_BASE || window.location.origin}/api/webhooks/inbound-reply/${selectedMailboxForEdit?.id || ""}`, "edit_inb_mb_url")}
+                            className="btn btn-secondary btn-xs text-theme-accent font-semibold shrink-0"
+                          >
+                            {copiedBridgeItem === "edit_inb_mb_url" ? "✓ Copied URL!" : "📋 Copy Inbound Push URL"}
+                          </button>
+                        </div>
+                        <div className="bg-surface px-2 py-1 rounded border border-[var(--border-subtle)] text-[10px] text-theme-accent break-all">
+                          POST {`${API_BASE || window.location.origin}/api/webhooks/inbound-reply/${selectedMailboxForEdit?.id || ""}`}
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px]">Forward incoming Outlook Inbox replies from Make.com directly to this isolated URL (zero IMAP needed).</span>
+                          <button type="button" onClick={() => setShowEditMbAdvanced(v => !v)} className="text-theme-accent hover:underline shrink-0 text-[10px]">
+                            {showEditMbAdvanced ? "Hide IMAP" : "Optional M365 IMAP"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -8835,16 +9197,17 @@ function doPost(e) {
               {setupGuideTab === "microsoft365_smtp" ? (
                 <div className="space-y-3 text-xs leading-relaxed text-theme-secondary max-h-[60vh] overflow-y-auto pr-1">
                   <div className="bg-elevated p-3 rounded border border-[var(--border-subtle)] space-y-2">
-                    <h4 className="font-semibold text-theme-primary">Part A — Microsoft 365 / Outlook Webhook URL (No Azure Needed)</h4>
-                    <ol className="list-decimal list-inside space-y-1 font-mono text-[11px]">
-                      <li>Open <a href="https://make.powerautomate.com" target="_blank" rel="noreferrer" className="text-theme-accent underline">make.powerautomate.com</a> (or <strong>Make.com</strong>) and sign in with your Outlook/M365 account.</li>
-                      <li>Create an <strong>Instant cloud flow</strong> with trigger <strong>When an HTTP request is received</strong> (Who can trigger: <em>Anyone</em>).</li>
-                      <li>Click <strong>Use sample payload to generate schema</strong>, paste the JSON below, and add action <strong>Send an email (V2)</strong> mapped to <code>to</code>, <code>subject</code>, and <code>body</code>.</li>
-                      <li>Save the flow, copy the generated <strong>HTTP POST URL</strong>, and paste it into Nexus-Pulse <strong>HTTPS Bridge / Webhook URL</strong>.</li>
+                    <h4 className="font-semibold text-theme-primary">Part A — Microsoft 365 / Outlook Outbound Setup (Make.com &amp; Power Automate)</h4>
+                    <ol className="list-decimal list-inside space-y-1.5 font-mono text-[11px]">
+                      <li>Open <a href="https://www.make.com" target="_blank" rel="noreferrer" className="text-theme-accent underline">Make.com</a> (or <a href="https://make.powerautomate.com" target="_blank" rel="noreferrer" className="text-theme-accent underline">Power Automate</a>) and create a scenario with <strong>Webhooks ➔ Custom webhook</strong> (set scheduling to <em>Immediately as data arrives</em>), then copy the webhook URL.</li>
+                      <li>In Nexus-Pulse, open <strong>+ Enroll Mailbox ➔ Microsoft 365</strong>, enter your Outlook/M365 address, choose your <strong>Target Workspace Pool</strong>, paste the webhook URL into <strong>HTTPS Bridge / Webhook URL</strong>, and save.</li>
+                      <li>In Make.com, add <strong>Microsoft 365 Email (Outlook) ➔ Send an Email</strong> after the webhook module and connect your Microsoft 365 account (OAuth over HTTPS Port 443 — bypasses blocked SMTP AUTH).</li>
+                      <li><strong>Fix <code>BundleValidationError</code> on <code>To Recipients</code>:</strong> Keep <strong><code>Map</code> OFF</strong> on <code>To Recipients</code>, click <strong><code>+ Add item</code></strong>, and enter <code>{"{{1.to}}"}</code> inside <strong><code>Item 1 ➔ Email Address</code></strong> (do NOT map raw <code>{"{{1.to}}"}</code> with <code>Map</code> ON).</li>
+                      <li>Map <code>Subject</code> to <code>{"{{1.subject}}"}</code> and <code>Body Content</code> to <code>{"{{1.body}}"}</code>, save the module &amp; scenario, toggle the scenario <strong>Active</strong>, and dispatch a test lead. (If initial test emails land in Spam/Junk, mark <strong>Not junk / Not spam</strong> while warming up.)</li>
                     </ol>
                     <div className="pt-1">
                       <div className="flex items-center justify-between bg-surface px-2.5 py-1 rounded-t border-t border-x border-[var(--border-subtle)] font-mono text-[11px]">
-                        <span>JSON Request Payload Schema</span>
+                        <span>Outbound Webhook Payload Schema (From Nexus-Pulse)</span>
                         <button
                           type="button"
                           onClick={() => handleCopyBridgeText(M365_WEBHOOK_PAYLOAD_SCHEMA, "m365_schema")}
@@ -8860,15 +9223,15 @@ function doPost(e) {
                   </div>
 
                   <div className="bg-elevated p-3 rounded border border-[var(--border-subtle)] space-y-1.5">
-                    <h4 className="font-semibold text-theme-primary">Part B — Custom Domain Email Webhook URL</h4>
+                    <h4 className="font-semibold text-theme-primary">Part B — Custom Domain Email Webhook URL &amp; Isolation</h4>
                     <p className="text-[11px] font-mono">
-                      On cloud servers where outbound SMTP ports (465/587) are restricted, connect your business domain mailbox via <strong>Make.com</strong> (Webhook ➔ Email), <strong>Power Automate</strong>, or your own HTTPS relay, and paste the Webhook URL into <strong>Custom SMTP</strong>. For open servers/local setups, click <strong>Advanced</strong> to specify direct SMTP/IMAP host &amp; port fallback.
+                      On cloud hosts where outbound SMTP ports (465/587) are restricted, connect your business domain mailbox via <strong>Make.com</strong> (Webhook ➔ Email) or <strong>Power Automate</strong> inside the <strong>Custom SMTP</strong> tab (or click <strong>Advanced</strong> for direct SMTP/IMAP auto-port fallback). Google/Gmail, Microsoft 365, and Custom SMTP tabs remain strictly isolated per provider and target pool.
                     </p>
                   </div>
 
                   <div className="bg-elevated p-3 rounded border border-[var(--border-subtle)] space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <h4 className="font-semibold text-theme-primary">Part C — Inbound Reply Sync &amp; Strict Per-User Isolation</h4>
+                      <h4 className="font-semibold text-theme-primary">Part C — Incoming Replies via Make.com (<code>Watch Messages</code> ➔ HTTP POST)</h4>
                       <button
                         type="button"
                         onClick={() => handleCopyBridgeText(`${API_BASE || window.location.origin}/api/webhooks/inbound-reply`, "inbound_url")}
@@ -8878,11 +9241,28 @@ function doPost(e) {
                       </button>
                     </div>
                     <div className="font-mono text-[11px] bg-surface px-2.5 py-1.5 rounded border border-[var(--border-subtle)] text-theme-accent break-all">
-                      POST {`${API_BASE || window.location.origin}/api/webhooks/inbound-reply`}
+                      POST {`${API_BASE || window.location.origin}/api/webhooks/inbound-reply/<mailbox_id>`}
                     </div>
-                    <p className="text-[11px] font-mono">
-                      Forward incoming replies from Outlook/Custom rules via POST JSON with your <code>mailbox_id</code> and <code>user_id</code> (<code>{user?.id || "your-user-id"}</code>) alongside <code>from_email</code>, <code>subject</code>, and <code>body</code>. Every reply routes strictly to your own isolated dashboard in MongoDB with zero cross-user mixing.
-                    </p>
+                    <ol className="list-decimal list-inside space-y-1 font-mono text-[11px]">
+                      <li>Create a second Make.com scenario starting with <strong>Microsoft 365 Email (Outlook) ➔ Watch Messages</strong> monitoring your <code>Inbox</code> folder.</li>
+                      <li>Add <strong>HTTP ➔ Make a request</strong> to the copied URL above (or copy your mailbox-specific Push URL inside <strong>Configure Mailbox</strong>), set Method to <strong><code>POST</code></strong>, Body type to <strong><code>Raw</code></strong>, and Content type to <strong><code>JSON (application/json)</code></strong>.</li>
+                      <li>Paste the JSON template below with your Mailbox ID &amp; User ID (<code>{user?.id || "your-user-id"}</code>) and toggle the scenario <strong>Active</strong> — replies route directly to Hot Leads &amp; Pipeline in live MongoDB. You can also set an optional <strong>Inbound Sync / Pull URL</strong> or <strong>Optional M365 IMAP</strong> in Configure Mailbox for manual <strong>Sync Replies Now</strong> pulls.</li>
+                    </ol>
+                    <div className="pt-1">
+                      <div className="flex items-center justify-between bg-surface px-2.5 py-1 rounded-t border-t border-x border-[var(--border-subtle)] font-mono text-[11px]">
+                        <span>Make.com Watch Messages ➔ Nexus-Pulse Inbound JSON</span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyBridgeText(M365_INBOUND_WATCH_SCHEMA, "m365_inb_schema")}
+                          className="btn btn-secondary btn-xs text-theme-accent font-semibold"
+                        >
+                          {copiedBridgeItem === "m365_inb_schema" ? "✓ Copied JSON!" : "📋 Copy Inbound JSON"}
+                        </button>
+                      </div>
+                      <pre className="bg-[#0d1117] text-[#c9d1d9] p-2.5 rounded-b border border-[var(--border-subtle)] font-mono text-[11px] overflow-x-auto">
+                        {M365_INBOUND_WATCH_SCHEMA}
+                      </pre>
+                    </div>
                   </div>
                 </div>
               ) : setupGuideTab === "gmail_smtp" ? (

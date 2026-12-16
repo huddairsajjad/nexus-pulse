@@ -511,6 +511,7 @@ class IMAPReplyListener:
         owner_username: Optional[str] = None,
         require_lead_match: bool = False,
         tenant_id: Optional[str] = None,
+        default_workspace_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Processes an incoming response:
@@ -805,7 +806,10 @@ class IMAPReplyListener:
                 ai_reply = ReplyClassifier.draft_1click_response(clean_sender, comp, display_body, niche=lead_niche, sender_name=owner or "H.Huddair")
             else:
                 ai_reply = ""
-            reply_workspace_mode = (matching_q_dict.get("workspace_mode") or "google").strip().lower() or "google"
+            _def_wm = (default_workspace_mode or "google").strip().lower() or "google"
+            if _def_wm == "all":
+                _def_wm = "google"
+            reply_workspace_mode = (matching_q_dict.get("workspace_mode") or _def_wm).strip().lower() or _def_wm
             snippet = display_body.strip()[:280]
 
             # Determine if this is a newly detected reply on a dispatched/active lead
@@ -1051,20 +1055,24 @@ class IMAPReplyListener:
         owner_username: Optional[str] = None,
         is_admin: bool = False,
         tenant_id: Optional[str] = None,
+        workspace_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Inbound IMAP reply detection connecting to imap.gmail.com:993 (SSL/TLS).
-        Scans recent messages (last 7 days, both read and unread) in INBOX across
-        strictly this user's enrolled mailboxes (SQLite + MongoDB), matches incoming
-        replies against this user's outreach leads, and advances matched leads.
+        Inbound reply synchronization across all enrolled mailboxes (Google IMAP/Webhook,
+        Microsoft 365 HTTPS Pull / Push Bridge / Graph / IMAP, Custom SMTP/Bridge) strictly
+        scoped to the current user/tenant and optional workspace_mode.
         """
         from datetime import timedelta
         results: List[Dict[str, Any]] = []
         errors: List[str] = []
+        bridge_notes: List[str] = []
 
         owner = (owner_username or "").strip().lower()
         op_id_filter = (operator_id or "").strip()
         t_id_filter = (tenant_id or "").strip() or op_id_filter or owner
+        w_mode_filter = (workspace_mode or "").strip().lower()
+        if w_mode_filter in ("", "all"):
+            w_mode_filter = ""
 
         mailboxes_by_email: Dict[str, Dict[str, Any]] = {}
         active_targets: set = set()
@@ -1074,7 +1082,8 @@ class IMAPReplyListener:
                 sql_mbs = conn.execute("""
                     SELECT id, email_address, imap_host, imap_port, imap_username, imap_password, smtp_password,
                            operator_id, owner_username, COALESCE(tenant_id, operator_id) as tenant_id,
-                           COALESCE(provider, '') as provider, COALESCE(webhook_url, '') as webhook_url
+                           COALESCE(provider, '') as provider, COALESCE(webhook_url, '') as webhook_url,
+                           COALESCE(workspace_mode, 'google') as workspace_mode
                     FROM mailbox_rotator
                     WHERE is_active = 1 AND (lower(owner_username) = ? OR operator_id = ? OR tenant_id = ?)
                 """, (owner, op_id_filter, t_id_filter)).fetchall()
@@ -1086,7 +1095,8 @@ class IMAPReplyListener:
                 sql_mbs = conn.execute("""
                     SELECT id, email_address, imap_host, imap_port, imap_username, imap_password, smtp_password,
                            operator_id, owner_username, COALESCE(tenant_id, operator_id) as tenant_id,
-                           COALESCE(provider, '') as provider, COALESCE(webhook_url, '') as webhook_url
+                           COALESCE(provider, '') as provider, COALESCE(webhook_url, '') as webhook_url,
+                           COALESCE(workspace_mode, 'google') as workspace_mode
                     FROM mailbox_rotator
                     WHERE is_active = 1
                 """).fetchall()
@@ -1125,19 +1135,32 @@ class IMAPReplyListener:
                     if not em:
                         continue
                     existing_mb = mailboxes_by_email.get(em)
+                    from .inbox_rotator import detect_mailbox_provider as _det_mb_prov
+                    _doc_prov = _det_mb_prov(
+                        em,
+                        doc.get("provider"),
+                        doc.get("smtp_host", ""),
+                        doc.get("webhook_url", ""),
+                    )
+                    _def_ihost = (
+                        "graph.microsoft.com" if _doc_prov == "microsoft365"
+                        else (f"mail.{em.split('@')[-1]}" if _doc_prov == "custom_smtp" and "@" in em else "imap.gmail.com")
+                    )
                     m_rec = {
                         "id": str(doc.get("id") or doc.get("mailbox_id") or doc.get("_id", "")),
                         "email_address": em,
-                        "imap_host": (doc.get("imap_host") or "imap.gmail.com").strip(),
-                        "imap_port": int(doc.get("imap_port") or 993),
+                        "imap_host": (doc.get("imap_host") or _def_ihost).strip(),
+                        "imap_port": int(doc.get("imap_port") or (443 if _doc_prov == "microsoft365" else 993)),
                         "imap_username": (doc.get("imap_username") or doc.get("smtp_username") or em).strip(),
                         "imap_password": (doc.get("imap_password") or doc.get("smtp_password") or "").strip(),
                         "smtp_password": (doc.get("smtp_password") or "").strip(),
                         "operator_id": doc.get("operator_id") or op_id_filter,
                         "owner_username": (doc.get("owner_username") or owner or "").strip().lower(),
                         "tenant_id": doc.get("tenant_id") or t_id_filter,
-                        "provider": (doc.get("provider") or "").strip().lower(),
+                        "provider": _doc_prov,
+                        "workspace_mode": (doc.get("workspace_mode") or "google").strip().lower(),
                         "webhook_url": (doc.get("webhook_url") or "").strip(),
+                        "inbound_webhook_url": (doc.get("inbound_webhook_url") or "").strip(),
                         "imap_security": (doc.get("imap_security") or "").strip().lower(),
                         "oauth_access_token": doc.get("oauth_access_token") or "",
                         "oauth_refresh_token": doc.get("oauth_refresh_token") or "",
@@ -1182,21 +1205,92 @@ class IMAPReplyListener:
 
         for mb in mailboxes:
             mb_email = mb["email_address"]
-            mb_prov = (mb.get("provider") or "").strip().lower()
+            mb_mode = (mb.get("workspace_mode") or "google").strip().lower()
+            if w_mode_filter and mb_mode not in (w_mode_filter, "all"):
+                continue
+            from .inbox_rotator import detect_mailbox_provider as _det_mb_prov2
+            mb_prov = _det_mb_prov2(mb_email, mb.get("provider"), mb.get("imap_host", ""), mb.get("webhook_url", ""))
             if mb_prov == "gmail":
                 mb_prov = "google"
-            host = (mb["imap_host"] or "").strip() or "imap.gmail.com"
-            port = int(mb["imap_port"] or 993)
-            user = (mb["imap_username"] or mb["email_address"] or "").strip()
-            raw_pwd = mb["imap_password"] or mb["smtp_password"] or ""
+            def_imap_h = (
+                "outlook.office365.com" if mb_prov == "microsoft365"
+                else (f"mail.{mb_email.split('@')[-1]}" if mb_prov == "custom_smtp" and "@" in mb_email else "imap.gmail.com")
+            )
+            host = (mb.get("imap_host") or "").strip() or def_imap_h
+            if mb_prov != "google" and "gmail.com" in host.lower():
+                host = def_imap_h
+            port = int(mb.get("imap_port") or 993)
+            user = (mb.get("imap_username") or mb["email_address"] or "").strip()
+            raw_pwd = mb.get("imap_password") or mb.get("smtp_password") or ""
             pwd = re.sub(r'\s+', '', raw_pwd)
-            mb_owner = (mb["owner_username"] or owner or "").strip().lower()
-            op_id = mb["operator_id"] or operator_id
+            mb_owner = (mb.get("owner_username") or owner or "").strip().lower()
+            op_id = mb.get("operator_id") or operator_id
             mb_tid = mb.get("tenant_id") or t_id_filter
+            inb_pull_url = (mb.get("inbound_webhook_url") or "").strip()
 
-            # Skip legacy IMAP polling when M365 or Custom SMTP mailbox uses HTTPS Webhook Bridge without password/OAuth
+            # Optional HTTPS Inbound Pull URL (Make.com Watch Messages Webhook Response / Power Automate Pull)
+            if inb_pull_url and inb_pull_url.startswith("https://"):
+                try:
+                    import httpx
+                    wh_sec = os.getenv("GMAIL_WEBHOOK_SECRET", "NEXUS_PULSE_2026")
+                    pull_items = None
+                    with httpx.Client(timeout=10.0, follow_redirects=True) as hcl:
+                        r_pull = hcl.get(inb_pull_url, params={"action": "sync_replies", "secret": wh_sec, "email": mb_email, "mailbox_id": mb.get("id", "")})
+                        if r_pull.status_code in (405, 400):
+                            r_pull = hcl.post(inb_pull_url, json={"action": "sync_replies", "secret": wh_sec, "email": mb_email, "mailbox_id": mb.get("id", ""), "user_id": op_id or ""})
+                        if 200 <= r_pull.status_code < 300:
+                            j_pull = r_pull.json()
+                            if isinstance(j_pull, list):
+                                pull_items = j_pull
+                            elif isinstance(j_pull, dict):
+                                pull_items = j_pull.get("replies") or j_pull.get("messages") or j_pull.get("value") or j_pull.get("items") or []
+                    if isinstance(pull_items, list):
+                        for rep_item in pull_items:
+                            if not isinstance(rep_item, dict):
+                                continue
+                            s_raw = rep_item.get("from_email") or rep_item.get("sender_email") or rep_item.get("from") or rep_item.get("sender") or ""
+                            if isinstance(s_raw, dict):
+                                s_raw = (s_raw.get("emailAddress") or {}).get("address") or s_raw.get("address") or ""
+                            s_addr = str(s_raw).strip().lower()
+                            if not s_addr or "@" not in s_addr or s_addr == mb_email.lower():
+                                continue
+                            b_raw = rep_item.get("body") or rep_item.get("text") or rep_item.get("bodyPreview") or ""
+                            if isinstance(b_raw, dict):
+                                b_raw = b_raw.get("content") or b_raw.get("text") or ""
+                            b_str = str(b_raw).strip()
+                            if not b_str and rep_item.get("html"):
+                                import html as _h_pl
+                                txt_h = re.sub(r"<br\s*/?>|</p>|</div>", "\n", str(rep_item.get("html")), flags=re.IGNORECASE)
+                                b_str = _h_pl.unescape(re.sub(r"<[^>]+>", " ", txt_h)).strip()
+                            proc = self.process_incoming_reply(
+                                sender_email=s_addr,
+                                subject=str(rep_item.get("subject") or "Re: Inquiry"),
+                                body=b_str or "(Empty reply)",
+                                operator_id=op_id,
+                                in_reply_to=str(rep_item.get("in_reply_to") or ""),
+                                references=str(rep_item.get("references") or ""),
+                                message_id=str(rep_item.get("message_id") or rep_item.get("internetMessageId") or ""),
+                                owner_username=mb_owner,
+                                require_lead_match=False,
+                                tenant_id=mb_tid,
+                                default_workspace_mode=mb_mode,
+                            )
+                            if not proc.get("skipped"):
+                                results.append(proc)
+                        if not (mb.get("oauth_access_token") or mb.get("oauth_refresh_token")) and not (user and pwd):
+                            bridge_notes.append(f"{mb_email}: Pulled {len(pull_items)} message(s) via Inbound Pull Bridge.")
+                            continue
+                except Exception as pull_ex:
+                    errors.append(f"{mb_email}: Inbound Pull Bridge error: {pull_ex}")
+                    if not (mb.get("oauth_access_token") or mb.get("oauth_refresh_token")) and not (user and pwd):
+                        continue
+
+            # M365 / Custom SMTP using Make.com Push Bridge without password/OAuth -> push-active (never scan imap.gmail.com)
             if mb_prov in ("microsoft365", "custom_smtp") and (mb.get("webhook_url") or "").strip():
                 if not (mb.get("oauth_access_token") or mb.get("oauth_refresh_token")) and not (user and pwd):
+                    bridge_notes.append(
+                        f"{mb_email}: HTTPS Push Bridge active (POST /api/webhooks/inbound-reply/{mb.get('id', '')})."
+                    )
                     continue
 
             # Microsoft 365: try HTTPS Port 443 Graph/EWS first, then automatic Outlook IMAP 993 fallback
@@ -1588,6 +1682,7 @@ class IMAPReplyListener:
             "processed_count": len(results),
             "new_replies_count": new_replies_count,
             "processed": results,
+            "bridge_notes": bridge_notes,
             "errors": errors,
             "timestamp": datetime.now(timezone.utc).isoformat()
         }

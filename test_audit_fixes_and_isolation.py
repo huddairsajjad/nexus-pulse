@@ -2527,6 +2527,253 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
                 self.mongo.db.users.delete_many({"id": op_id})
                 self.mongo.db.leads.delete_many({"id": {"$in": [f"lead_whb_{self.tag}", f"lead_opwhb_{self.tag}"]}})
 
+    def test_25_provider_pool_isolation_make_bundle_watch_sync_and_guide(self):
+        """
+        Verifies fixes for logged Nexus-Pulse + Make.com + M365 bugs across BOTH Admin & Operator levels:
+        1. Cross-provider isolation: blocks @outlook.com under Google / Gmail, blocks @gmail.com and
+           script.google.com under Microsoft 365 / Custom SMTP, preserves workspace_mode across PUT updates,
+           and prevents Make.com / custom webhooks from misdetecting as Google.
+        2. Make.com Watch Messages inbound payload parsing (nested 'from.emailAddress.address', 'bodyPreview',
+           'internetMessageId') + workspace_mode propagation.
+        3. Sync Replies Now (/api/outreach/sync-replies) + M365 inbound_webhook_url HTTP Pull:
+           - M365 Push Bridge returns clean active status without imap.gmail.com fallback or IMAP credential errors.
+           - M365 Inbound Pull URL fetches replies cleanly on Sync without touching Gmail IMAP.
+           - Hot Reply dispatch prefers the originating M365 mailbox over sibling Google mailboxes.
+        4. UI guards, per-provider isolated modal draft buckets (newMbDrafts/editMbDrafts), Make.com
+           BundleValidationError mapping fix (+ Add item / {{1.to}}), and Watch Messages guide in Setup Tab 3
+           while preserving Gmail Tabs 1 & 2 intact.
+        """
+        from auth.user_manager import get_user_manager
+        from core.outreach.inbox_rotator import detect_mailbox_provider
+        from core.outreach.reply_listener import get_reply_listener
+
+        self.assertEqual(
+            detect_mailbox_provider("sales@custombuild.com", explicit_provider=None, webhook_url="https://hook.eu1.make.com/abc123"),
+            "custom_smtp",
+        )
+        self.assertEqual(
+            detect_mailbox_provider("sales@custombuild.com", explicit_provider=None, webhook_url="https://prod-01.westus.logic.azure.com/invoke"),
+            "microsoft365",
+        )
+
+        adm_id = f"adm_mk_{self.tag}"
+        adm_tok = create_access_token(adm_id, adm_id, "admin", "Admin Make")
+        adm_hdrs = {"Authorization": f"Bearer {adm_tok}"}
+
+        op_created = get_user_manager().create_operator_account(
+            username=f"opmk_{self.tag}",
+            password="OpMakePassword1!",
+            full_name="Op Make",
+            email=f"opmk_{self.tag}@example.com",
+            expiry_days=30,
+            daily_scrape_quota=50,
+            daily_send_quota=50,
+            bluebook_access=True,
+        )
+        op_id = op_created["user_id"]
+        op_uname = f"opmk_{self.tag}"
+        op_tok = create_access_token(op_id, op_uname, "operator", "Op Make")
+        op_hdrs = {"Authorization": f"Bearer {op_tok}"}
+
+        make_wh = "https://hook.eu1.make.com/g8m7h3tuw7orrgdfkcu32d6"
+        inb_pull = "https://hook.eu1.make.com/inbound_pull_replies_123"
+
+        try:
+            # 1. Cross-provider rejection (Google <-> M365/Custom)
+            r_bad1 = self.client.post("/api/mailboxes", headers=adm_hdrs, json={
+                "email_address": f"bad_{self.tag}@outlook.com",
+                "display_name": "Wrong Provider",
+                "provider": "google",
+                "smtp_password": "pwd",
+            })
+            self.assertEqual(r_bad1.status_code, 400, r_bad1.text)
+
+            r_bad2 = self.client.post("/api/mailboxes", headers=op_hdrs, json={
+                "email_address": f"bad_{self.tag}@gmail.com",
+                "display_name": "Wrong M365",
+                "provider": "microsoft365",
+                "webhook_url": make_wh,
+            })
+            self.assertEqual(r_bad2.status_code, 400, r_bad2.text)
+
+            r_bad3 = self.client.post("/api/mailboxes", headers=op_hdrs, json={
+                "email_address": f"bad_{self.tag}@outlook.com",
+                "display_name": "Apps Script On M365",
+                "provider": "microsoft365",
+                "webhook_url": "https://script.google.com/macros/s/wrong/exec",
+            })
+            self.assertEqual(r_bad3.status_code, 400, r_bad3.text)
+
+            # 2. Enroll BOTH Gmail & M365 mailboxes for Admin (M365 in bluebook pool + Make webhook) and Operator
+            r_gm = self.client.post("/api/mailboxes", headers=adm_hdrs, json={
+                "email_address": f"gm_{self.tag}@gmail.com",
+                "display_name": "Admin Gmail",
+                "provider": "google",
+                "workspace_mode": "google",
+                "smtp_password": "gm_app_password",
+                "webhook_url": "https://script.google.com/macros/s/gm_exec/exec",
+            })
+            self.assertEqual(r_gm.status_code, 200, r_gm.text)
+
+            r_m365 = self.client.post("/api/mailboxes", headers=adm_hdrs, json={
+                "email_address": f"m365mk_{self.tag}@outlook.com",
+                "display_name": "Admin M365 Make",
+                "provider": "microsoft365",
+                "workspace_mode": "bluebook",
+                "webhook_url": make_wh,
+                "inbound_webhook_url": inb_pull,
+            })
+            self.assertEqual(r_m365.status_code, 200, r_m365.text)
+            m365_mb = r_m365.json()
+            self.assertEqual(m365_mb["workspace_mode"], "bluebook")
+            self.assertEqual(m365_mb["inbound_webhook_url"], inb_pull)
+
+            # Operator M365 push-bridge enrollment in bluebook pool + PUT preserves workspace_mode & rejects gmail host leakage
+            r_op_m365 = self.client.post("/api/mailboxes", headers=op_hdrs, json={
+                "email_address": f"opmk_{self.tag}@outlook.com",
+                "display_name": "Op M365 Make",
+                "provider": "microsoft365",
+                "workspace_mode": "bluebook",
+                "webhook_url": make_wh,
+            })
+            self.assertEqual(r_op_m365.status_code, 200, r_op_m365.text)
+            op_mb = r_op_m365.json()
+
+            r_upd = self.client.put(f"/api/mailboxes/{op_mb['id']}", headers=op_hdrs, json={
+                "workspace_mode": "all",
+                "smtp_host": "smtp.gmail.com",
+            })
+            self.assertEqual(r_upd.status_code, 400, r_upd.text)
+
+            r_upd_ok = self.client.put(f"/api/mailboxes/{op_mb['id']}", headers=op_hdrs, json={
+                "workspace_mode": "bluebook",
+                "inbound_webhook_url": inb_pull,
+            })
+            self.assertEqual(r_upd_ok.status_code, 200, r_upd_ok.text)
+            self.assertEqual(r_upd_ok.json().get("workspace_mode"), "bluebook")
+            self.assertEqual(r_upd_ok.json().get("inbound_webhook_url"), inb_pull)
+
+            # 3. Sync Replies Now for M365 Push-Bridge Operator (no password/OAuth/pull URL temporarily cleared) returns clean push-bridge note without Missing IMAP error
+            self.client.put(f"/api/mailboxes/{op_mb['id']}", headers=op_hdrs, json={"inbound_webhook_url": ""})
+            with patch("imaplib.IMAP4_SSL", side_effect=AssertionError("Push bridge M365 must NOT dial imap.gmail.com")):
+                r_sync_op = self.client.post("/api/outreach/sync-replies?workspace_mode=bluebook", headers=op_hdrs)
+                self.assertEqual(r_sync_op.status_code, 200, r_sync_op.text)
+                sd = r_sync_op.json()
+                self.assertTrue(sd["success"], sd)
+                self.assertEqual(sd["errors"], [])
+                self.assertTrue(any("Push Bridge active" in n for n in sd.get("bridge_notes", [])), sd)
+
+            # 4. Make.com Watch Messages nested payload parsing + Hot Reply routes back via originating M365 mailbox (NOT Admin Gmail)
+            lead_id = f"lead_mk_{self.tag}"
+            buyer_email = f"buyer_mk_{self.tag}@roofer.com"
+            q_item = self.gate.queue_outreach(
+                lead_id=lead_id,
+                company_name="Make Roofing Co",
+                recipient=buyer_email,
+                country="United States",
+                niche="Roofing",
+                operator_id=adm_id,
+                owner_username=adm_id,
+                tenant_id=adm_id,
+                workspace_mode="bluebook",
+            )
+            qid = q_item["queue_id"]
+            with self.db.get_connection() as conn:
+                conn.execute(
+                    "UPDATE outreach_queue SET mailbox_used = ?, status = 'SENT', message_id = ? WHERE id = ?",
+                    (m365_mb["email_address"], f"<mk-{self.tag}@outlook.com>", qid),
+                )
+                conn.commit()
+            if self.mongo and self.mongo.db is not None:
+                self.mongo.db.outreach.update_one(
+                    {"id": qid},
+                    {"$set": {"mailbox_used": m365_mb["email_address"], "status": "SENT", "message_id": f"<mk-{self.tag}@outlook.com>", "workspace_mode": "bluebook"}},
+                )
+
+            r_watch = self.client.post(f"/api/webhooks/inbound-reply/{m365_mb['id']}", json={
+                "user_id": adm_id,
+                "from": {"emailAddress": {"address": buyer_email}},
+                "subject": "Re: Quick question",
+                "bodyPreview": "Yes please send estimating rates for our bid.",
+                "internetMessageId": f"<mk-rep-{self.tag}@roofer.com>",
+            })
+            self.assertEqual(r_watch.status_code, 200, r_watch.text)
+            wd = r_watch.json()
+            self.assertTrue(wd["success"], wd)
+            self.assertTrue(wd["is_hot_lead"], wd)
+
+            # 1-Click AI Hot Reply uses Admin's M365 Make webhook (NOT Admin's Gmail mailbox)
+            captured = []
+            with patch("core.outreach.approval_gate._send_webhook_request", side_effect=lambda u, p, max_retries=2: (captured.append((u, p)) or {"status": "accepted"})):
+                r_hr = self.client.post("/api/outreach/send-hot-reply", headers=adm_hdrs, json={
+                    "reply_id": wd["reply_id"],
+                    "recipient": buyer_email,
+                    "response_body": "Here is our commercial roofing estimate breakdown.",
+                })
+            self.assertEqual(r_hr.status_code, 200, r_hr.text)
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0][0], make_wh)
+            self.assertEqual(captured[0][1]["from_email"], m365_mb["email_address"])
+
+            # 5. M365 Inbound Pull URL (inbound_webhook_url) syncs replies in poll_enrolled_inboxes without imap.gmail.com
+            pull_sender = f"pull_buyer_{self.tag}@builder.com"
+            outer_tag = self.tag
+            class _FakePullResp:
+                status_code = 200
+                def json(self):
+                    return {"replies": [{
+                        "from": {"emailAddress": {"address": pull_sender}},
+                        "subject": "Re: Project estimate",
+                        "bodyPreview": "Yes interested, send scope.",
+                        "internetMessageId": f"<pull-msg-{outer_tag}@builder.com>",
+                    }]}
+            class _FakePullClient:
+                def __init__(self, *a, **kw): pass
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+                def get(self, url, params=None): return _FakePullResp()
+                def post(self, url, json=None): return _FakePullResp()
+
+            with patch("httpx.Client", _FakePullClient), \
+                 patch("imaplib.IMAP4_SSL", side_effect=AssertionError("Must not poll Gmail IMAP for M365 bluebook")):
+                pull_res = get_reply_listener().poll_enrolled_inboxes(
+                    operator_id=adm_id,
+                    owner_username=adm_id,
+                    is_admin=True,
+                    tenant_id=adm_id,
+                    workspace_mode="bluebook",
+                )
+            self.assertTrue(pull_res["success"], pull_res)
+            self.assertEqual(pull_res["processed_count"], 1, pull_res)
+            self.assertEqual(pull_res["processed"][0]["sender_email"], pull_sender)
+
+            # 6. UI assertions in app.js
+            app_txt = (Path(__file__).resolve().parent / "ui" / "js" / "app.js").read_text(encoding="utf-8")
+            self.assertIn("makeFreshProviderDraft", app_txt)
+            self.assertIn("validateProviderEmailInput", app_txt)
+            self.assertIn("newMbDrafts", app_txt)
+            self.assertIn("editMbDrafts", app_txt)
+            self.assertIn("BundleValidationError", app_txt)
+            self.assertIn("+ Add item", app_txt)
+            self.assertIn("{{1.to}}", app_txt)
+            self.assertIn("Watch Messages", app_txt)
+            self.assertIn("M365_INBOUND_WATCH_SCHEMA", app_txt)
+            self.assertIn("WEBHOOK_SCRIPT_TEMPLATE", app_txt)
+        finally:
+            try:
+                get_user_manager().delete_operator_account(op_id)
+            except Exception:
+                pass
+            with self.db.get_connection() as conn:
+                for tbl in ("mailbox_rotator", "outreach_queue", "inbox_replies", "vault_leads"):
+                    conn.execute(f"DELETE FROM {tbl} WHERE operator_id IN (?, ?)", (adm_id, op_id))
+                conn.commit()
+            if self.mongo and self.mongo.db is not None:
+                for coll in ("users", "mailboxes", "outreach", "outreach_queue", "inbox_replies", "leads", "logs"):
+                    self.mongo.db[coll].delete_many({"operator_id": {"$in": [adm_id, op_id]}})
+                self.mongo.db.users.delete_many({"id": op_id})
+                self.mongo.db.leads.delete_many({"id": f"lead_mk_{self.tag}"})
+
 
 if __name__ == "__main__":
     unittest.main()

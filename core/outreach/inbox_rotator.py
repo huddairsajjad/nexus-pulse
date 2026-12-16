@@ -18,7 +18,7 @@ def detect_mailbox_provider(
     smtp_host: str = "",
     webhook_url: str = "",
 ) -> str:
-    """Normalizes provider to 'google', 'microsoft365', or 'custom_smtp'."""
+    """Normalizes provider to 'google', 'microsoft365', or 'custom_smtp' without cross-contaminating providers."""
     p = (explicit_provider or "").strip().lower()
     if p in ("google", "gmail"):
         return "google"
@@ -29,13 +29,66 @@ def detect_mailbox_provider(
     em = (email_address or "").strip().lower()
     dom = em.split("@")[-1] if "@" in em else ""
     sh = (smtp_host or "").strip().lower()
-    if dom in ("gmail.com", "googlemail.com") or "gmail.com" in sh:
-        return "google"
-    if dom in ("outlook.com", "hotmail.com", "live.com", "msn.com") or "office365" in sh or "outlook." in sh:
+    wh = (webhook_url or "").strip().lower()
+    if dom in ("outlook.com", "hotmail.com", "live.com", "msn.com") or dom.startswith("outlook.") or "office365" in sh or "outlook." in sh or "graph.microsoft.com" in sh or "logic.azure.com" in wh:
         return "microsoft365"
-    if (webhook_url or "").strip():
+    if dom in ("gmail.com", "googlemail.com") or "gmail.com" in sh or "script.google.com" in wh:
         return "google"
+    if "hook." in wh and "make.com" in wh:
+        return "custom_smtp"
     return "custom_smtp"
+
+
+def validate_mailbox_provider_email_isolation(
+    email_address: str,
+    provider: str,
+    smtp_host: str = "",
+    imap_host: str = "",
+    webhook_url: str = "",
+) -> None:
+    """
+    Strictly blocks cross-provider email/host/webhook contamination:
+    - Google / Gmail mailboxes cannot use Microsoft (@outlook/@hotmail/@live/@msn), Yahoo, Zoho, or M365 endpoints.
+    - Microsoft 365 & Custom SMTP mailboxes cannot use @gmail.com/@googlemail.com, Gmail SMTP/IMAP, or Google Apps Script URLs.
+    """
+    prov = (provider or "").strip().lower()
+    if prov == "gmail":
+        prov = "google"
+    em = (email_address or "").strip().lower()
+    dom = em.split("@")[-1] if "@" in em else ""
+    sh = (smtp_host or "").strip().lower()
+    ih = (imap_host or "").strip().lower()
+    wh = (webhook_url or "").strip().lower()
+
+    m365_consumer_doms = ("outlook.com", "hotmail.com", "live.com", "msn.com")
+    other_non_google_doms = ("yahoo.com", "ymail.com", "aol.com", "icloud.com", "me.com", "zoho.com", "proton.me", "protonmail.com")
+    if prov == "google":
+        if dom in m365_consumer_doms or dom.startswith("outlook.") or dom in other_non_google_doms:
+            raise ValueError(
+                f"Provider mismatch: '{em}' is not a Google/Gmail address. Enroll it under Microsoft 365 or Custom SMTP."
+            )
+        if any(tok in sh or tok in ih for tok in ("office365", "outlook.", "graph.microsoft.com")) or "logic.azure.com" in wh:
+            raise ValueError(
+                "Provider mismatch: Microsoft 365 servers/webhooks cannot be stored inside the Google / Gmail tab."
+            )
+    elif prov == "microsoft365":
+        if dom in ("gmail.com", "googlemail.com"):
+            raise ValueError(
+                f"Provider mismatch: '{em}' is a Gmail address. Configure it under the Google / Gmail tab."
+            )
+        if "gmail.com" in sh or "gmail.com" in ih or "script.google.com" in wh:
+            raise ValueError(
+                "Provider mismatch: Gmail hosts/Apps Script URLs cannot be stored inside the Microsoft 365 tab."
+            )
+    elif prov == "custom_smtp":
+        if dom in ("gmail.com", "googlemail.com"):
+            raise ValueError(
+                f"Provider mismatch: '{em}' is a Gmail address. Configure it under the Google / Gmail tab."
+            )
+        if "gmail.com" in sh or "gmail.com" in ih or "script.google.com" in wh:
+            raise ValueError(
+                "Provider mismatch: Gmail hosts/Apps Script URLs cannot be stored inside Custom SMTP."
+            )
 
 
 def _safe_mx_hints(domain: str) -> Dict[str, Any]:
@@ -957,7 +1010,15 @@ class InboxRotator:
                     enriched = []
                     for mmb in mongo_mailboxes:
                         safe_m = dict(mmb)
-                        if (safe_m.get("provider") or "").lower() == "microsoft365":
+                        safe_m["provider"] = detect_mailbox_provider(
+                            safe_m.get("email_address", ""),
+                            safe_m.get("provider"),
+                            safe_m.get("smtp_host", ""),
+                            safe_m.get("webhook_url", ""),
+                        )
+                        safe_m["workspace_mode"] = (safe_m.get("workspace_mode") or "google").strip().lower()
+                        safe_m.setdefault("inbound_webhook_url", "")
+                        if safe_m["provider"] == "microsoft365":
                             m365_defs = resolve_m365_defaults(safe_m.get("email_address", ""), safe_m)
                             safe_m["oauth_client_id"] = m365_defs["oauth_client_id"]
                             safe_m["oauth_tenant_id"] = m365_defs["oauth_tenant_id"]
@@ -1118,6 +1179,7 @@ class InboxRotator:
         oauth_tenant_id: str = "",
         smtp_security: str = "",
         imap_security: str = "",
+        inbound_webhook_url: str = "",
     ) -> Dict[str, Any]:
         """Enrolls a new multi-provider SMTP/IMAP mailbox profile bound to tenant_id, operator, and workspace_mode."""
         email = email_address.strip().lower()
@@ -1133,6 +1195,21 @@ class InboxRotator:
         if w_mode not in ("google", "bluebook", "linkedin", "all"):
             w_mode = "google"
 
+        eff_provider_check = detect_mailbox_provider(email, provider, smtp_host, webhook_url=webhook_url)
+        validate_mailbox_provider_email_isolation(
+            email_address=email,
+            provider=eff_provider_check,
+            smtp_host=smtp_host,
+            imap_host=imap_host,
+            webhook_url=webhook_url,
+        )
+        # Strip stale cross-provider host artifacts before resolving defaults
+        if eff_provider_check != "google":
+            if "gmail.com" in (smtp_host or "").lower():
+                smtp_host = ""
+            if "gmail.com" in (imap_host or "").lower():
+                imap_host = ""
+
         prov_defs = resolve_provider_defaults(
             email_address=email,
             provider=provider,
@@ -1144,6 +1221,7 @@ class InboxRotator:
         )
         eff_provider = prov_defs["provider"]
         eff_webhook = (webhook_url or "").strip()
+        eff_inbound_wh = (inbound_webhook_url or "").strip()
         eff_smtp_host = prov_defs["smtp_host"]
         eff_smtp_port = int(prov_defs["smtp_port"] or 587)
         eff_smtp_sec = (smtp_security or "").strip().lower() or ("ssl" if eff_smtp_port == 465 else ("https" if eff_smtp_port == 443 else "starttls"))
@@ -1241,6 +1319,7 @@ class InboxRotator:
                         "imap_username": eff_imap_user,
                         "imap_password": eff_imap_pwd,
                         "webhook_url": eff_webhook,
+                        "inbound_webhook_url": eff_inbound_wh,
                         "oauth_client_id": eff_oauth_client_id,
                         "oauth_client_secret": eff_oauth_client_secret,
                         "oauth_tenant_id": eff_oauth_tenant_id,
@@ -1277,6 +1356,7 @@ class InboxRotator:
             "imap_port": eff_imap_port,
             "imap_security": eff_imap_sec,
             "webhook_url": eff_webhook,
+            "inbound_webhook_url": eff_inbound_wh,
             "transport_mode": (
                 ("M365_WEBHOOK_443" if eff_webhook else "M365_HTTPS_443")
                 if eff_provider == "microsoft365"
