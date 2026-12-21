@@ -570,11 +570,13 @@ def send_m365_https_mail(
     body_text: str,
     reply_to: str = "",
     in_reply_to: str = "",
+    body_html: str = "",
 ) -> Dict[str, Any]:
     """
     Sends email via Microsoft 365 over HTTPS Port 443 (Graph sendMail -> EWS fallback).
     Never uses SMTP port 587 or external webhook URLs.
     """
+    from email.utils import make_msgid as _m365_msgid
     mb_id = mb.get("id") or mb.get("mailbox_id")
     from_email = (mb.get("email_address") or "").strip().lower()
     if not to_email or "@" not in to_email:
@@ -592,13 +594,18 @@ def send_m365_https_mail(
                 if (auth_mode == "GRAPH_APP_ONLY" and from_email)
                 else f"{M365_GRAPH_BASE}/me/sendMail"
             )
+            use_html = bool((body_html or "").strip())
             msg_obj: Dict[str, Any] = {
                 "subject": subject or "",
-                "body": {"contentType": "Text", "content": body_text or ""},
+                "body": {
+                    "contentType": "HTML" if use_html else "Text",
+                    "content": body_html if use_html else (body_text or ""),
+                },
                 "toRecipients": [{"emailAddress": {"address": to_email.strip()}}],
             }
-            if reply_to and reply_to.strip().lower() != from_email:
-                msg_obj["replyTo"] = [{"emailAddress": {"address": reply_to.strip()}}]
+            eff_reply_to = (reply_to or from_email).strip()
+            if eff_reply_to:
+                msg_obj["replyTo"] = [{"emailAddress": {"address": eff_reply_to}}]
             if in_reply_to:
                 msg_obj["internetMessageHeaders"] = [
                     {"name": "In-Reply-To", "value": in_reply_to.strip()},
@@ -615,7 +622,7 @@ def send_m365_https_mail(
                     "ok": True,
                     "transport": "M365_GRAPH_443",
                     "auth_mode": auth_mode,
-                    "message_id": f"<graph-{int(time.time() * 1000)}@{dom}>",
+                    "message_id": _m365_msgid(domain=dom),
                     "detail": f"Dispatched via Microsoft Graph API HTTPS 443 ({auth_mode})",
                 }
             # If 401 cached token expired mid-flight, clear token cache once

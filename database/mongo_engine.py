@@ -924,6 +924,8 @@ class MongoDatabaseEngine:
         tenant_id: Optional[str] = None,
         message_id: Optional[str] = None,
         workspace_mode: Optional[str] = None,
+        received_at: Optional[str] = None,
+        mailbox_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Persists incoming reply, hot-lead flags, reply snippet, and updated status
@@ -936,6 +938,7 @@ class MongoDatabaseEngine:
             return {"success": False, "reason": "NO_MONGO_CONNECTION"}
 
         now_iso = datetime.now(timezone.utc).isoformat()
+        eff_received_iso = (received_at or "").strip() or now_iso
         clean_email = (sender_email or "").strip().lower()
         owner = (owner_username or "").strip().lower()
         op_id = (operator_id or "").strip()
@@ -1083,7 +1086,7 @@ class MongoDatabaseEngine:
                 "subject": subject,
                 "body": latest_body,
                 "classification": classification,
-                "timestamp": now_iso,
+                "timestamp": eff_received_iso,
             })
 
         eff_mode = normalize_workspace_mode(workspace_mode or inferred_mode or (existing_rep or {}).get("workspace_mode"))
@@ -1100,7 +1103,7 @@ class MongoDatabaseEngine:
             "classification": classification,
             "is_hot_lead": 1 if effective_hot else 0,
             "status": status_str,
-            "received_at": now_iso,
+            "received_at": eff_received_iso,
             "operator_id": op_id,
             "owner_username": owner,
             "tenant_id": t_id,
@@ -1108,6 +1111,10 @@ class MongoDatabaseEngine:
             "updated_at": now_iso,
             "thread_history": existing_history,
         }
+        if mailbox_id:
+            reply_doc["mailbox_id"] = str(mailbox_id).strip()
+        elif existing_rep and existing_rep.get("mailbox_id"):
+            reply_doc["mailbox_id"] = existing_rep["mailbox_id"]
         if ai_suggested_reply:
             reply_doc["ai_suggested_reply"] = ai_suggested_reply
         elif existing_rep and existing_rep.get("ai_suggested_reply"):
@@ -1380,6 +1387,7 @@ class MongoDatabaseEngine:
         set_fields: Dict[str, Any] = {
             "email_address": clean_email,
             "last_reset_date": today_str,
+            "last_sent_at": now_iso,
             "updated_at": now_iso,
         }
         if mailbox_id:

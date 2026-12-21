@@ -512,6 +512,8 @@ class IMAPReplyListener:
         require_lead_match: bool = False,
         tenant_id: Optional[str] = None,
         default_workspace_mode: Optional[str] = None,
+        received_at: Optional[str] = None,
+        mailbox_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Processes an incoming response:
@@ -999,11 +1001,12 @@ class IMAPReplyListener:
             conn.commit()
 
         # Persist reply & status transitions directly into live MongoDB Atlas
+        persisted_mongo = False
         try:
             from database.mongo_engine import get_mongo_engine
             mongo = get_mongo_engine()
             if mongo and mongo.db is not None:
-                mongo.record_incoming_reply(
+                m_res = mongo.record_incoming_reply(
                     reply_id=reply_id,
                     queue_id=matching_qid,
                     lead_id=lead_id,
@@ -1021,9 +1024,12 @@ class IMAPReplyListener:
                     tenant_id=t_id,
                     message_id=message_id,
                     workspace_mode=reply_workspace_mode,
+                    received_at=received_at,
+                    mailbox_id=mailbox_id,
                 )
+                persisted_mongo = bool(m_res and m_res.get("success"))
         except Exception as mex:
-            pass
+            logger.warning(f"[REPLY_LISTENER] MongoDB reply persist error: {mex}")
 
         alert_msg = "STANDARD_REPLY"
         if effective_hot:
@@ -1045,6 +1051,9 @@ class IMAPReplyListener:
             "reply_snippet": snippet,
             "ai_suggested_reply": ai_reply,
             "operator_id": operator_id,
+            "workspace_mode": reply_workspace_mode,
+            "received_at": received_at or datetime.now(timezone.utc).isoformat(),
+            "persisted_in_mongodb": persisted_mongo,
             "alert": alert_msg,
             "blacklisted": classification in ("UNSUBSCRIBE", "BOUNCE")
         }
@@ -1285,11 +1294,28 @@ class IMAPReplyListener:
                     if not (mb.get("oauth_access_token") or mb.get("oauth_refresh_token")) and not (user and pwd):
                         continue
 
-            # M365 / Custom SMTP using Make.com Push Bridge without password/OAuth -> push-active (never scan imap.gmail.com)
+            # M365 / Custom SMTP using Make.com Push Bridge without password/OAuth -> surface live MongoDB webhook replies cleanly
             if mb_prov in ("microsoft365", "custom_smtp") and (mb.get("webhook_url") or "").strip():
                 if not (mb.get("oauth_access_token") or mb.get("oauth_refresh_token")) and not (user and pwd):
+                    wh_synced = 0
+                    try:
+                        from database.mongo_engine import get_mongo_engine as _mge_whp, build_mode_filter as _bmf_whp
+                        _mwh = _mge_whp()
+                        if _mwh and _mwh.db is not None:
+                            _wh_tf = _mwh._build_tenant_filter(owner_username=mb_owner, operator_id=op_id, tenant_id=mb_tid)
+                            _wh_parts: List[Dict[str, Any]] = []
+                            if _wh_tf:
+                                _wh_parts.append(_wh_tf)
+                            if mb.get("id"):
+                                _wh_parts.append({"$or": [{"mailbox_id": str(mb["id"])}, _bmf_whp(mb_mode)]})
+                            else:
+                                _wh_parts.append(_bmf_whp(mb_mode))
+                            _wh_q = {"$and": _wh_parts} if len(_wh_parts) > 1 else _wh_parts[0]
+                            wh_synced = int(_mwh.db.inbox_replies.count_documents(_wh_q))
+                    except Exception:
+                        wh_synced = 0
                     bridge_notes.append(
-                        f"{mb_email}: HTTPS Push Bridge active (POST /api/webhooks/inbound-reply/{mb.get('id', '')})."
+                        f"{mb_email}: HTTPS Push Bridge active ({wh_synced} synced reply thread(s) in MongoDB via POST /api/webhooks/inbound-reply/{mb.get('id', '')})."
                     )
                     continue
 

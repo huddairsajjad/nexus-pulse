@@ -1069,23 +1069,26 @@ class HumanApprovalGate:
                         WHERE (email_address = ? OR id = ?) AND is_active = 1 AND sent_today < daily_limit
                     """, (row["mailbox_used"], row["mailbox_used"])).fetchone()
 
-            if not mb_record:
-                mb_dyn = self.rotator.get_next_available_mailbox(
-                    operator_id=target_op,
-                    owner_username=target_owner,
-                    tenant_id=effective_tid,
-                    workspace_mode=row.get("workspace_mode"),
-                )
-                if mb_dyn:
-                    mb_record = conn.execute("""
+            mb_dyn = self.rotator.get_next_available_mailbox(
+                operator_id=target_op,
+                owner_username=target_owner,
+                tenant_id=effective_tid,
+                workspace_mode=row.get("workspace_mode"),
+            )
+            # True round-robin rotation: if another active mailbox in the same workspace pool has fewer sends today,
+            # automatically rotate to it instead of hammering the stale queue-time mailbox_used repeatedly.
+            if mb_dyn:
+                cur_sent = int(mb_record["sent_today"]) if mb_record is not None else 999999
+                dyn_sent = int(mb_dyn.get("sent_today", 0))
+                if (mb_record is None) or (dyn_sent < cur_sent):
+                    dyn_sql = conn.execute("""
                         SELECT id, email_address, display_name, domain, daily_limit, sent_today,
                                operator_id, owner_username, smtp_host, smtp_port, smtp_username, smtp_password,
                                COALESCE(webhook_url, '') as webhook_url, COALESCE(provider, '') as provider
                         FROM mailbox_rotator
                         WHERE id = ? AND is_active = 1 AND sent_today < daily_limit
                     """, (mb_dyn["id"],)).fetchone()
-                    if not mb_record and mb_dyn.get("email_address"):
-                        mb_record = mb_dyn
+                    mb_record = dyn_sql if dyn_sql else (mb_dyn if mb_dyn.get("email_address") else mb_record)
 
             # Enforce user-level daily Send Quota (FIX-QUOTA) before dispatch
             quota_uid = target_op or target_owner
@@ -1159,6 +1162,11 @@ class HumanApprovalGate:
                 msg_body = sanitized["body"]
                 if not re.search(r"reply\s+['\"]?stop['\"]?|prefer\s+(?:not|i\s+don'?t)|not\s+follow\s+up|won'?t\s+follow\s+up|shouldn'?t\s+reach\s+out|isn'?t\s+(?:relevant|a\s+fit)|opt[- ]?out|unsubscribe", msg_body, re.IGNORECASE):
                     msg_body = msg_body.rstrip() + "\n\nLet me know if you'd prefer I not follow up."
+                spam_audit = self.template_manager.analyze_spam_triggers(clean_subject, msg_body)
+                if not spam_audit.get("is_safe"):
+                    logger.warning(
+                        f"[DELIVERABILITY AUDIT] Queue {queue_id} score={spam_audit.get('score')}/100 warnings={spam_audit.get('warnings')}"
+                    )
                 recip_actual = recip_clean
                 tracking_id = row["tracking_id"] or str(uuid.uuid4())
                 env_webhook = (
@@ -1189,6 +1197,8 @@ class HumanApprovalGate:
 
                 def _build_mime(from_addr: str, disp: str, reply_addr: str) -> tuple[Any, str]:
                     m = MIMEMultipart("alternative")
+                    if "MIME-Version" not in m:
+                        m["MIME-Version"] = "1.0"
                     m["From"] = formataddr((disp, from_addr)) if disp else from_addr
                     r_addr = from_addr
                     m["Reply-To"] = formataddr((disp, r_addr)) if disp else r_addr
@@ -1196,8 +1206,7 @@ class HumanApprovalGate:
                     m["Subject"] = clean_subject
                     m["Date"] = formatdate(localtime=True)
                     dom_s = from_addr.split("@")[-1] if "@" in from_addr else "gmail.com"
-                    clean_tok = re.sub(r"[^a-zA-Z0-9]", "", str(tracking_id or ""))[:10] or uuid.uuid4().hex[:10]
-                    mid = f"<np.{int(time.time())}.{clean_tok}@{dom_s}>"
+                    mid = make_msgid(domain=dom_s)
                     m["Message-ID"] = mid
                     m.attach(MIMEText(msg_body, "plain", "utf-8"))
                     m.attach(MIMEText(html_body, "html", "utf-8"))
@@ -1255,6 +1264,10 @@ class HumanApprovalGate:
                     c_port = int(cand_mb.get("smtp_port") or 587)
                     c_sec = (cand_mb.get("smtp_security") or "").strip().lower()
                     c_user = (cand_mb.get("smtp_username") or "").strip() or c_sender
+                    # Ensure From address aligns with authenticated SMTP/Outlook account when smtp_username is a valid email on same domain
+                    if "@" in c_user and (not c_sender or c_sender.lower() != c_user.lower()):
+                        if not c_sender or (c_sender.split("@")[-1].lower() == c_user.split("@")[-1].lower()):
+                            c_sender = c_user
                     c_pwd = re.sub(r'\s+', '', cand_mb.get("smtp_password") or "")
                     c_wh = (cand_mb.get("webhook_url") or "").strip()
                     c_prov = (cand_mb.get("provider") or "google").strip().lower()
@@ -1278,6 +1291,7 @@ class HumanApprovalGate:
                             to_email=recip_actual,
                             subject=clean_subject,
                             body_text=msg_body,
+                            body_html=html_body,
                             reply_to=c_reply_to,
                             in_reply_to="",
                         )
@@ -1812,6 +1826,12 @@ class HumanApprovalGate:
 
         batch_start = time.monotonic()
         batch_budget_s = 42.0
+        last_used_mailbox = ""
+        is_test_env = bool(os.getenv("PYTEST_CURRENT_TEST") or os.getenv("NEXUS_TEST_MODE") or os.getenv("TESTING"))
+        min_same_delay = float(os.getenv("DISPATCH_SAME_INBOX_DELAY_MIN", "3.5" if bypass_window else "5.0"))
+        max_same_delay = float(os.getenv("DISPATCH_SAME_INBOX_DELAY_MAX", "6.5" if bypass_window else "10.0"))
+        min_rot_delay = float(os.getenv("DISPATCH_ROTATED_INBOX_DELAY_MIN", "1.5" if bypass_window else "2.5"))
+        max_rot_delay = float(os.getenv("DISPATCH_ROTATED_INBOX_DELAY_MAX", "3.0" if bypass_window else "5.0"))
         for idx, r in enumerate(rows):
             if (time.monotonic() - batch_start) >= batch_budget_s:
                 logger.info(f"[DISPATCH_READY_QUEUE] Reached {int(batch_budget_s)}s interactive batch budget after {len(dispatched)} sent; remaining stay retryable.")
@@ -1831,11 +1851,6 @@ class HumanApprovalGate:
             )
 
             if tz_eval["is_in_send_window"]:
-                # Fast interactive jitter pacing (avoids HTTP/Gateway TimeoutError on manual Dispatch Now)
-                is_test_env = bool(os.getenv("PYTEST_CURRENT_TEST") or os.getenv("NEXUS_TEST_MODE") or os.getenv("TESTING"))
-                if idx > 0 and not is_test_env:
-                    import random
-                    time.sleep(random.uniform(0.35, 0.85))
                 # Attempt dispatch with forwarded bypass_window flag
                 try:
                     res = self.dispatch_approved_outreach(
@@ -1845,13 +1860,22 @@ class HumanApprovalGate:
                         owner_username=r.get("owner_username") or owner or None
                     )
                     if res.get("success"):
+                        cur_mb = str(res.get("dispatched_via") or "").strip().lower()
+                        rotated_account = bool(last_used_mailbox and cur_mb and cur_mb != last_used_mailbox)
+                        last_used_mailbox = cur_mb or last_used_mailbox
                         dispatched.append({
                             "queue_id": q_id,
                             "recipient": recipient,
-                            "dispatched_via": res.get("dispatched_via")
+                            "dispatched_via": res.get("dispatched_via"),
+                            "rotated_mailbox": rotated_account,
                         })
-                        if idx < len(rows) - 1 and (time.monotonic() - batch_start) < (batch_budget_s - 5.0):
-                            delay = random.uniform(0.05, 0.1) if is_test_env else (random.uniform(0.4, 1.1) if bypass_window else random.uniform(3.0, 8.0))
+                        if idx < len(rows) - 1 and (time.monotonic() - batch_start) < (batch_budget_s - 6.0):
+                            if is_test_env:
+                                delay = random.uniform(0.02, 0.05)
+                            elif rotated_account:
+                                delay = random.uniform(min_rot_delay, max_rot_delay)
+                            else:
+                                delay = random.uniform(min_same_delay, max_same_delay)
                             time.sleep(delay)
                     else:
                         errors.append({

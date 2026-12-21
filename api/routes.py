@@ -524,6 +524,8 @@ class InboundReplyWebhookRequest(BaseModel):
     references: Optional[str] = ""
     message_id: Optional[str] = ""
     internetMessageId: Optional[str] = ""
+    receivedAt: Optional[str] = ""
+    receivedDateTime: Optional[str] = ""
     secret: Optional[str] = ""
 
 
@@ -3994,23 +3996,177 @@ def single_pipeline_card_action(queue_id: str, req: PipelineCardActionRequest, c
     return {"success": True, "queue_id": queue_id, "action": act, "status": new_status}
 
 
+_INBOUND_WEBHOOK_KNOWN_KEYS = (
+    "from", "from_email", "sender_email", "sender", "to_email", "to",
+    "subject", "body", "bodyPreview", "body_text", "body_html", "text", "html",
+    "receivedAt", "receivedDateTime", "received_at",
+    "in_reply_to", "references", "message_id", "internetMessageId",
+    "mailbox_id", "user_id", "secret",
+)
+
+
+def _normalize_webhook_timestamp(raw_ts: Any) -> str:
+    """Normalizes Make.com / Outlook receivedAt / receivedDateTime into canonical UTC ISO-8601."""
+    if not raw_ts:
+        return datetime.now(timezone.utc).isoformat()
+    s = str(raw_ts).strip()
+    if not s:
+        return datetime.now(timezone.utc).isoformat()
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+    except Exception:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        dt2 = parsedate_to_datetime(s)
+        if dt2.tzinfo is None:
+            dt2 = dt2.replace(tzinfo=timezone.utc)
+        return dt2.astimezone(timezone.utc).isoformat()
+    except Exception:
+        return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_tolerant_inbound_payload(raw_bytes: bytes, content_type: str = "", query_params: Optional[Dict[str, Any]] = None) -> tuple[Dict[str, Any], str]:
+    """
+    Fault-tolerant payload parser for Make.com + Outlook HTTPS webhooks.
+    Handles strict JSON, raw unescaped control chars/newlines (Outlook bodyPreview),
+    unescaped double quotes inside body/subject strings, form-urlencoded payloads, and query params.
+    """
+    raw_text = (raw_bytes or b"").decode("utf-8", errors="replace").lstrip("\ufeff").strip()
+    if not raw_text:
+        if query_params:
+            return dict(query_params), "query_params"
+        return {}, "empty"
+
+    ct_low = (content_type or "").lower()
+    if "application/x-www-form-urlencoded" in ct_low and not raw_text.startswith("{"):
+        import urllib.parse as _up_wh
+        parsed_qs = _up_wh.parse_qs(raw_text, keep_blank_values=True)
+        return {k: (v[0] if len(v) == 1 else v) for k, v in parsed_qs.items()}, "form_urlencoded"
+
+    # Pass 1: Strict standard JSON
+    try:
+        obj = json.loads(raw_text)
+        if isinstance(obj, dict):
+            return obj, "json_strict"
+        if isinstance(obj, list) and obj and isinstance(obj[0], dict):
+            return obj[0], "json_strict_array"
+    except Exception:
+        pass
+
+    # Pass 2: Relaxed JSON (allows raw unescaped \r, \n, \t inside JSON strings)
+    try:
+        obj = json.loads(raw_text, strict=False)
+        if isinstance(obj, dict):
+            return obj, "json_relaxed_ctrl"
+    except Exception:
+        pass
+
+    # Pass 3: Sanitize raw control chars & trailing commas, then retry JSON decode
+    try:
+        sanitized_txt = re.sub(r",(\s*[}\]])", r"\1", raw_text)
+        sanitized_txt = sanitized_txt.replace("\r\n", "\\n").replace("\r", "\\n").replace("\n", "\\n").replace("\t", "\\t")
+        sanitized_txt = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", sanitized_txt)
+        obj = json.loads(sanitized_txt, strict=False)
+        if isinstance(obj, dict):
+            return obj, "json_sanitized_ctrl"
+    except Exception:
+        pass
+
+    # Pass 4: Key-anchored tolerant extractor (survives unescaped double quotes & newlines inside Outlook bodyPreview)
+    key_alt = "|".join(re.escape(k) for k in _INBOUND_WEBHOOK_KNOWN_KEYS)
+    key_pattern = re.compile(rf'(?:^|[{{,\r\n\s])"({key_alt})"\s*:\s*', re.MULTILINE)
+    matches = list(key_pattern.finditer(raw_text))
+    if matches:
+        extracted: Dict[str, Any] = {}
+        end_limit = raw_text.rfind("}")
+        if end_limit == -1 or end_limit < matches[-1].end():
+            end_limit = len(raw_text)
+        for idx, m in enumerate(matches):
+            k_name = m.group(1)
+            val_start = m.end()
+            val_end = matches[idx + 1].start() if idx + 1 < len(matches) else end_limit
+            raw_val = raw_text[val_start:val_end].strip()
+            # Trim trailing comma left before next key
+            while raw_val.endswith(","):
+                raw_val = raw_val[:-1].rstrip()
+            if not raw_val or raw_val.lower() == "null":
+                extracted[k_name] = ""
+                continue
+            if raw_val.startswith("{") or raw_val.startswith("["):
+                try:
+                    extracted[k_name] = json.loads(raw_val, strict=False)
+                    continue
+                except Exception:
+                    pass
+            if raw_val.startswith('"') and raw_val.endswith('"') and len(raw_val) >= 2:
+                inner = raw_val[1:-1]
+                inner = (
+                    inner.replace("\\r\\n", "\n")
+                    .replace("\\n", "\n")
+                    .replace("\\r", "\n")
+                    .replace("\\t", "\t")
+                    .replace('\\"', '"')
+                    .replace("\\\\", "\\")
+                )
+                extracted[k_name] = inner
+            else:
+                extracted[k_name] = raw_val.strip('"').strip()
+        if extracted:
+            return extracted, "tolerant_key_extractor"
+
+    # Pass 5: Query string fallback or raw text capture
+    if "=" in raw_text and "&" in raw_text and not raw_text.startswith("{"):
+        import urllib.parse as _up_wh2
+        parsed_qs = _up_wh2.parse_qs(raw_text, keep_blank_values=True)
+        if parsed_qs:
+            return {k: (v[0] if len(v) == 1 else v) for k, v in parsed_qs.items()}, "form_fallback"
+
+    return {"raw_unparsed_body": raw_text}, "raw_fallback"
+
+
 @router.post("/webhooks/inbound-reply/{mailbox_id}")
 @router.post("/webhooks/inbound-reply")
-def ingest_inbound_reply_webhook(
-    req: InboundReplyWebhookRequest,
+async def ingest_inbound_reply_webhook(
+    request: Request,
     mailbox_id: Optional[str] = None,
     user_id: Optional[str] = Query(None),
     token_secret: Optional[str] = Query(None),
 ):
     """
-    Per-user isolated HTTPS inbound reply webhook (Port 443) for Microsoft 365 / Custom SMTP bridges
-    (e.g. Microsoft Power Automate or Make.com). Resolves mailbox_id / user_id strictly in live MongoDB
-    so replies route exclusively to that owner's Hot Leads and Pipeline without cross-user mixing.
+    Per-user isolated HTTPS inbound reply webhook (Port 443) for Make.com + Outlook / Microsoft 365
+    and Custom SMTP bridges. Fault-tolerantly parses `{ "from", "subject", "body", "receivedAt" }`
+    even when Outlook `bodyPreview` contains unescaped quotes, raw line breaks, or special characters,
+    persists live to MongoDB `inbox_replies`, and links replies to the owner's Pipeline & Hot Leads.
     """
-    eff_mb_id = (mailbox_id or req.mailbox_id or "").strip()
-    eff_uid = (user_id or req.user_id or "").strip()
-    eff_to = (req.to_email or "").strip().lower()
+    raw_bytes = await request.body()
+    content_type = request.headers.get("content-type", "")
+    query_dict = dict(request.query_params)
+    payload, parse_mode = _parse_tolerant_inbound_payload(raw_bytes, content_type=content_type, query_params=query_dict)
+
+    if parse_mode == "raw_fallback":
+        logger.error(
+            f"[INBOUND_WEBHOOK] Unparseable payload for mailbox_id='{mailbox_id}' "
+            f"content_type='{content_type}' bytes={len(raw_bytes)} preview={raw_bytes[:200]!r}"
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="Could not parse inbound webhook payload. Send JSON with {from, subject, body, receivedAt}.",
+        )
+    if parse_mode not in ("json_strict", "json_strict_array"):
+        logger.info(
+            f"[INBOUND_WEBHOOK] Recovered non-strict payload via '{parse_mode}' for mailbox_id='{mailbox_id}' "
+            f"(keys={list(payload.keys())}, bytes={len(raw_bytes)})"
+        )
+
+    eff_mb_id = (mailbox_id or str(payload.get("mailbox_id") or "")).strip()
+    eff_uid = (user_id or str(payload.get("user_id") or "")).strip()
+    eff_to = str(payload.get("to_email") or payload.get("to") or "").strip().lower()
     if not eff_mb_id and not (eff_to and eff_uid):
+        logger.error(f"[INBOUND_WEBHOOK] Missing mailbox_id and user_id+to_email (parse_mode={parse_mode}, keys={list(payload.keys())})")
         raise HTTPException(status_code=400, detail="mailbox_id (or user_id + to_email) is required for isolated reply routing.")
 
     mb_doc: Optional[Dict[str, Any]] = None
@@ -4027,7 +4183,8 @@ def ingest_inbound_reply_webhook(
             if mb_doc:
                 mb_doc = dict(mb_doc)
                 mb_doc.pop("_id", None)
-    except Exception:
+    except Exception as _mb_ex:
+        logger.error(f"[INBOUND_WEBHOOK] MongoDB mailbox lookup error for mailbox_id='{eff_mb_id}': {_mb_ex}")
         mb_doc = None
 
     if not mb_doc:
@@ -4043,86 +4200,144 @@ def ingest_inbound_reply_webhook(
                 mb_doc = dict(srow)
 
     if not mb_doc:
-        raise HTTPException(status_code=404, detail="Target mailbox not found for inbound reply webhook.")
+        logger.error(f"[INBOUND_WEBHOOK] Target mailbox not found: mailbox_id='{eff_mb_id}', to='{eff_to}'")
+        raise HTTPException(status_code=404, detail=f"Target mailbox '{eff_mb_id or eff_to}' not found for inbound reply webhook.")
 
     mb_op = str(mb_doc.get("operator_id") or "").strip()
     mb_tid = str(mb_doc.get("tenant_id") or mb_op).strip()
     mb_owner = str(mb_doc.get("owner_username") or "").strip().lower()
+    resolved_mb_id = str(mb_doc.get("id") or mb_doc.get("mailbox_id") or eff_mb_id).strip()
 
     # Enforce strict per-user isolation if user_id was supplied
     if eff_uid:
         allowed_ids = {v for v in (mb_op, mb_tid, mb_owner) if v}
         if eff_uid not in allowed_ids and eff_uid.lower() not in allowed_ids:
+            logger.error(f"[INBOUND_WEBHOOK] Forbidden user_id='{eff_uid}' for mailbox_id='{resolved_mb_id}'")
             raise HTTPException(status_code=403, detail="Forbidden: mailbox_id does not belong to the supplied user_id.")
 
     # Optional per-mailbox or server shared webhook secret verification
     expected_sec = (mb_doc.get("webhook_secret") or os.getenv("INBOUND_WEBHOOK_SECRET", "")).strip()
-    supplied_sec = (req.secret or token_secret or "").strip()
+    supplied_sec = (str(payload.get("secret") or "") or token_secret or request.headers.get("x-webhook-secret", "")).strip()
     if expected_sec and supplied_sec != expected_sec:
+        logger.error(f"[INBOUND_WEBHOOK] Secret mismatch for mailbox_id='{resolved_mb_id}'")
         raise HTTPException(status_code=403, detail="Invalid inbound webhook secret.")
 
-    # Extract sender & body flexibly across clean schema + Make.com Outlook Watch Messages raw objects
-    extra_fields = getattr(req, "model_extra", None) or {}
-    raw_from = req.from_email or req.sender_email or req.sender or extra_fields.get("from") or ""
+    # Extract sender flexibly across {from}, {from_email}, {sender_email}, {sender}, and Make.com nested emailAddress objects
+    raw_from = (
+        payload.get("from_email")
+        or payload.get("sender_email")
+        or payload.get("sender")
+        or payload.get("from")
+        or ""
+    )
     if isinstance(raw_from, dict):
-        raw_from = (raw_from.get("emailAddress") or {}).get("address") or raw_from.get("address") or ""
+        raw_from = (raw_from.get("emailAddress") or {}).get("address") or raw_from.get("address") or raw_from.get("email") or ""
     sender_em = str(raw_from or "").strip().lower()
     if "<" in sender_em and ">" in sender_em:
         from email.utils import parseaddr as _pa_wh
         _, _pa_addr = _pa_wh(sender_em)
         if _pa_addr:
             sender_em = _pa_addr.strip().lower()
+    if "@" not in sender_em and sender_em:
+        _em_in_from = re.search(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+", sender_em)
+        if _em_in_from:
+            sender_em = _em_in_from.group(0).strip().lower()
     if not sender_em or "@" not in sender_em:
-        raise HTTPException(status_code=400, detail="Valid from_email (or sender_email) is required.")
+        logger.error(
+            f"[INBOUND_WEBHOOK] Missing valid sender email for mailbox_id='{resolved_mb_id}' "
+            f"(parse_mode={parse_mode}, raw_from={raw_from!r}, keys={list(payload.keys())})"
+        )
+        raise HTTPException(status_code=400, detail="Valid 'from' / 'from_email' / 'sender_email' address is required.")
 
-    raw_b_val = req.body
+    raw_b_val = payload.get("body")
     if isinstance(raw_b_val, dict):
         raw_b_val = raw_b_val.get("content") or raw_b_val.get("text") or ""
-    raw_body = str(raw_b_val or req.text or req.bodyPreview or extra_fields.get("body_text") or "").strip()
-    html_src = req.html or extra_fields.get("body_html") or (raw_body if ("<html" in raw_body.lower() or "<div" in raw_body.lower() or "<p>" in raw_body.lower()) else "")
+    raw_body = str(
+        raw_b_val
+        or payload.get("text")
+        or payload.get("bodyPreview")
+        or payload.get("body_text")
+        or ""
+    ).strip()
+    html_src = str(
+        payload.get("html")
+        or payload.get("body_html")
+        or (raw_body if ("<html" in raw_body.lower() or "<div" in raw_body.lower() or "<p>" in raw_body.lower() or "<br" in raw_body.lower()) else "")
+    )
     if (not raw_body or raw_body == html_src) and html_src:
         import html as _h_wh
-        txt_h = re.sub(r"<br\s*/?>|</p>|</div>", "\n", str(html_src), flags=re.IGNORECASE)
+        txt_h = re.sub(r"<style[^>]*>.*?</style>|<script[^>]*>.*?</script>", " ", html_src, flags=re.IGNORECASE | re.DOTALL)
+        txt_h = re.sub(r"<br\s*/?>|</p>|</div>|</tr>|</li>", "\n", txt_h, flags=re.IGNORECASE)
         txt_h = re.sub(r"<[^>]+>", " ", txt_h)
-        raw_body = _h_wh.unescape(txt_h).strip()
+        raw_body = re.sub(r"\n{3,}", "\n\n", _h_wh.unescape(txt_h)).strip()
     if not raw_body:
         raw_body = "(Empty reply body)"
 
-    mb_w_mode = (mb_doc.get("workspace_mode") or "google").strip().lower() or "google"
-    listener = get_reply_listener()
-    proc = listener.process_incoming_reply(
-        sender_email=sender_em,
-        subject=(req.subject or "Re: Inquiry").strip(),
-        body=raw_body,
-        operator_id=mb_op or mb_tid,
-        in_reply_to=(req.in_reply_to or "").strip(),
-        references=(req.references or "").strip(),
-        message_id=(req.message_id or req.internetMessageId or "").strip(),
-        owner_username=mb_owner,
-        require_lead_match=False,
-        tenant_id=mb_tid or mb_op,
-        default_workspace_mode=mb_w_mode,
+    subj_clean = str(payload.get("subject") or "Re: Inquiry").strip() or "Re: Inquiry"
+    received_iso = _normalize_webhook_timestamp(
+        payload.get("receivedAt") or payload.get("receivedDateTime") or payload.get("received_at")
     )
+    msg_id_val = str(payload.get("message_id") or payload.get("internetMessageId") or "").strip()
+    in_reply_to_val = str(payload.get("in_reply_to") or "").strip()
+    refs_val = str(payload.get("references") or "").strip()
+
+    mb_w_mode = (mb_doc.get("workspace_mode") or "google").strip().lower() or "google"
+    try:
+        listener = get_reply_listener()
+        proc = listener.process_incoming_reply(
+            sender_email=sender_em,
+            subject=subj_clean,
+            body=raw_body,
+            operator_id=mb_op or mb_tid,
+            in_reply_to=in_reply_to_val,
+            references=refs_val,
+            message_id=msg_id_val,
+            owner_username=mb_owner,
+            require_lead_match=False,
+            tenant_id=mb_tid or mb_op,
+            default_workspace_mode=mb_w_mode,
+            received_at=received_iso,
+            mailbox_id=resolved_mb_id,
+        )
+    except Exception as _proc_err:
+        logger.error(
+            f"[INBOUND_WEBHOOK] Processing failure for mailbox_id='{resolved_mb_id}' sender='{sender_em}': {_proc_err}",
+            exc_info=True,
+        )
+        raise HTTPException(status_code=500, detail=f"Failed to process inbound reply: {_proc_err}")
+
     try:
         get_mongo_engine().log_audit_event(
             action="INBOUND_WEBHOOK_REPLY",
             operator_id=mb_op or mb_tid,
             owner_username=mb_owner,
-            detail=f"Inbound webhook reply from {sender_em} -> mailbox {mb_doc.get('id') or eff_mb_id} ({proc.get('classification')})",
+            detail=f"Inbound webhook reply ({parse_mode}) from {sender_em} -> mailbox {resolved_mb_id} ({proc.get('classification')})",
             tenant_id=mb_tid or mb_op,
         )
     except Exception:
         pass
 
+    logger.info(
+        f"[INBOUND_WEBHOOK] ✓ Saved reply_id={proc.get('reply_id')} mailbox={resolved_mb_id} "
+        f"from={sender_em} mode={mb_w_mode} class={proc.get('classification')} parse_mode={parse_mode}"
+    )
+
     return {
         "success": True,
-        "mailbox_id": mb_doc.get("id") or mb_doc.get("mailbox_id") or eff_mb_id,
+        "status": "saved",
+        "mailbox_id": resolved_mb_id,
         "user_id": mb_op or mb_tid,
+        "workspace_mode": proc.get("workspace_mode") or mb_w_mode,
+        "sender_email": sender_em,
+        "subject": subj_clean,
+        "received_at": proc.get("received_at") or received_iso,
         "reply_id": proc.get("reply_id"),
         "matched_queue_id": proc.get("matched_queue_id"),
         "matched_lead_id": proc.get("matched_lead_id"),
         "classification": proc.get("classification"),
         "is_hot_lead": bool(proc.get("is_hot_lead")),
+        "parse_mode": parse_mode,
+        "persisted_in_mongodb": bool(proc.get("persisted_in_mongodb", True)),
     }
 
 
@@ -4888,7 +5103,7 @@ async def _run_scrape_job(
 
     try:
         start_time = time.time()
-        timeout_budget = max(240.0, min(600.0, 90.0 + limit * 4.0))
+        timeout_budget = max(240.0, min(600.0, 120.0 + limit * 4.5))
 
         # Combine explicit seed/target URLs if provided
         initial_seeds = [u.strip() for u in (req.target_urls or []) if u.strip()]
@@ -4955,36 +5170,56 @@ async def _run_scrape_job(
         synonym_idx = 0
         if mode == "bluebook":
             _us_state_cities = {
-                "alabama": ["Birmingham", "Huntsville", "Mobile", "Montgomery"],
-                "arizona": ["Phoenix", "Tucson", "Mesa", "Scottsdale"],
-                "california": ["Los Angeles", "San Francisco", "San Diego", "San Jose", "Sacramento"],
-                "colorado": ["Denver", "Colorado Springs", "Aurora", "Fort Collins"],
-                "connecticut": ["Hartford", "Stamford", "New Haven", "Bridgeport"],
-                "florida": ["Miami", "Tampa", "Orlando", "Jacksonville", "Fort Lauderdale"],
-                "georgia": ["Atlanta", "Savannah", "Augusta", "Marietta"],
-                "illinois": ["Chicago", "Aurora", "Naperville", "Rockford"],
-                "indiana": ["Indianapolis", "Fort Wayne", "Evansville", "South Bend"],
-                "louisiana": ["New Orleans", "Baton Rouge", "Shreveport", "Lafayette"],
-                "maryland": ["Baltimore", "Rockville", "Columbia", "Annapolis"],
-                "massachusetts": ["Boston", "Worcester", "Cambridge", "Springfield"],
-                "michigan": ["Detroit", "Grand Rapids", "Ann Arbor", "Lansing"],
-                "minnesota": ["Minneapolis", "Saint Paul", "Rochester", "Duluth"],
-                "missouri": ["Kansas City", "St. Louis", "Springfield", "Columbia"],
-                "nevada": ["Las Vegas", "Henderson", "Reno", "Sparks"],
-                "new jersey": ["Newark", "Jersey City", "Edison", "Trenton"],
-                "new york": ["New York", "Buffalo", "Rochester", "Albany", "Syracuse"],
-                "north carolina": ["Charlotte", "Raleigh", "Durham", "Greensboro"],
-                "ohio": ["Columbus", "Cleveland", "Cincinnati", "Toledo"],
+                "alabama": ["Birmingham", "Huntsville", "Mobile", "Montgomery", "Tuscaloosa"],
+                "alaska": ["Anchorage", "Fairbanks", "Juneau", "Wasilla"],
+                "arizona": ["Phoenix", "Tucson", "Mesa", "Scottsdale", "Chandler"],
+                "arkansas": ["Little Rock", "Fayetteville", "Fort Smith", "Springdale", "Bentonville"],
+                "california": ["Los Angeles", "San Francisco", "San Diego", "San Jose", "Sacramento", "Oakland", "Irvine"],
+                "colorado": ["Denver", "Colorado Springs", "Aurora", "Fort Collins", "Boulder"],
+                "connecticut": ["Hartford", "Stamford", "New Haven", "Bridgeport", "Waterbury"],
+                "delaware": ["Wilmington", "Dover", "Newark", "Middletown"],
+                "florida": ["Miami", "Tampa", "Orlando", "Jacksonville", "Fort Lauderdale", "West Palm Beach"],
+                "georgia": ["Atlanta", "Savannah", "Augusta", "Marietta", "Columbus", "Alpharetta"],
+                "hawaii": ["Honolulu", "Hilo", "Kailua", "Kapolei"],
+                "idaho": ["Boise", "Meridian", "Nampa", "Idaho Falls", "Coeur d'Alene"],
+                "illinois": ["Chicago", "Aurora", "Naperville", "Rockford", "Joliet", "Springfield"],
+                "indiana": ["Indianapolis", "Fort Wayne", "Evansville", "South Bend", "Carmel"],
+                "iowa": ["Des Moines", "Cedar Rapids", "Davenport", "Sioux City", "Iowa City"],
+                "kansas": ["Wichita", "Overland Park", "Kansas City", "Topeka", "Olathe"],
+                "kentucky": ["Louisville", "Lexington", "Bowling Green", "Owensboro", "Covington"],
+                "louisiana": ["New Orleans", "Baton Rouge", "Shreveport", "Lafayette", "Lake Charles"],
+                "maine": ["Portland", "Lewiston", "Bangor", "South Portland", "Augusta"],
+                "maryland": ["Baltimore", "Rockville", "Columbia", "Silver Spring", "Annapolis"],
+                "massachusetts": ["Boston", "Worcester", "Cambridge", "Springfield", "Lowell"],
+                "michigan": ["Detroit", "Grand Rapids", "Ann Arbor", "Lansing", "Troy"],
+                "minnesota": ["Minneapolis", "Saint Paul", "Rochester", "Duluth", "Bloomington"],
+                "mississippi": ["Jackson", "Gulfport", "Southaven", "Biloxi", "Hattiesburg"],
+                "missouri": ["Kansas City", "St. Louis", "Springfield", "Columbia", "Independence"],
+                "montana": ["Billings", "Missoula", "Great Falls", "Bozeman", "Helena"],
+                "nebraska": ["Omaha", "Lincoln", "Bellevue", "Grand Island"],
+                "nevada": ["Las Vegas", "Henderson", "Reno", "Sparks", "Carson City"],
+                "new hampshire": ["Manchester", "Nashua", "Concord", "Portsmouth"],
+                "new jersey": ["Newark", "Jersey City", "Edison", "Trenton", "Princeton", "Hoboken"],
+                "new mexico": ["Albuquerque", "Santa Fe", "Las Cruces", "Rio Rancho"],
+                "new york": ["New York", "Buffalo", "Rochester", "Albany", "Syracuse", "White Plains"],
+                "north carolina": ["Charlotte", "Raleigh", "Durham", "Greensboro", "Winston-Salem"],
+                "north dakota": ["Fargo", "Bismarck", "Grand Forks", "Minot"],
+                "ohio": ["Columbus", "Cleveland", "Cincinnati", "Toledo", "Akron"],
                 "oklahoma": ["Oklahoma City", "Tulsa", "Norman", "Broken Arrow"],
-                "oregon": ["Portland", "Eugene", "Salem", "Bend"],
-                "pennsylvania": ["Philadelphia", "Pittsburgh", "Allentown", "Harrisburg"],
-                "south carolina": ["Charleston", "Columbia", "Greenville", "Mount Pleasant"],
-                "tennessee": ["Nashville", "Memphis", "Knoxville", "Chattanooga"],
-                "texas": ["Houston", "Dallas", "Austin", "San Antonio", "Fort Worth", "El Paso"],
-                "utah": ["Salt Lake City", "Provo", "West Valley City", "Ogden"],
-                "virginia": ["Richmond", "Virginia Beach", "Arlington", "Norfolk"],
-                "washington": ["Seattle", "Tacoma", "Bellevue", "Spokane"],
-                "wisconsin": ["Milwaukee", "Madison", "Green Bay", "Kenosha"],
+                "oregon": ["Portland", "Eugene", "Salem", "Bend", "Beaverton"],
+                "pennsylvania": ["Philadelphia", "Pittsburgh", "Allentown", "Harrisburg", "Lancaster"],
+                "rhode island": ["Providence", "Warwick", "Cranston", "Pawtucket"],
+                "south carolina": ["Charleston", "Columbia", "Greenville", "Mount Pleasant", "Spartanburg"],
+                "south dakota": ["Sioux Falls", "Rapid City", "Aberdeen", "Brookings"],
+                "tennessee": ["Nashville", "Memphis", "Knoxville", "Chattanooga", "Franklin"],
+                "texas": ["Houston", "Dallas", "Austin", "San Antonio", "Fort Worth", "El Paso", "Plano"],
+                "utah": ["Salt Lake City", "Provo", "West Valley City", "Ogden", "Lehi"],
+                "vermont": ["Burlington", "South Burlington", "Rutland", "Montpelier"],
+                "virginia": ["Richmond", "Virginia Beach", "Arlington", "Norfolk", "Alexandria", "Tysons"],
+                "washington": ["Seattle", "Tacoma", "Bellevue", "Spokane", "Vancouver", "Redmond"],
+                "west virginia": ["Charleston", "Huntington", "Morgantown", "Parkersburg"],
+                "wisconsin": ["Milwaukee", "Madison", "Green Bay", "Kenosha", "Appleton"],
+                "wyoming": ["Cheyenne", "Casper", "Laramie", "Gillette", "Jackson"],
             }
             st_cities = list(_us_state_cities.get(state_str.lower(), [
                 "Houston", "Dallas", "Austin", "Miami", "Atlanta", "Chicago", "Phoenix", "Los Angeles", "Denver", "Charlotte"
@@ -4995,6 +5230,9 @@ async def _run_scrape_job(
         adj_idx = 0
         broad_fallback_used = False
         bluebook_web_fallback_used = False
+        linkedin_people_fallback_used = False
+        linkedin_web_fallback_used = False
+        google_extended_fallback_used = False
 
         async def _scrape_candidate(url: str):
             nonlocal total_emails_extracted
@@ -5043,6 +5281,13 @@ async def _run_scrape_job(
                     return
                 _stop_check = lambda: _cancelled() or len(verified_leads) >= limit
                 if mode == "google":
+                    import inspect as _sc_inspect
+                    _sc_sig = _sc_inspect.signature(scraper.scrape_url)
+                    _sc_extra = (
+                        {"discovery_agent": discovery_agent}
+                        if ("discovery_agent" in _sc_sig.parameters or any(p.kind == _sc_inspect.Parameter.VAR_KEYWORD for p in _sc_sig.parameters.values()))
+                        else {}
+                    )
                     lead = await scraper.scrape_url(
                         url=clean_url,
                         country=country,
@@ -5050,6 +5295,7 @@ async def _run_scrape_job(
                         niche=niche,
                         is_cancelled=_stop_check,
                         known_metadata=known_meta,
+                        **_sc_extra,
                     )
                 else:
                     lead = await scraper.scrape_mode_candidate(
@@ -5256,7 +5502,7 @@ async def _run_scrape_job(
                     while candidate_domains_queue and not _cancelled() and len(verified_leads) < limit and (time.time() - start_time < timeout_budget):
                         u = candidate_domains_queue.pop(0)
                         try:
-                            await asyncio.wait_for(_scrape_candidate(u), timeout=20.0)
+                            await asyncio.wait_for(_scrape_candidate(u), timeout=26.0)
                         except asyncio.TimeoutError:
                             logger.debug(f"[HUNT:{job_id}] Candidate timeout skipped safely: {u}")
                         except Exception as _w_err:
@@ -5280,6 +5526,7 @@ async def _run_scrape_job(
             # Need more candidate domains — fetch next discovery batch
             next_queries: List[str] = []
             discovery_mode_for_batch = mode
+            effective_li_type_for_batch = linkedin_type
             if query_batches:
                 next_queries = query_batches.pop(0)
             elif synonym_idx < len(niche_synonyms):
@@ -5338,6 +5585,39 @@ async def _run_scrape_job(
                     {"query": f"{clean_bn} contractors {bb_loc} official website contact"},
                     {"query": f"{clean_bn} subcontractors {bb_loc} estimating email"},
                     {"query": f"commercial {clean_bn} companies {bb_loc} United States contact"},
+                    {"query": f"{clean_bn} builders {bb_loc} info email"},
+                ]
+            elif mode == "linkedin" and not linkedin_people_fallback_used:
+                linkedin_people_fallback_used = True
+                fallback_triggered = True
+                alt_li_type = "people" if linkedin_type.lower() in ("company", "companies", "organization", "business", "agency") else "company"
+                effective_li_type_for_batch = alt_li_type
+                fallback_source = f"linkedin_cross_type:{alt_li_type}"
+                loc_combo = " ".join(p for p in (city_override, state_str, country) if p).strip()
+                next_queries = SearchDiscoveryAgent.build_linkedin_queries(alt_li_type, job_title, niche, loc_combo)
+            elif mode == "linkedin" and not linkedin_web_fallback_used:
+                linkedin_web_fallback_used = True
+                fallback_triggered = True
+                fallback_source = f"linkedin_b2b_direct:{city_override or state_str or country}"
+                discovery_mode_for_batch = "google"
+                clean_bn = " ".join(re.sub(r'[&"\(\)]+', " ", niche).split())
+                li_loc = " ".join(p for p in (city_override, state_str, country) if p).strip()
+                next_queries = [
+                    {"query": f"{clean_bn} companies {li_loc} official website contact"},
+                    {"query": f"{clean_bn} contractors {li_loc} email"},
+                    {"query": f"{clean_bn} firms {country} estimating contact"},
+                    {"query": f"commercial {clean_bn} {country} team email"},
+                ]
+            elif mode == "google" and not google_extended_fallback_used:
+                google_extended_fallback_used = True
+                fallback_triggered = True
+                fallback_source = f"google_extended_national:{country}"
+                clean_bn = " ".join(re.sub(r'[&"\(\)]+', " ", niche).split())
+                next_queries = [
+                    {"query": f"{clean_bn} firms {country} official website email"},
+                    {"query": f"{clean_bn} builders {country} estimating contact"},
+                    {"query": f"{clean_bn} specialists {country} info sales contact"},
+                    {"query": f"{clean_bn} projects {country} company email"},
                 ]
             else:
                 # All queries and fallbacks exhausted
@@ -5398,7 +5678,7 @@ async def _run_scrape_job(
                             is_cancelled=_disc_stop,
                             workspace_mode=discovery_mode_for_batch,
                             state=state_str,
-                            linkedin_target_type=linkedin_type,
+                            linkedin_target_type=effective_li_type_for_batch,
                             job_title=job_title,
                             **_prog_kw,
                         )
@@ -5432,8 +5712,18 @@ async def _run_scrape_job(
                 logger.info(f"[HUNT:{job_id}] Added {len(new_candidates)} fresh candidates (queue size: {len(candidate_domains_queue)})")
                 print(f"[HUNT:{job_id}] 📋 CANDIDATES +{len(new_candidates)} new | queue={len(candidate_domains_queue)} | total_found={total_domains_found} | verified={len(verified_leads)}/{limit}", flush=True)
 
-                # If discovery returned 0 candidates on this batch and queue empty, continue to next query
-                if not candidate_domains_queue and not query_batches and synonym_idx >= len(niche_synonyms) and adj_idx >= len(adjacent_cities) and broad_fallback_used and (mode != "bluebook" or bluebook_web_fallback_used):
+                # If discovery returned 0 candidates on this batch and queue empty, continue to next fallback tier
+                _all_tiers_done = (
+                    not candidate_domains_queue
+                    and not query_batches
+                    and synonym_idx >= len(niche_synonyms)
+                    and adj_idx >= len(adjacent_cities)
+                    and broad_fallback_used
+                    and (mode != "bluebook" or bluebook_web_fallback_used)
+                    and (mode != "linkedin" or (linkedin_people_fallback_used and linkedin_web_fallback_used))
+                    and (mode != "google" or google_extended_fallback_used)
+                )
+                if _all_tiers_done:
                     break
 
         # Flush CSV/XLSX partition exports once for all touched partitions

@@ -2903,6 +2903,191 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
             self.assertIn(marker, app_txt)
         self.assertNotIn(".toUpperCase().strip()", app_txt)
 
+    def test_27_deliverability_headers_make_unescaped_webhook_and_3mode_yield(self):
+        import asyncio
+        import email as _py_email
+        from core.agents.scraper_agent import DeepScraperAgent, SearchDiscoveryAgent
+
+        # 1. Expanded anti-spam detector + sanitizer
+        audit = self.tpl_mgr.analyze_spam_triggers(
+            "FREE URGENT OFFER!!!",
+            "<table><tr><td>ACT NOW $$$ visit https://a.test and https://b.test</td></tr></table>",
+        )
+        self.assertFalse(audit["is_safe"])
+        self.assertTrue(any("Excessive links" in w for w in audit["warnings"]), audit["warnings"])
+        self.assertTrue(any("Heavy HTML" in w for w in audit["warnings"]), audit["warnings"])
+        self.assertTrue(any("opt-out" in w.lower() for w in audit["warnings"]), audit["warnings"])
+
+        san = self.tpl_mgr.sanitize_content(
+            "URGENT COMMERCIAL ESTIMATING!!!",
+            "Hello B2B HVAC team, we offer AMAZING GUARANTEED estimating $$$.",
+        )
+        self.assertNotIn("!!!", san["subject"])
+        self.assertIn("B2B", san["body"])
+        self.assertIn("HVAC", san["body"])
+        self.assertNotIn("AMAZING", san["body"])
+        self.assertNotIn("$$$", san["body"])
+
+        # 2. Outgoing SMTP MIME headers (From, Reply-To, Message-ID, Date, MIME-Version, multipart/alternative text+html)
+        mb_a = self.rotator.enroll_mailbox(
+            email_address=f"sender_a_{self.tag}@outlook.com",
+            display_name="H.Huddair",
+            daily_limit=40,
+            operator_id=self.admin_id,
+            owner_username=self.admin_user,
+            smtp_host="smtp-mail.outlook.com",
+            smtp_port=587,
+            smtp_password="app-password-a",
+            tenant_id=self.admin_id,
+            provider="custom_smtp",
+            workspace_mode="google",
+        )
+        mb_b = self.rotator.enroll_mailbox(
+            email_address=f"sender_b_{self.tag}@outlook.com",
+            display_name="H.Huddair",
+            daily_limit=40,
+            operator_id=self.admin_id,
+            owner_username=self.admin_user,
+            smtp_host="smtp-mail.outlook.com",
+            smtp_port=587,
+            smtp_password="app-password-b",
+            tenant_id=self.admin_id,
+            provider="custom_smtp",
+            workspace_mode="google",
+        )
+        q1 = self.gate.queue_outreach(
+            lead_id=f"l_deliv1_{self.tag}", company_name="Alpha Steel LLC", recipient=f"bid1_{self.tag}@alphasteel-tx.com",
+            country="United States", niche="Structural Steel", operator_id=self.admin_id, owner_username=self.admin_user,
+            tenant_id=self.admin_id, workspace_mode="google",
+        )
+        q2 = self.gate.queue_outreach(
+            lead_id=f"l_deliv2_{self.tag}", company_name="Beta Steel LLC", recipient=f"bid2_{self.tag}@betasteel-tx.com",
+            country="United States", niche="Structural Steel", operator_id=self.admin_id, owner_username=self.admin_user,
+            tenant_id=self.admin_id, workspace_mode="google",
+        )
+        self.assertTrue(q1.get("queue_id") and q2.get("queue_id"), (q1, q2))
+        captured_mimes = []
+
+        class _FakeSMTP:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self): pass
+            def login(self, u, p): pass
+            def sendmail(self, frm, to_list, raw_msg):
+                captured_mimes.append((frm, raw_msg))
+                return {}
+            def quit(self): pass
+            def close(self): pass
+
+        with patch("smtplib.SMTP", _FakeSMTP), patch("smtplib.SMTP_SSL", _FakeSMTP), \
+             patch("core.outreach.inbox_rotator.prioritize_reachable_endpoints", side_effect=lambda cands, **kw: cands):
+            d1 = self.gate.dispatch_approved_outreach(q1["queue_id"], operator_id=self.admin_id, owner_username=self.admin_user, tenant_id=self.admin_id)
+            d2 = self.gate.dispatch_approved_outreach(q2["queue_id"], operator_id=self.admin_id, owner_username=self.admin_user, tenant_id=self.admin_id)
+        self.assertTrue(d1["success"], d1)
+        self.assertTrue(d2["success"], d2)
+        # Round-robin rotated between mailbox A and mailbox B
+        self.assertNotEqual(d1["dispatched_via"], d2["dispatched_via"])
+        parsed = _py_email.message_from_string(captured_mimes[0][1])
+        self.assertIn(captured_mimes[0][0], parsed["From"])
+        self.assertIn(captured_mimes[0][0], parsed["Reply-To"])
+        self.assertTrue(parsed["Message-ID"] and "@" in parsed["Message-ID"])
+        self.assertTrue(parsed["Date"])
+        self.assertEqual(parsed["MIME-Version"], "1.0")
+        self.assertEqual(parsed.get_content_type(), "multipart/alternative")
+        subtypes = [p.get_content_type() for p in parsed.get_payload()]
+        self.assertEqual(subtypes, ["text/plain", "text/html"])
+
+        # 3. Make.com + Outlook inbound reply webhook with UNESCAPED quotes, raw newlines, special chars & receivedAt
+        m365_mb = self.rotator.enroll_mailbox(
+            email_address=f"outlook_wh_{self.tag}@outlook.com",
+            display_name="Nexus Outlook",
+            daily_limit=45,
+            operator_id=self.admin_id,
+            owner_username=self.admin_user,
+            tenant_id=self.admin_id,
+            provider="microsoft365",
+            webhook_url="https://hook.eu1.make.com/test-m365-bridge",
+            workspace_mode="bluebook",
+        )
+        malformed_make_body = (
+            '{\n'
+            f'  "from": "Buyer Team <buyer_{self.tag}@contractor-bid.com>",\n'
+            '  "subject": "Re: Quick question — \\"Roofing\\" bid",\n'
+            '  "body": "Hi Huddair,\r\nYes, we said "very interested" in pricing & takeoff!\r\nPlease send details — thanks!",\n'
+            '  "receivedAt": "2026-12-21T20:15:30Z"\n'
+            '}'
+        ).encode("utf-8")
+        r_wh = self.client.post(
+            f"/api/webhooks/inbound-reply/{m365_mb['id']}",
+            content=malformed_make_body,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(r_wh.status_code, 200, r_wh.text)
+        wh_json = r_wh.json()
+        self.assertTrue(wh_json["success"])
+        self.assertEqual(wh_json["status"], "saved")
+        self.assertEqual(wh_json["sender_email"], f"buyer_{self.tag}@contractor-bid.com")
+        self.assertEqual(wh_json["parse_mode"], "tolerant_key_extractor")
+        self.assertTrue(wh_json["is_hot_lead"])
+        self.assertTrue(wh_json["received_at"].startswith("2026-12-21T20:15:30"))
+
+        # Verify persisted in MongoDB & surfaced cleanly on Sync Replies Now
+        if self.mongo and self.mongo.db is not None:
+            saved_doc = self.mongo.db.inbox_replies.find_one({"id": wh_json["reply_id"]})
+            self.assertIsNotNone(saved_doc)
+            self.assertEqual(saved_doc.get("mailbox_id"), m365_mb["id"])
+            self.assertIn("very interested", saved_doc.get("message_body", ""))
+        sync_res = self.listener.poll_enrolled_inboxes(
+            operator_id=self.admin_id, owner_username=self.admin_user,
+            is_admin=True, tenant_id=self.admin_id, workspace_mode="bluebook",
+        )
+        self.assertTrue(any("HTTPS Push Bridge active" in n for n in (sync_res.get("bridge_notes") or [])), sync_res)
+
+        # 4. Scraper JS/SPA domain-email recovery + LinkedIn direct fallback support
+        scraper = DeepScraperAgent(timeout_seconds=4.0)
+
+        class _FakeDisc:
+            async def query_serper_search(self, q, country, page=1, client=None, num=5, is_cancelled=None):
+                if "spa-contractor.com" in q:
+                    return [{"title": "SPA Contractor", "link": "https://spa-contractor.com", "snippet": "Contact estimating@spa-contractor.com for commercial bids"}]
+                if "Apex Roofing" in q:
+                    return [{"title": "Apex Roofing", "link": "https://apexroofing-tx.com", "snippet": "Email bids@apexroofing-tx.com or call (713) 555-0199"}]
+                return []
+
+        class _FakeHtmlResp:
+            status_code = 200
+            url = "https://spa-contractor.com"
+            headers = {"content-type": "text/html"}
+            text = "<html><head><title>SPA Contractor LLC</title></head><body><h1>SPA Contractor</h1><p>Use our JS form.</p></body></html>"
+
+        class _FakeAsyncClient:
+            def __init__(self, *a, **kw): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): pass
+            async def get(self, url, **kw): return _FakeHtmlResp()
+
+        with patch("core.agents.scraper_agent.httpx.AsyncClient", _FakeAsyncClient):
+            spa_lead = asyncio.run(scraper.scrape_url(
+                "https://spa-contractor.com", country="United States", city="Houston",
+                niche="Commercial Construction", discovery_agent=_FakeDisc(),
+            ))
+        self.assertIsNotNone(spa_lead)
+        self.assertEqual(spa_lead.primary_email, "estimating@spa-contractor.com")
+
+        # LinkedIn fallback recovers email from public snippet when company site has no static email
+        with patch.object(scraper, "scrape_url", return_value=None):
+            li_lead = asyncio.run(scraper._scrape_linkedin_candidate(
+                url="https://www.linkedin.com/company/apex-roofing-tx",
+                discovery_agent=_FakeDisc(),
+                country="United States",
+                city="Houston",
+                niche="Roofing",
+                known_metadata={"title": "Apex Roofing | LinkedIn", "snippet": "Commercial roofing contractor in Houston"},
+            ))
+        self.assertIsNotNone(li_lead)
+        self.assertEqual(li_lead.primary_email, "bids@apexroofing-tx.com")
+        self.assertEqual(li_lead.workspace_mode, "linkedin")
+
 
 if __name__ == "__main__":
     unittest.main()

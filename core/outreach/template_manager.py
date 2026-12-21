@@ -40,6 +40,8 @@ class TemplateManager:
             "risk free", "free money", "earn $", "limited time", "exclusive offer",
             "special promotion", "order now", "lowest price", "dear sir/madam",
             "100% satisfied", "no obligation", "call immediately", "act immediately",
+            "free trial", "click below", "limited offer", "special offer",
+            "million dollars", "credit card", "earn money", "order today", "$$$",
         ]
         sub_lower = (subject or "").lower()
         body_lower = (body or "").lower()
@@ -47,6 +49,24 @@ class TemplateManager:
         found_triggers = [p for p in high_risk_words if p in sub_lower or p in body_lower]
         if found_triggers:
             warnings.append(f"High-risk spam words detected: {', '.join(found_triggers[:3])}")
+
+        urls_in_body = re.findall(r'https?://\S+|www\.\S+', body or "", re.IGNORECASE)
+        excessive_links_warn = len(urls_in_body) >= 2
+        if excessive_links_warn:
+            warnings.append(f"Excessive links detected ({len(urls_in_body)} URLs) — keep cold outreach link-free or <= 1 plain link.")
+
+        heavy_html_warn = bool(re.search(r'<(?:table|img|script|style|iframe|font|center)\b', body or "", re.IGNORECASE)) or len(re.findall(r'<[a-z][^>]*>', body or "", re.IGNORECASE)) >= 8
+        if heavy_html_warn:
+            warnings.append("Heavy HTML markup detected — use lightweight plain-text / minimal paragraph HTML for Primary Inbox.")
+
+        missing_optout_warn = bool((body or "").strip()) and not bool(
+            re.search(
+                r"reply\s+['\"]?stop['\"]?|prefer\s+(?:not|i\s+don'?t)|not\s+follow\s+up|won'?t\s+follow\s+up|shouldn'?t\s+reach\s+out|isn'?t\s+(?:relevant|a\s+fit)|opt[- ]?out|unsubscribe",
+                body_lower,
+            )
+        )
+        if missing_optout_warn:
+            warnings.append("Missing polite opt-out / no-follow-up closing line.")
 
         legacy_stop_warn = bool(re.search(r"reply\s+['\"]?stop['\"]?\s+to\s+opt\s+out|prefer\s+not\s+to\s+receive\s+future\s+emails", body_lower))
         if legacy_stop_warn:
@@ -91,6 +111,9 @@ class TemplateManager:
             0,
             100
             - (len(found_triggers) * 20)
+            - (15 if excessive_links_warn else 0)
+            - (15 if heavy_html_warn else 0)
+            - (10 if missing_optout_warn else 0)
             - (15 if legacy_stop_warn else 0)
             - (10 if template_subj_warn else 0)
             - (15 if dense_pitch_warn else 0)
@@ -116,6 +139,11 @@ class TemplateManager:
         clean_subj = (subject or "").strip()
         clean_body = (body or "").strip()
 
+        # Strip invisible zero-width spam characters & heavy HTML script/style tags if accidentally pasted
+        clean_subj = re.sub(r'[\u200b-\u200d\ufeff]', '', clean_subj).strip()
+        clean_body = re.sub(r'[\u200b-\u200d\ufeff]', '', clean_body)
+        clean_body = re.sub(r'<(?:script|style)[^>]*>.*?</(?:script|style)>', '', clean_body, flags=re.IGNORECASE | re.DOTALL)
+
         # Strip fake reply/forward prefixes accidentally used on initial cold subjects
         clean_subj = re.sub(r'^(?:(?:re|fw|fwd)\s*:\s*)+', '', clean_subj, flags=re.IGNORECASE).strip()
 
@@ -128,13 +156,16 @@ class TemplateManager:
         ).strip()
         clean_body = re.sub(r'\n{3,}', '\n\n', clean_body)
 
-        # Strip links from subject
+        # Strip links from subject & currency hype ($$$) from subject/body
         clean_subj = re.sub(r'https?://\S+|www\.\S+', '', clean_subj, flags=re.IGNORECASE).strip()
+        clean_subj = re.sub(r'\${2,}', '$', clean_subj)
+        clean_body = re.sub(r'\${2,}', '$', clean_body)
 
         # Normalize multiple ! and ?
         clean_subj = re.sub(r'!{2,}', '.', clean_subj).rstrip('!')
         clean_body = re.sub(r'!{2,}', '.', clean_body)
         clean_subj = re.sub(r'\?{2,}', '?', clean_subj)
+        clean_body = re.sub(r'\?{2,}', '?', clean_body)
 
         # Normalize ALL-CAPS subjects
         letters = [c for c in clean_subj if c.isalpha()]
@@ -142,6 +173,18 @@ class TemplateManager:
             upper_count = sum(1 for c in letters if c.isupper())
             if (upper_count / len(letters)) >= 0.6:
                 clean_subj = clean_subj.title()
+
+        # Normalize ALL-CAPS shouting words inside body (preserving standard B2B acronyms)
+        _keep_acronyms = {
+            "B2B", "MEP", "HVAC", "USA", "UK", "UAE", "API", "SAAS", "ROI", "PDF", "RFQ", "RFP",
+            "BOQ", "LLC", "INC", "LTD", "BIM", "CAD", "CRM", "ERP", "OSHA", "LEED", "ISO", "ASAP",
+            "STOP", "EST", "CST", "MST", "PST", "GMT", "UTC", "USD", "GBP", "EUR", "AED",
+        }
+        clean_body = re.sub(
+            r'\b([A-Z]{4,})\b',
+            lambda m: m.group(1) if m.group(1) in _keep_acronyms else m.group(1).lower(),
+            clean_body,
+        )
 
         return {"subject": clean_subj, "body": clean_body}
 

@@ -723,7 +723,15 @@ class InboxRotator:
                 if not eligible and w_mode:
                     # Also check if user has mode-specific vs unassigned legacy fallback only when mode='google'
                     eligible = []
-                eligible.sort(key=lambda m: (0 if (m.get("workspace_mode") or "google") == (w_mode or "google") else 1, int(m.get("sent_today", 0)), str(m.get("email_address", ""))))
+                # True round-robin rotation: balance by lowest sent_today first, then least-recently-used last_sent_at
+                eligible.sort(
+                    key=lambda m: (
+                        0 if (m.get("workspace_mode") or "google") == (w_mode or "google") else 1,
+                        int(m.get("sent_today", 0)),
+                        str(m.get("last_sent_at") or ""),
+                        str(m.get("email_address", "")),
+                    )
+                )
                 if eligible:
                     return eligible[0]
         except Exception:

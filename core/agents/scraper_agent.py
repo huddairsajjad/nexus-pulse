@@ -1055,19 +1055,19 @@ class SearchDiscoveryAgent:
         seen_urls_norm: Set[str] = set()
         excluded: Set[str] = {d.strip().lower() for d in (excluded_domains or set()) if d}
 
-        # Dynamic domain quota & pagination scaling (credit-safe for small counts, deep for >50 & directory modes)
+        # Dynamic domain quota & pagination scaling (credit-safe for small counts, deep for >30 & directory modes)
         mult = 4 if mode in ("bluebook", "linkedin") else 3
         if limit <= 5:
-            needed_domains = max(6 if mode in ("bluebook", "linkedin") else 5, limit * mult)
-            max_pages = 2
+            needed_domains = max(8 if mode in ("bluebook", "linkedin") else 5, limit * mult)
+            max_pages = 3
         elif limit <= 20:
-            needed_domains = max(limit * mult, 22 if mode in ("bluebook", "linkedin") else 18)
-            max_pages = 4
+            needed_domains = max(limit * mult, 28 if mode in ("bluebook", "linkedin") else 22)
+            max_pages = 5
         elif limit <= 50:
-            needed_domains = max(limit * mult, 75 if mode in ("bluebook", "linkedin") else 60)
-            max_pages = 7
+            needed_domains = max(limit * mult, 85 if mode in ("bluebook", "linkedin") else 70)
+            max_pages = 8
         else:
-            needed_domains = max(limit * mult, 220 if mode in ("bluebook", "linkedin") else 180)
+            needed_domains = max(limit * mult, 240 if mode in ("bluebook", "linkedin") else 200)
             max_pages = 10
 
         def _register_candidate(raw_url: str, title: str = "", phone: str = "", address: str = "", source: str = "", snippet: str = "") -> bool:
@@ -1889,6 +1889,7 @@ class DeepScraperAgent:
         niche: str = "Commercial Construction",
         is_cancelled: Optional[Any] = None,
         known_metadata: Optional[Dict[str, Any]] = None,
+        discovery_agent: Optional[SearchDiscoveryAgent] = None,
     ) -> Optional[Lead]:
         """
         Asynchronously scrapes a target company URL with strict short connect/read timeouts.
@@ -1937,20 +1938,44 @@ class DeepScraperAgent:
                 if is_cancelled and is_cancelled():
                     return None
 
-                # ── Attempt 1: Root page ──────────────────────────────
+                # ── Attempt 1: Root page (with www. toggle & transient 429/503 retry) ──
                 resp = None
                 try:
                     resp = await client.get(target_url)
+                    if resp is not None and resp.status_code in (403, 429, 502, 503):
+                        alt_host = f"www.{dom_check}" if not urlparse(target_url).netloc.lower().startswith("www.") else dom_check
+                        alt_url = f"https://{alt_host}"
+                        if resp.status_code in (429, 502, 503):
+                            await asyncio.sleep(0.4)
+                        try:
+                            resp2 = await client.get(alt_url, headers=_rotated_headers())
+                            if resp2 is not None and resp2.status_code < 400:
+                                resp = resp2
+                        except Exception:
+                            pass
                 except Exception as fetch_err:
                     logger.debug(f"[SCRAPER] Fetch failed for {target_url}: {fetch_err}")
-                    return self._build_lead_from_metadata_snippet(target_url, country, city, niche, known_metadata)
+                    # Try www. / scheme fallback once before giving up on a live domain
+                    try:
+                        alt_host = f"www.{dom_check}" if not urlparse(target_url).netloc.lower().startswith("www.") else dom_check
+                        resp = await client.get(f"https://{alt_host}", headers=_rotated_headers())
+                    except Exception:
+                        resp = None
+                    if not resp or resp.status_code >= 400:
+                        snip_hit = self._build_lead_from_metadata_snippet(target_url, country, city, niche, known_metadata)
+                        if snip_hit:
+                            return snip_hit
+                        return None
 
                 if not resp or resp.status_code >= 400:
                     logger.debug(
                         f"[SCRAPER] {target_url} non-success: "
                         f"{resp.status_code if resp else 'NO_RESPONSE'}"
                     )
-                    return self._build_lead_from_metadata_snippet(target_url, country, city, niche, known_metadata)
+                    snip_hit = self._build_lead_from_metadata_snippet(target_url, country, city, niche, known_metadata)
+                    if snip_hit:
+                        return snip_hit
+                    return None
 
                 base_url = str(resp.url)
                 base_domain = urlparse(base_url).netloc.replace("www.", "").lower()
@@ -2009,29 +2034,23 @@ class DeepScraperAgent:
                             if any(k in href_lower for k in ("privacy", "legal", "terms", "datenschutz", "impressum", "imprint")):
                                 if full_sub_url not in legal_privacy:
                                     legal_privacy.append(full_sub_url)
-                            elif any(k in href_lower for k in ("contact", "kontakt", "about", "team", "ansprechpartner")):
+                            elif any(k in href_lower or k in text for k in ("contact", "kontakt", "about", "team", "estimating", "bid", "leadership", "staff", "ansprechpartner", "locations")):
                                 if full_sub_url not in primary_contacts:
                                     primary_contacts.append(full_sub_url)
                             else:
                                 if full_sub_url not in other_subpages:
                                     other_subpages.append(full_sub_url)
 
-                # Prioritize: up to 3 contact/about + up to 2 privacy/legal + fallback
-                candidate_subpages = (primary_contacts[:3] + legal_privacy[:2] + other_subpages[:1])
+                # Prioritize commercial contact/about/team/estimating pages FIRST (keep legal/imprint as last resort)
+                candidate_subpages = (primary_contacts[:4] + other_subpages[:2] + legal_privacy[:1])
 
-                # Ensure at least 1 privacy/legal and 1 contact URL are present
-                if not any("privacy" in u or "legal" in u for u in candidate_subpages):
-                    for sp in ("/privacy-policy", "/privacy", "/legal/privacy"):
-                        guess_url = urljoin(base_url, sp)
-                        if guess_url not in candidate_subpages:
-                            candidate_subpages.append(guess_url)
-                            break
-                if not any("contact" in u or "about" in u for u in candidate_subpages):
-                    for sp in ("/contact", "/contact-us", "/about"):
-                        guess_url = urljoin(base_url, sp)
-                        if guess_url not in candidate_subpages:
-                            candidate_subpages.append(guess_url)
-                            break
+                # Ensure key contact/about/team paths are probed when not already discovered
+                for sp in ("/contact", "/contact-us", "/about", "/about-us", "/team", "/estimating"):
+                    if len(candidate_subpages) >= 5:
+                        break
+                    guess_url = urljoin(base_url, sp)
+                    if guess_url not in candidate_subpages and guess_url != base_url:
+                        candidate_subpages.append(guess_url)
 
                 for sp in COMMON_SUBPATHS:
                     if len(candidate_subpages) >= 6:
@@ -2040,8 +2059,8 @@ class DeepScraperAgent:
                     if guess_url not in candidate_subpages and guess_url != base_url:
                         candidate_subpages.append(guess_url)
 
-                # Limit to 4 subpages (crawled in parallel, keeps high-volume hunts fast)
-                candidate_subpages = candidate_subpages[:4]
+                # Limit to 5 commercial subpages crawled in parallel
+                candidate_subpages = candidate_subpages[:5]
                 logger.info(
                     f"[SCRAPER] {len(candidate_subpages)} contact subpage(s) queued for "
                     f"{base_domain}: {candidate_subpages}"
@@ -2139,6 +2158,26 @@ class DeepScraperAgent:
                     logger.info(f"[SCRAPER] ✅ Recovered snippet email {snip_fb.primary_email} for {target_url}")
                     return snip_fb
 
+                # Last-chance Serper public email lookup for JS/SPA/contact-form domains
+                if discovery_agent and base_domain and not (is_cancelled and is_cancelled()):
+                    try:
+                        q_dom_em = f"{base_domain} email contact"
+                        dom_items = await discovery_agent.query_serper_search(
+                            q_dom_em, country, page=1, client=client, num=5, is_cancelled=is_cancelled
+                        )
+                        dom_snippets = " ".join(
+                            f"{it.get('title', '')} {it.get('snippet', '')}" for it in (dom_items or [])
+                        ).strip()
+                        if dom_snippets:
+                            merged_meta = dict(known_metadata or {})
+                            merged_meta["snippet"] = f"{merged_meta.get('snippet', '')} {dom_snippets}".strip()
+                            dom_lead = self._build_lead_from_metadata_snippet(base_url, country, city, niche, merged_meta)
+                            if dom_lead:
+                                logger.info(f"[SCRAPER] ✅ Recovered indexed public email {dom_lead.primary_email} for JS/form domain {base_domain}")
+                                return dom_lead
+                    except Exception as _dom_ex:
+                        logger.debug(f"[SCRAPER] Domain email fallback warning for {base_domain}: {_dom_ex}")
+
                 logger.warning(
                     f"[SCRAPER] ✗ Discarding {target_url}: "
                     f"0 business emails after root + {len(candidate_subpages)} subpages."
@@ -2217,6 +2256,7 @@ class DeepScraperAgent:
                 niche=niche,
                 is_cancelled=is_cancelled,
                 known_metadata=known_metadata,
+                discovery_agent=discovery_agent,
             )
             if site_lead:
                 site_lead.workspace_mode = "bluebook"
@@ -2339,6 +2379,7 @@ class DeepScraperAgent:
                     "phone": phones[0] if phones else "",
                     "snippet": " ".join([meta_snippet] + site_snippets).strip(),
                 },
+                discovery_agent=discovery_agent,
             )
             if site_lead:
                 site_lead.workspace_mode = "bluebook"
@@ -2420,6 +2461,20 @@ class DeepScraperAgent:
         """Resolves accurate organization/domain/contact details from LinkedIn while preserving canonical LinkedIn URLs."""
         if is_cancelled and is_cancelled():
             return None
+        # Support direct B2B company website URLs from LinkedIn fallback waves cleanly
+        if "linkedin.com" not in (url or "").lower():
+            site_lead = await self.scrape_url(
+                url=url,
+                country=country or "United States",
+                city=city,
+                niche=niche,
+                is_cancelled=is_cancelled,
+                known_metadata=known_metadata,
+                discovery_agent=discovery_agent,
+            )
+            if site_lead:
+                site_lead.workspace_mode = "linkedin"
+            return site_lead
         canon_li_url = SearchDiscoveryAgent.clean_candidate_url(
             url, workspace_mode="linkedin", linkedin_target_type=linkedin_target_type
         )
@@ -2532,6 +2587,7 @@ class DeepScraperAgent:
                     "phone": phones[0] if phones else "",
                     "snippet": " ".join([snippet] + li_site_snippets).strip(),
                 },
+                discovery_agent=discovery_agent,
             )
             if site_lead:
                 site_lead.workspace_mode = "linkedin"
@@ -2551,6 +2607,23 @@ class DeepScraperAgent:
                                 site_lead.primary_email = ranked_se[0].email
                                 site_lead.primary_email_tier = ranked_se[0].tier
                 return site_lead
+
+        # Last-chance public email snippet lookup for the LinkedIn organization/contact
+        if not snippet_emails and discovery_agent and lookup_label and not (is_cancelled and is_cancelled()):
+            try:
+                async with httpx.AsyncClient(headers=_rotated_headers(), timeout=5.5, follow_redirects=True, verify=False) as s_client:
+                    clean_li_lbl = " ".join(re.sub(r'[&"\(\)]+', " ", company_name or lookup_label).split())
+                    q_li_em = f"{clean_li_lbl} {clean_city} email contact".strip()
+                    em_items = await discovery_agent.query_serper_search(
+                        q_li_em, clean_country, page=1, client=s_client, num=5, is_cancelled=is_cancelled
+                    )
+                    for it in em_items:
+                        blob = f"{it.get('title', '')} {it.get('snippet', '')}"
+                        for em in self._extract_valid_emails_from_text(blob, ""):
+                            if em not in snippet_emails:
+                                snippet_emails.append(em)
+            except Exception as ex:
+                logger.debug(f"[LINKEDIN] Email snippet fallback warning for '{lookup_label}': {ex}")
 
         if not snippet_emails:
             return None
