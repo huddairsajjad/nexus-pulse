@@ -457,6 +457,103 @@ const GEO_REGIONS = {
   }
 };
 
+const US_STATES_LIST = [
+  "Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado", "Connecticut",
+  "Delaware", "Florida", "Georgia", "Hawaii", "Idaho", "Illinois", "Indiana", "Iowa",
+  "Kansas", "Kentucky", "Louisiana", "Maine", "Maryland", "Massachusetts", "Michigan",
+  "Minnesota", "Mississippi", "Missouri", "Montana", "Nebraska", "Nevada", "New Hampshire",
+  "New Jersey", "New Mexico", "New York", "North Carolina", "North Dakota", "Ohio",
+  "Oklahoma", "Oregon", "Pennsylvania", "Rhode Island", "South Carolina", "South Dakota",
+  "Tennessee", "Texas", "Utah", "Vermont", "Virginia", "Washington", "West Virginia",
+  "Wisconsin", "Wyoming"
+];
+
+const US_STATE_CITIES_MAP = {
+  "alabama": ["Birmingham", "Huntsville", "Mobile", "Montgomery", "Tuscaloosa", "Hoover"],
+  "alaska": ["Anchorage", "Fairbanks", "Juneau", "Wasilla", "Sitka"],
+  "arizona": ["Phoenix", "Tucson", "Mesa", "Scottsdale", "Chandler", "Tempe", "Glendale"],
+  "arkansas": ["Little Rock", "Fayetteville", "Fort Smith", "Springdale", "Bentonville", "Jonesboro"],
+  "california": ["Los Angeles", "San Francisco", "San Diego", "San Jose", "Sacramento", "Oakland", "Irvine", "Fresno"],
+  "colorado": ["Denver", "Colorado Springs", "Aurora", "Fort Collins", "Boulder", "Lakewood"],
+  "connecticut": ["Hartford", "Stamford", "New Haven", "Bridgeport", "Waterbury", "Norwalk"],
+  "delaware": ["Wilmington", "Dover", "Newark", "Middletown", "Smyrna"],
+  "florida": ["Miami", "Tampa", "Orlando", "Jacksonville", "Fort Lauderdale", "West Palm Beach", "St. Petersburg"],
+  "georgia": ["Atlanta", "Savannah", "Augusta", "Marietta", "Columbus", "Macon", "Alpharetta"],
+  "hawaii": ["Honolulu", "Hilo", "Kailua", "Kapolei", "Kahului"],
+  "idaho": ["Boise", "Meridian", "Nampa", "Idaho Falls", "Coeur d'Alene", "Pocatello"],
+  "illinois": ["Chicago", "Aurora", "Naperville", "Rockford", "Joliet", "Springfield", "Peoria"],
+  "indiana": ["Indianapolis", "Fort Wayne", "Evansville", "South Bend", "Carmel", "Fishers"],
+  "iowa": ["Des Moines", "Cedar Rapids", "Davenport", "Sioux City", "Iowa City", "Ames"],
+  "kansas": ["Wichita", "Overland Park", "Kansas City", "Topeka", "Olathe", "Lawrence"],
+  "kentucky": ["Louisville", "Lexington", "Bowling Green", "Owensboro", "Covington", "Frankfort"],
+  "louisiana": ["New Orleans", "Baton Rouge", "Shreveport", "Lafayette", "Lake Charles", "Metairie"],
+  "maine": ["Portland", "Lewiston", "Bangor", "South Portland", "Auburn", "Augusta"],
+  "maryland": ["Baltimore", "Rockville", "Columbia", "Silver Spring", "Annapolis", "Frederick"],
+  "massachusetts": ["Boston", "Worcester", "Cambridge", "Springfield", "Lowell", "Quincy"],
+  "michigan": ["Detroit", "Grand Rapids", "Ann Arbor", "Lansing", "Troy", "Warren", "Dearborn"],
+  "minnesota": ["Minneapolis", "Saint Paul", "Rochester", "Duluth", "Bloomington", "Plymouth"],
+  "mississippi": ["Jackson", "Gulfport", "Southaven", "Biloxi", "Hattiesburg", "Tupelo"],
+  "missouri": ["Kansas City", "St. Louis", "Springfield", "Columbia", "Independence", "Jefferson City"],
+  "montana": ["Billings", "Missoula", "Great Falls", "Bozeman", "Helena", "Kalispell"],
+  "nebraska": ["Omaha", "Lincoln", "Bellevue", "Grand Island", "Kearney"],
+  "nevada": ["Las Vegas", "Henderson", "Reno", "Sparks", "Carson City"],
+  "new hampshire": ["Manchester", "Nashua", "Concord", "Portsmouth", "Dover"],
+  "new jersey": ["Newark", "Jersey City", "Paterson", "Edison", "Trenton", "Princeton", "Hoboken"],
+  "new mexico": ["Albuquerque", "Santa Fe", "Las Cruces", "Rio Rancho", "Roswell"],
+  "new york": ["New York", "Buffalo", "Rochester", "Albany", "Syracuse", "White Plains", "Yonkers"],
+  "north carolina": ["Charlotte", "Raleigh", "Durham", "Greensboro", "Winston-Salem", "Wilmington"],
+  "north dakota": ["Fargo", "Bismarck", "Grand Forks", "Minot", "West Fargo"],
+  "ohio": ["Columbus", "Cleveland", "Cincinnati", "Toledo", "Akron", "Dayton"],
+  "oklahoma": ["Oklahoma City", "Tulsa", "Norman", "Broken Arrow", "Edmond"],
+  "oregon": ["Portland", "Eugene", "Salem", "Bend", "Beaverton", "Hillsboro"],
+  "pennsylvania": ["Philadelphia", "Pittsburgh", "Allentown", "Harrisburg", "Erie", "Lancaster"],
+  "rhode island": ["Providence", "Warwick", "Cranston", "Pawtucket", "Newport"],
+  "south carolina": ["Charleston", "Columbia", "Greenville", "Mount Pleasant", "Spartanburg", "Myrtle Beach"],
+  "south dakota": ["Sioux Falls", "Rapid City", "Aberdeen", "Brookings", "Pierre"],
+  "tennessee": ["Nashville", "Memphis", "Knoxville", "Chattanooga", "Franklin", "Clarksville"],
+  "texas": ["Houston", "Dallas", "Austin", "San Antonio", "Fort Worth", "El Paso", "Plano", "Irving"],
+  "utah": ["Salt Lake City", "Provo", "West Valley City", "Ogden", "St. George", "Lehi"],
+  "vermont": ["Burlington", "South Burlington", "Rutland", "Montpelier", "Barre"],
+  "virginia": ["Richmond", "Virginia Beach", "Arlington", "Norfolk", "Alexandria", "Tysons", "Chesapeake"],
+  "washington": ["Seattle", "Tacoma", "Bellevue", "Spokane", "Vancouver", "Everett", "Redmond"],
+  "west virginia": ["Charleston", "Huntington", "Morgantown", "Parkersburg", "Wheeling"],
+  "wisconsin": ["Milwaukee", "Madison", "Green Bay", "Kenosha", "Racine", "Appleton"],
+  "wyoming": ["Cheyenne", "Casper", "Laramie", "Gillette", "Jackson"]
+};
+
+const LINKEDIN_COUNTRY_LOCATIONS_MAP = {
+  "United States": [
+    "United States", "Houston, Texas, United States", "Dallas, Texas, United States", "Austin, Texas, United States",
+    "Miami, Florida, United States", "Orlando, Florida, United States", "Los Angeles, California, United States",
+    "San Francisco, California, United States", "New York, New York, United States", "Chicago, Illinois, United States",
+    "Atlanta, Georgia, United States", "Phoenix, Arizona, United States", "Denver, Colorado, United States",
+    "Seattle, Washington, United States", "Charlotte, North Carolina, United States", "Boston, Massachusetts, United States"
+  ],
+  "United Kingdom": ["London, United Kingdom", "Manchester, United Kingdom", "Birmingham, United Kingdom", "Leeds, United Kingdom", "Bristol, United Kingdom", "Edinburgh, United Kingdom", "Glasgow, United Kingdom"],
+  "Canada": ["Toronto, Canada", "Vancouver, Canada", "Calgary, Canada", "Montreal, Canada", "Ottawa, Canada", "Edmonton, Canada"],
+  "United Arab Emirates": ["Dubai, United Arab Emirates", "Abu Dhabi, United Arab Emirates", "Sharjah, United Arab Emirates"],
+  "Germany": ["Berlin, Germany", "Munich, Germany", "Frankfurt, Germany", "Hamburg, Germany", "Cologne, Germany", "Stuttgart, Germany"],
+  "Australia": ["Sydney, Australia", "Melbourne, Australia", "Brisbane, Australia", "Perth, Australia", "Adelaide, Australia"],
+  "Saudi Arabia": ["Riyadh, Saudi Arabia", "Jeddah, Saudi Arabia", "Dammam, Saudi Arabia"],
+  "France": ["Paris, France", "Lyon, France", "Marseille, France", "Toulouse, France"],
+  "Netherlands": ["Amsterdam, Netherlands", "Rotterdam, Netherlands", "Utrecht, Netherlands", "Eindhoven, Netherlands"],
+  "Pakistan": ["Lahore, Pakistan", "Karachi, Pakistan", "Islamabad, Pakistan", "Sialkot, Pakistan"],
+  "India": ["Mumbai, India", "Delhi, India", "Bangalore, India", "Hyderabad, India", "Pune, India"],
+  "Singapore": ["Singapore"],
+  "Global / Custom": ["United States", "London, United Kingdom", "Toronto, Canada", "Dubai, United Arab Emirates", "Berlin, Germany", "Sydney, Australia"]
+};
+
+const LINKEDIN_ROLE_BY_TYPE_MAP = {
+  company: ["Estimator", "Preconstruction Director", "VP Construction", "Director of Operations", "Chief Estimator", "Founder"],
+  people: ["Estimator", "Chief Estimator", "Project Manager", "Director of Operations", "VP Construction", "CEO", "Founder"],
+  executives: ["CEO", "Founder", "President", "Owner", "Managing Partner", "VP Construction", "Managing Director"],
+  estimating: ["Chief Estimator", "Senior Estimator", "Estimator", "Preconstruction Director", "Preconstruction Manager", "Bid Coordinator"],
+  operations: ["Project Manager", "Senior Project Manager", "Director of Operations", "Construction Manager", "General Superintendent"],
+  recruiters: ["Talent Acquisition Manager", "Technical Recruiter", "Head of Recruiting", "HR Director"],
+  sales: ["Business Development Manager", "VP Business Development", "Sales Director", "Account Executive"],
+  custom: ["Estimator", "Project Manager", "Director", "Founder", "CEO", "Business Development Manager"]
+};
+
 const INDUSTRY_PRESETS = [
   "Commercial Construction",
   "Sports Wear Manufacturers",
@@ -793,7 +890,8 @@ function NexusPulseApp() {
   const [huntLinkedInType, setHuntLinkedInType] = useState("company");
   const [huntLinkedInCustomType, setHuntLinkedInCustomType] = useState("");
   const [huntJobTitle, setHuntJobTitle] = useState("");
-  const [huntLocation, setHuntLocation] = useState("United States");
+  const [huntLinkedInCountry, setHuntLinkedInCountry] = useState("United States");
+  const [huntLocation, setHuntLocation] = useState("Houston, Texas, United States");
   const [huntRegion, setHuntRegion] = useState("Europe");
   const [huntCountry, setHuntCountry] = useState("UK");
   const [huntCity, setHuntCity] = useState("London");
@@ -808,6 +906,16 @@ function NexusPulseApp() {
   const scrapePollTimerRef = useRef(null);
   const scrapeAbortControllerRef = useRef(null);
 
+  // Pipeline Search, Stage Filter, Archive Toggle & Card Detail Modal State
+  const [pipelineSearch, setPipelineSearch] = useState("");
+  const [pipelineStageFilter, setPipelineStageFilter] = useState("ALL");
+  const [showArchivedPipeline, setShowArchivedPipeline] = useState(false);
+  const showArchivedPipelineRef = useRef(false);
+  showArchivedPipelineRef.current = showArchivedPipeline;
+  const [selectedPipelineLead, setSelectedPipelineLead] = useState(null);
+  const [pipelineActionBusyId, setPipelineActionBusyId] = useState(null);
+  const [isBulkPipelineBusy, setIsBulkPipelineBusy] = useState(false);
+
   // Clean up any running timers and abort controllers on unmount
   useEffect(() => {
     return () => {
@@ -821,8 +929,51 @@ function NexusPulseApp() {
   }, [huntRegion]);
 
   const availableCities = useMemo(() => {
-    return GEO_REGIONS[huntRegion]?.countries[huntCountry] || [];
+    const cities = GEO_REGIONS[huntRegion]?.countries[huntCountry];
+    if (Array.isArray(cities) && cities.length > 0) return cities;
+    const fallbackCountry = Object.keys(GEO_REGIONS[huntRegion]?.countries || {})[0];
+    return (fallbackCountry && GEO_REGIONS[huntRegion]?.countries[fallbackCountry]) || ["London"];
   }, [huntRegion, huntCountry]);
+
+  // Keep Google Web Region -> Country -> City strictly synchronized so Target City never renders blank
+  useEffect(() => {
+    const countries = Object.keys(GEO_REGIONS[huntRegion]?.countries || {});
+    if (countries.length > 0 && !countries.includes(huntCountry)) {
+      const nextC = countries[0];
+      setHuntCountry(nextC);
+      const nextCities = GEO_REGIONS[huntRegion]?.countries[nextC] || [];
+      if (nextCities.length > 0) setHuntCity(nextCities[0]);
+      return;
+    }
+    const cities = GEO_REGIONS[huntRegion]?.countries[huntCountry] || [];
+    if (cities.length > 0 && !cities.includes(huntCity)) {
+      setHuntCity(cities[0]);
+    }
+  }, [huntRegion, huntCountry, huntCity]);
+
+  const handleBluebookStateChange = (nextState) => {
+    setHuntStateUS(nextState);
+    const trimmed = String(nextState || "").trim();
+    if (!trimmed) {
+      setHuntBluebookCity("");
+      return;
+    }
+    const stateCities = US_STATE_CITIES_MAP[trimmed.toLowerCase()];
+    if (Array.isArray(stateCities) && stateCities.length > 0) {
+      const curCityLow = String(huntBluebookCity || "").trim().toLowerCase();
+      if (!curCityLow || !stateCities.some(c => c.toLowerCase() === curCityLow)) {
+        setHuntBluebookCity(stateCities[0]);
+      }
+    }
+  };
+
+  const handleLinkedInCountryChange = (nextMarket) => {
+    setHuntLinkedInCountry(nextMarket);
+    const locs = LINKEDIN_COUNTRY_LOCATIONS_MAP[nextMarket] || [];
+    if (locs.length > 0) {
+      setHuntLocation(locs[0]);
+    }
+  };
 
   const handleRegionChange = (newRegion) => {
     setHuntRegion(newRegion);
@@ -1056,6 +1207,9 @@ function NexusPulseApp() {
     setIsTemplateModalOpen(false);
     setIsBackupModalOpen(false);
     setHuntProgress(null);
+    setPipelineSearch("");
+    setPipelineStageFilter("ALL");
+    setSelectedPipelineLead(null);
     if (closeHuntModal && !isHuntingRef.current) {
       setIsHuntModalOpen(false);
       setHuntSourceStep(1);
@@ -1063,7 +1217,8 @@ function NexusPulseApp() {
     setHuntSelectedSource(cleanMode);
     if (cleanMode === "bluebook") {
       setHuntRegion("North America");
-      setHuntCountry("United States");
+      setHuntCountry("USA");
+      setHuntCity("Houston");
     }
     fetchData(cleanMode);
     return true;
@@ -1072,16 +1227,18 @@ function NexusPulseApp() {
   // ---------------------------------------------------------------------------
   // FETCH CORE DATA (4-Second Periodic Polling — Scoped by Active workspaceMode)
   // ---------------------------------------------------------------------------
-  const fetchData = async (overrideMode = null) => {
+  const fetchData = async (overrideMode = null, overrideIncludeArchived = null) => {
     if (!token) return;
     const activeMode = overrideMode || workspaceModeRef.current || "google";
+    const incArch = overrideIncludeArchived !== null ? Boolean(overrideIncludeArchived) : Boolean(showArchivedPipelineRef.current);
     const modeQs = `?workspace_mode=${encodeURIComponent(activeMode)}`;
+    const kanbanQs = `${modeQs}${incArch ? "&include_archived=true" : ""}`;
     try {
       const headers = { Authorization: `Bearer ${token}` };
 
       const [healthRes, kanbanRes, approvalsRes, hotLeadsRes, mailboxesRes, tzRes, dispRes] = await Promise.all([
         fetch(`${API_BASE}/api/health`, { headers }).then(r => r.json()).catch(() => null),
-        fetch(`${API_BASE}/api/kanban/leads${modeQs}`, { headers }).then(r => r.json()).catch(() => []),
+        fetch(`${API_BASE}/api/kanban/leads${kanbanQs}`, { headers }).then(r => r.json()).catch(() => []),
         fetch(`${API_BASE}/api/outreach/pending${modeQs}`, { headers }).then(r => r.json()).catch(() => []),
         fetch(`${API_BASE}/api/outreach/hot-leads${modeQs}`, { headers }).then(r => r.json()).catch(() => []),
         fetch(`${API_BASE}/api/outreach/mailboxes${modeQs}`, { headers }).then(r => r.json()).catch(() => []),
@@ -1887,12 +2044,17 @@ function doPost(e) {
     setPulseState(uniqueHotLeads.length > 0 ? "HOT_ALERT" : "RUNNING");
     setIsHuntModalOpen(false);
 
+    let preservedFromCancel = huntProgress?.clean_count ?? huntProgress?.current_lead_count ?? 0;
     if (jobId) {
       try {
-        await fetch(`${API_BASE}/api/scrape/cancel/${jobId}`, {
+        const cancelResp = await fetch(`${API_BASE}/api/scrape/cancel/${jobId}`, {
           method: "POST",
           headers: token ? { Authorization: `Bearer ${token}` } : {}
         });
+        const cancelData = await cancelResp.json().catch(() => ({}));
+        if (typeof cancelData.preserved_count === "number") {
+          preservedFromCancel = cancelData.preserved_count;
+        }
       } catch (e) {
         console.warn("Cancel job request error:", e);
       }
@@ -1900,8 +2062,88 @@ function doPost(e) {
     fetchData();
     setAlertBanner({
       type: "info",
-      message: "Lead hunt cancelled. Ongoing operations stopped cleanly."
+      message: `Lead hunt stopped cleanly. ${preservedFromCancel} verified lead(s) preserved in pipeline.`
     });
+  };
+
+  const handlePipelineCardAction = async (queueId, action, label = "") => {
+    if (!queueId || !action) return;
+    if (action === "delete" && !window.confirm(`Permanently delete ${label || "this lead"} from the pipeline?`)) {
+      return;
+    }
+    setPipelineActionBusyId(queueId);
+    try {
+      const resp = await fetch(`${API_BASE}/api/outreach/pipeline/${encodeURIComponent(queueId)}/action`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({ action })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setAlertBanner({ type: "danger", message: data.detail || `Pipeline action '${action}' failed.` });
+        return;
+      }
+      if (selectedPipelineLead && selectedPipelineLead.id === queueId) {
+        setSelectedPipelineLead(null);
+      }
+      await fetchData();
+      const actionMsgMap = {
+        archive: "archived cleanly (toggle 'Show Archived' anytime to restore).",
+        unarchive: "restored to active pipeline.",
+        move_converted: "marked as Converted (Closed Won).",
+        move_sent: "moved to Dispatched stage.",
+        retry_gate: "re-queued to Approval Hold for review & retry.",
+        delete: "permanently deleted from pipeline."
+      };
+      setAlertBanner({
+        type: "success",
+        message: `${label || "Lead"} ${actionMsgMap[action] || "updated."}`
+      });
+    } catch (err) {
+      setAlertBanner({ type: "danger", message: `Network error running pipeline action: ${err.message || err}` });
+    } finally {
+      setPipelineActionBusyId(null);
+    }
+  };
+
+  const handleBulkPipelineAction = async (action) => {
+    const activeMode = workspaceModeRef.current || "google";
+    if (action === "delete_dispatched" && !window.confirm(`Permanently delete all Dispatched cards in ${activeMode.toUpperCase()}?`)) {
+      return;
+    }
+    setIsBulkPipelineBusy(true);
+    try {
+      const resp = await fetch(`${API_BASE}/api/outreach/pipeline/bulk-action`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({ action, workspace_mode: activeMode })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setAlertBanner({ type: "danger", message: data.detail || "Bulk pipeline operation failed." });
+        return;
+      }
+      await fetchData();
+      const cnt = data.affected_count || 0;
+      const msg = action === "archive_dispatched"
+        ? `Archived ${cnt} Dispatched card(s) in ${activeMode.toUpperCase()} (use 'Show Archived' to view or restore).`
+        : action === "retry_failed"
+        ? `Re-queued ${cnt} failed card(s) back to Approval Hold.`
+        : action === "unarchive_all"
+        ? `Restored ${cnt} archived card(s) to active pipeline.`
+        : `Processed ${cnt} pipeline card(s).`;
+      setAlertBanner({ type: "success", message: msg });
+    } catch (err) {
+      setAlertBanner({ type: "danger", message: `Bulk pipeline error: ${err.message || err}` });
+    } finally {
+      setIsBulkPipelineBusy(false);
+    }
   };
 
   const handleLaunchScrapePipeline = async (e) => {
@@ -4245,7 +4487,7 @@ function doPost(e) {
                     <button
                       type="button"
                       onClick={() => setShowLoginPassword(!showLoginPassword)}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-theme-muted hover:text-theme-primary text-xs"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 bg-transparent border-0 p-1 rounded text-theme-muted hover:text-theme-primary text-xs cursor-pointer"
                       title={showLoginPassword ? "Hide passphrase" : "Show passphrase"}
                     >
                       {showLoginPassword ? "👁️" : "👁️‍🗨️"}
@@ -4289,7 +4531,7 @@ function doPost(e) {
                   <button
                     type="button"
                     onClick={() => { setAuthMode("register"); setLoginError(""); SoundEffects.authToggle(); }}
-                    className="text-xs text-theme-accent hover:underline font-mono"
+                    className="bg-transparent border-0 px-2 py-1 rounded text-xs text-theme-accent hover:underline font-mono cursor-pointer"
                   >
                     Need an account? Register with 2-Day Free Trial ➔
                   </button>
@@ -4832,7 +5074,7 @@ function doPost(e) {
                   title={allowed ? `Switch to ${m.label} isolated workspace` : `${m.label} is locked by Admin`}
                 >
                   <span>{m.icon}</span>
-                  <span className="hidden sm:inline">{m.label}</span>
+                  <span>{m.label}</span>
                   {!allowed && <span className="text-[10px]">🔒</span>}
                 </button>
               );
@@ -4943,10 +5185,112 @@ function doPost(e) {
               </div>
             </div>
 
+            {/* Pipeline Search, Stage Filter & Bulk Housekeeping Toolbar */}
+            <div className="np-card p-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[240px]">
+                <div className="relative flex-1 min-w-[190px] max-w-xs">
+                  <input
+                    type="text"
+                    value={pipelineSearch}
+                    onChange={(e) => setPipelineSearch(e.target.value)}
+                    placeholder="Filter company, email, website, phone..."
+                    className="np-input text-xs py-1.5 pr-7"
+                  />
+                  {pipelineSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setPipelineSearch("")}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-theme-muted hover:text-theme-primary text-xs"
+                      title="Clear search"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+                <select
+                  value={pipelineStageFilter}
+                  onChange={(e) => setPipelineStageFilter(e.target.value)}
+                  className="np-select text-xs py-1.5 w-auto min-w-[145px]"
+                  aria-label="Filter pipeline stage"
+                >
+                  <option value="ALL">All Active Stages</option>
+                  {KANBAN_STAGES.map((st) => (
+                    <option key={st.key} value={st.key}>{st.label}</option>
+                  ))}
+                  {showArchivedPipeline && <option value="ARCHIVED">Archived</option>}
+                </select>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={isBulkPipelineBusy}
+                  onClick={() => handleBulkPipelineAction("archive_dispatched")}
+                  className="btn btn-secondary btn-sm text-[11px]"
+                  title="Archive all Dispatched leads in this workspace mode to keep board clean (history preserved)"
+                >
+                  <span>🧹 Archive Dispatched</span>
+                </button>
+                {kanbanItems.some(it => String(it.status || "").toUpperCase() === "FAILED" || Boolean(it.bounce_reason)) && (
+                  <button
+                    type="button"
+                    disabled={isBulkPipelineBusy}
+                    onClick={() => handleBulkPipelineAction("retry_failed")}
+                    className="btn btn-warning btn-sm text-[11px]"
+                    title="Re-queue all failed/error cards in this mode back to Approval Hold"
+                  >
+                    <span>🔄 Retry Failed</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextVal = !showArchivedPipeline;
+                    showArchivedPipelineRef.current = nextVal;
+                    setShowArchivedPipeline(nextVal);
+                    if (!nextVal && pipelineStageFilter === "ARCHIVED") {
+                      setPipelineStageFilter("ALL");
+                    }
+                    fetchData(null, nextVal);
+                  }}
+                  className={`btn btn-sm text-[11px] ${showArchivedPipeline ? "btn-primary" : "btn-secondary"}`}
+                  title="Toggle visibility of archived pipeline leads"
+                >
+                  <span>{showArchivedPipeline ? "📦 Hide Archived" : "📦 Show Archived"}</span>
+                </button>
+                {showArchivedPipeline && kanbanItems.some(it => String(it.status || "").toUpperCase() === "ARCHIVED" || it.is_archived) && (
+                  <button
+                    type="button"
+                    disabled={isBulkPipelineBusy}
+                    onClick={() => handleBulkPipelineAction("unarchive_all")}
+                    className="btn btn-secondary btn-sm text-[11px]"
+                    title="Restore all archived cards in this mode"
+                  >
+                    <span>↩ Restore All</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
             {/* Responsive Board Container */}
             <div className="flex gap-3 overflow-x-auto pb-4 scrollbar-thin">
-              {KANBAN_STAGES.map((stage) => {
+              {(showArchivedPipeline
+                ? [...KANBAN_STAGES, { key: "ARCHIVED", label: "Archived", badgeClass: "badge-muted" }]
+                : KANBAN_STAGES
+              ).filter(stage => pipelineStageFilter === "ALL" || pipelineStageFilter === stage.key).map((stage) => {
+                const qLow = pipelineSearch.trim().toLowerCase();
                 const stageLeads = kanbanItems.filter((item) => {
+                  if (qLow) {
+                    const hay = `${item.company_name || ""} ${item.primary_email || ""} ${item.recipient || ""} ${item.website_url || ""} ${item.phone_number || ""}`.toLowerCase();
+                    if (!hay.includes(qLow)) return false;
+                  }
+                  const rawSt = String(item.status || "").toUpperCase().trim();
+                  if (stage.key === "ARCHIVED") {
+                    return rawSt === "ARCHIVED" || Boolean(item.is_archived);
+                  }
+                  if (rawSt === "ARCHIVED" || Boolean(item.is_archived)) {
+                    return false;
+                  }
                   const norm = normalizeLeadStatus(item.status);
                   if (stage.key === "CLOSED") {
                     return norm === "CLOSED";
@@ -4987,7 +5331,11 @@ function doPost(e) {
                               className={`kanban-card ${stage.key === "HOT_LEAD" ? "hot" : ""}`}
                             >
                               <div className="flex items-start justify-between gap-1 mb-1">
-                                <h3 className="font-semibold text-xs text-theme-primary leading-snug line-clamp-1" title={cleanCompanyDisplay(lead.company_name, lead.primary_email || lead.recipient)}>
+                                <h3
+                                  onClick={() => setSelectedPipelineLead(lead)}
+                                  className="font-semibold text-xs text-theme-primary hover:text-theme-accent cursor-pointer leading-snug line-clamp-1"
+                                  title={`Click to view outreach details — ${cleanCompanyDisplay(lead.company_name, lead.primary_email || lead.recipient)}`}
+                                >
                                   {cleanCompanyDisplay(lead.company_name, lead.primary_email || lead.recipient)}
                                 </h3>
                                 <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-overlay text-theme-secondary shrink-0">
@@ -5150,6 +5498,113 @@ function doPost(e) {
                                           🗑️
                                         </button>
                                       </div>
+                                    ) : stage.key === "SENT" ? (
+                                      <div className="flex flex-wrap items-center gap-1 mt-1.5 pt-1.5 border-t border-[var(--border-subtle)]">
+                                        <button
+                                          type="button"
+                                          onClick={() => setSelectedPipelineLead(lead)}
+                                          className="btn btn-secondary btn-sm px-2 text-[10px]"
+                                          title="Inspect lead & sent email details"
+                                        >
+                                          👁️ View
+                                        </button>
+                                        {(lead.bounce_reason || String(lead.status || "").toUpperCase() === "FAILED") && (
+                                          <button
+                                            type="button"
+                                            disabled={pipelineActionBusyId === lead.id}
+                                            onClick={() => handlePipelineCardAction(lead.id, "retry_gate", cleanCompanyDisplay(lead.company_name, lead.recipient))}
+                                            className="btn btn-warning btn-sm px-2 text-[10px]"
+                                            title="Return lead to Approval Hold to edit or retry dispatch"
+                                          >
+                                            🔄 Retry
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          disabled={pipelineActionBusyId === lead.id}
+                                          onClick={() => handlePipelineCardAction(lead.id, "move_converted", cleanCompanyDisplay(lead.company_name, lead.recipient))}
+                                          className="btn btn-success btn-sm px-2 text-[10px]"
+                                          title="Mark lead as Converted (Closed Won)"
+                                        >
+                                          ✓ Convert
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={pipelineActionBusyId === lead.id}
+                                          onClick={() => handlePipelineCardAction(lead.id, "archive", cleanCompanyDisplay(lead.company_name, lead.recipient))}
+                                          className="btn btn-secondary btn-sm px-2 text-[10px]"
+                                          title="Archive card from active board"
+                                        >
+                                          📥
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={pipelineActionBusyId === lead.id}
+                                          onClick={() => handlePipelineCardAction(lead.id, "delete", cleanCompanyDisplay(lead.company_name, lead.recipient))}
+                                          className="btn btn-danger btn-sm px-2 text-[10px] ml-auto"
+                                          title="Delete card permanently"
+                                        >
+                                          🗑️
+                                        </button>
+                                      </div>
+                                    ) : stage.key === "CLOSED" ? (
+                                      <div className="flex items-center gap-1 mt-1.5 pt-1.5 border-t border-[var(--border-subtle)]">
+                                        <button
+                                          type="button"
+                                          onClick={() => setSelectedPipelineLead(lead)}
+                                          className="btn btn-secondary btn-sm flex-1 justify-center text-[10px]"
+                                          title="Inspect converted lead & thread details"
+                                        >
+                                          👁️ View Details
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={pipelineActionBusyId === lead.id}
+                                          onClick={() => handlePipelineCardAction(lead.id, "archive", cleanCompanyDisplay(lead.company_name, lead.recipient))}
+                                          className="btn btn-secondary btn-sm px-2 text-[10px]"
+                                          title="Archive converted card"
+                                        >
+                                          📥
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={pipelineActionBusyId === lead.id}
+                                          onClick={() => handlePipelineCardAction(lead.id, "delete", cleanCompanyDisplay(lead.company_name, lead.recipient))}
+                                          className="btn btn-danger btn-sm px-2 text-[10px]"
+                                          title="Delete card"
+                                        >
+                                          🗑️
+                                        </button>
+                                      </div>
+                                    ) : stage.key === "ARCHIVED" ? (
+                                      <div className="flex items-center gap-1 mt-1.5 pt-1.5 border-t border-[var(--border-subtle)]">
+                                        <button
+                                          type="button"
+                                          onClick={() => setSelectedPipelineLead(lead)}
+                                          className="btn btn-secondary btn-sm px-2 text-[10px]"
+                                          title="View archived lead details"
+                                        >
+                                          👁️
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={pipelineActionBusyId === lead.id}
+                                          onClick={() => handlePipelineCardAction(lead.id, "unarchive", cleanCompanyDisplay(lead.company_name, lead.recipient))}
+                                          className="btn btn-primary btn-sm flex-1 justify-center text-[10px]"
+                                          title="Restore card to active board"
+                                        >
+                                          ↩ Restore
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={pipelineActionBusyId === lead.id}
+                                          onClick={() => handlePipelineCardAction(lead.id, "delete", cleanCompanyDisplay(lead.company_name, lead.recipient))}
+                                          className="btn btn-danger btn-sm px-2 text-[10px]"
+                                          title="Delete permanently"
+                                        >
+                                          🗑️
+                                        </button>
+                                      </div>
                                     ) : null}
                                   </>
                                 );
@@ -5178,16 +5633,83 @@ function doPost(e) {
                                       ➔ Hot
                                     </button>
                                   </div>
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => setSelectedPipelineLead(lead)}
+                                      className="btn btn-secondary btn-sm px-2 text-[10px]"
+                                      title="View thread details"
+                                    >
+                                      👁️
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={pipelineActionBusyId === lead.id}
+                                      onClick={() => handlePipelineCardAction(lead.id, "move_converted", cleanCompanyDisplay(lead.company_name, lead.recipient))}
+                                      className="btn btn-success btn-sm flex-1 justify-center text-[10px]"
+                                      title="Mark as Converted"
+                                    >
+                                      ✓ Convert
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={pipelineActionBusyId === lead.id}
+                                      onClick={() => handlePipelineCardAction(lead.id, "archive", cleanCompanyDisplay(lead.company_name, lead.recipient))}
+                                      className="btn btn-secondary btn-sm px-2 text-[10px]"
+                                      title="Archive card"
+                                    >
+                                      📥
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={pipelineActionBusyId === lead.id}
+                                      onClick={() => handlePipelineCardAction(lead.id, "delete", cleanCompanyDisplay(lead.company_name, lead.recipient))}
+                                      className="btn btn-danger btn-sm px-2 text-[10px]"
+                                      title="Delete card"
+                                    >
+                                      🗑️
+                                    </button>
+                                  </div>
                                 </div>
                               )}
 
                               {stage.key === "HOT_LEAD" && (
-                                <button
-                                  onClick={() => handleOpenHotLeadModal(lead)}
-                                  className="btn btn-danger btn-sm w-full justify-center mt-1"
-                                >
-                                  ⚡ 1-Click AI Reply
-                                </button>
+                                <div className="space-y-1 mt-1">
+                                  <button
+                                    onClick={() => handleOpenHotLeadModal(lead)}
+                                    className="btn btn-danger btn-sm w-full justify-center"
+                                  >
+                                    ⚡ 1-Click AI Reply
+                                  </button>
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => setSelectedPipelineLead(lead)}
+                                      className="btn btn-secondary btn-sm px-2 text-[10px]"
+                                      title="Inspect lead & reply details"
+                                    >
+                                      👁️ View
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={pipelineActionBusyId === lead.id}
+                                      onClick={() => handlePipelineCardAction(lead.id, "move_converted", cleanCompanyDisplay(lead.company_name, lead.recipient))}
+                                      className="btn btn-success btn-sm flex-1 justify-center text-[10px]"
+                                      title="Mark as Converted"
+                                    >
+                                      ✓ Convert
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={pipelineActionBusyId === lead.id}
+                                      onClick={() => handlePipelineCardAction(lead.id, "delete", cleanCompanyDisplay(lead.company_name, lead.recipient))}
+                                      className="btn btn-danger btn-sm px-2 text-[10px]"
+                                      title="Delete card"
+                                    >
+                                      🗑️
+                                    </button>
+                                  </div>
+                                </div>
                               )}
                             </div>
                           );
@@ -5569,7 +6091,7 @@ function doPost(e) {
                   const badgeClass = mb.badge_class || (mb.health_state === "HEALTHY" ? "badge-success" : mb.health_state === "ACTION_REQUIRED" ? "badge-danger" : (mb.health_state ? "badge-warning" : "badge-muted"));
                   const badgeLabel = mb.health_label || mb.health_state || "NEEDS TEST";
                   const warnList = Array.isArray(mb.warnings) ? Array.from(new Set(mb.warnings.filter(Boolean))) : [];
-                  const warnIsAmber = mb.health_state === "RELAY_ACTIVE" || mb.health_state === "DEGRADED" || mb.health_state === "DNS_WARNING" || mb.health_state === "UNVERIFIED";
+                  const warnIsAmber = Boolean(mb.webhook_url) || mb.health_state === "RELAY_ACTIVE" || mb.health_state === "DEGRADED" || mb.health_state === "DNS_WARNING" || mb.health_state === "UNVERIFIED";
                   return (
                     <div key={mb.id} className="np-card p-4 space-y-3">
                       <div className="flex items-start justify-between gap-2">
@@ -7265,34 +7787,15 @@ function doPost(e) {
                       The Bluebook US Construction Directory
                     </div>
                     <datalist id="np-us-states">
-                      {[
-                        "Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado", "Connecticut",
-                        "Delaware", "Florida", "Georgia", "Hawaii", "Idaho", "Illinois", "Indiana", "Iowa",
-                        "Kansas", "Kentucky", "Louisiana", "Maine", "Maryland", "Massachusetts", "Michigan",
-                        "Minnesota", "Mississippi", "Missouri", "Montana", "Nebraska", "Nevada", "New Hampshire",
-                        "New Jersey", "New Mexico", "New York", "North Carolina", "North Dakota", "Ohio",
-                        "Oklahoma", "Oregon", "Pennsylvania", "Rhode Island", "South Carolina", "South Dakota",
-                        "Tennessee", "Texas", "Utah", "Vermont", "Virginia", "Washington", "West Virginia",
-                        "Wisconsin", "Wyoming"
-                      ].map(st => <option key={st} value={st} />)}
+                      {US_STATES_LIST.map(st => <option key={st} value={st} />)}
                     </datalist>
                     <datalist id="np-bb-cities">
                       {(() => {
-                        const stateCityMap = {
-                          texas: ["Houston", "Dallas", "Austin", "San Antonio", "Fort Worth", "El Paso"],
-                          florida: ["Miami", "Tampa", "Orlando", "Jacksonville", "Fort Lauderdale"],
-                          california: ["Los Angeles", "San Francisco", "San Diego", "San Jose", "Sacramento"],
-                          "new york": ["New York", "Buffalo", "Rochester", "Albany", "Syracuse"],
-                          illinois: ["Chicago", "Aurora", "Naperville", "Rockford"],
-                          georgia: ["Atlanta", "Savannah", "Augusta", "Marietta"],
-                          arizona: ["Phoenix", "Tucson", "Mesa", "Scottsdale"],
-                          ohio: ["Columbus", "Cleveland", "Cincinnati", "Toledo"],
-                          pennsylvania: ["Philadelphia", "Pittsburgh", "Allentown", "Harrisburg"],
-                          "north carolina": ["Charlotte", "Raleigh", "Durham", "Greensboro"]
-                        };
-                        const base = stateCityMap[(huntStateUS || "").trim().toLowerCase()] || [];
-                        const defaults = ["Houston", "Dallas", "Austin", "Miami", "Atlanta", "Chicago", "Phoenix", "Los Angeles", "New York", "Denver", "Seattle", "Charlotte"];
-                        return Array.from(new Set([...base, ...defaults])).map(c => <option key={c} value={c} />);
+                        const stateCities = US_STATE_CITIES_MAP[(huntStateUS || "").trim().toLowerCase()];
+                        const list = (Array.isArray(stateCities) && stateCities.length > 0)
+                          ? stateCities
+                          : ["Houston", "Dallas", "Austin", "Miami", "Atlanta", "Chicago", "Phoenix", "Los Angeles", "New York", "Denver", "Seattle", "Charlotte"];
+                        return list.map(c => <option key={c} value={c} />);
                       })()}
                     </datalist>
                     <datalist id="np-bb-niches">
@@ -7309,53 +7812,32 @@ function doPost(e) {
                         <label className="np-label">1. US State</label>
                         <SuggestionInput
                           value={huntStateUS}
-                          onChange={setHuntStateUS}
+                          onChange={handleBluebookStateChange}
                           listId="np-us-states"
                           clearTitle="Clear US State"
                           ariaLabel="US State"
                           placeholder="Type or select US State..."
                           required
                           disabled={isHunting}
-                          options={[
-                            "Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado", "Connecticut",
-                            "Delaware", "Florida", "Georgia", "Hawaii", "Idaho", "Illinois", "Indiana", "Iowa",
-                            "Kansas", "Kentucky", "Louisiana", "Maine", "Maryland", "Massachusetts", "Michigan",
-                            "Minnesota", "Mississippi", "Missouri", "Montana", "Nebraska", "Nevada", "New Hampshire",
-                            "New Jersey", "New Mexico", "New York", "North Carolina", "North Dakota", "Ohio",
-                            "Oklahoma", "Oregon", "Pennsylvania", "Rhode Island", "South Carolina", "South Dakota",
-                            "Tennessee", "Texas", "Utah", "Vermont", "Virginia", "Washington", "West Virginia",
-                            "Wisconsin", "Wyoming"
-                          ]}
+                          options={US_STATES_LIST}
                         />
                       </div>
                       <div>
-                        <label className="np-label">2. US City <span className="text-[10px] text-theme-muted font-normal">(Optional)</span></label>
+                        <label className="np-label">2. US City <span className="text-[10px] text-theme-muted font-normal">(Cascades by State)</span></label>
                         <SuggestionInput
                           value={huntBluebookCity}
                           onChange={setHuntBluebookCity}
                           listId="np-bb-cities"
                           clearTitle="Clear US City"
                           ariaLabel="US City"
-                          placeholder="Type city or leave blank for statewide"
+                          placeholder={huntStateUS ? `Select city in ${huntStateUS} or leave blank...` : "Select US State or type city..."}
                           disabled={isHunting}
                           options={(() => {
-                            const stateCityMap = {
-                              texas: ["Houston", "Dallas", "Austin", "San Antonio", "Fort Worth", "El Paso"],
-                              florida: ["Miami", "Tampa", "Orlando", "Jacksonville", "Fort Lauderdale"],
-                              california: ["Los Angeles", "San Francisco", "San Diego", "San Jose", "Sacramento"],
-                              "new york": ["New York", "Buffalo", "Rochester", "Albany", "Syracuse"],
-                              illinois: ["Chicago", "Aurora", "Naperville", "Rockford"],
-                              georgia: ["Atlanta", "Savannah", "Augusta", "Marietta"],
-                              arizona: ["Phoenix", "Tucson", "Mesa", "Scottsdale"],
-                              ohio: ["Columbus", "Cleveland", "Cincinnati", "Toledo"],
-                              pennsylvania: ["Philadelphia", "Pittsburgh", "Allentown", "Harrisburg"],
-                              "north carolina": ["Charlotte", "Raleigh", "Durham", "Greensboro"],
-                              colorado: ["Denver", "Colorado Springs", "Aurora", "Fort Collins"],
-                              washington: ["Seattle", "Tacoma", "Bellevue", "Spokane"]
-                            };
-                            const base = stateCityMap[(huntStateUS || "").trim().toLowerCase()] || [];
-                            const defaults = ["Houston", "Dallas", "Austin", "Miami", "Atlanta", "Chicago", "Phoenix", "Los Angeles", "New York", "Denver", "Seattle", "Charlotte"];
-                            return Array.from(new Set([...base, ...defaults]));
+                            const stateCities = US_STATE_CITIES_MAP[(huntStateUS || "").trim().toLowerCase()];
+                            if (Array.isArray(stateCities) && stateCities.length > 0) {
+                              return stateCities;
+                            }
+                            return ["Houston", "Dallas", "Austin", "Miami", "Atlanta", "Chicago", "Phoenix", "Los Angeles", "New York", "Denver", "Seattle", "Charlotte"];
                           })()}
                         />
                       </div>
@@ -7452,7 +7934,7 @@ function doPost(e) {
                     </div>
 
                     <div>
-                      <label className="np-label">2. Job Title / Role <span className="text-[10px] text-theme-muted font-normal">(Auto-suggested or Custom)</span></label>
+                      <label className="np-label">2. Job Title / Role <span className="text-[10px] text-theme-muted font-normal">(Cascades by Target Type or Custom)</span></label>
                       <SuggestionInput
                         value={huntJobTitle}
                         onChange={setHuntJobTitle}
@@ -7461,51 +7943,56 @@ function doPost(e) {
                         ariaLabel="Job Title / Role"
                         placeholder="Type or choose role (e.g. Estimator, Project Manager, CEO)"
                         disabled={isHunting}
+                        options={LINKEDIN_ROLE_BY_TYPE_MAP[huntLinkedInType] || LINKEDIN_ROLE_BY_TYPE_MAP.people}
+                      />
+                    </div>
+
+                    <div>
+                      <label className="np-label">3. Industry / Keyword</label>
+                      <SuggestionInput
+                        value={huntNiche}
+                        onChange={setHuntNiche}
+                        listId="np-li-industries"
+                        clearTitle="Clear Industry"
+                        ariaLabel="Industry / Keyword"
+                        placeholder="Type or choose industry..."
+                        required
+                        disabled={isHunting}
                         options={[
-                          "Estimator", "Chief Estimator", "Project Manager", "Senior Project Manager",
-                          "VP Construction", "Director of Operations", "Founder", "CEO",
-                          "Preconstruction Director", "Procurement Manager", "Business Development Manager",
-                          "Talent Acquisition Manager"
+                          "Commercial Construction", "General Contracting", "Electrical & MEP",
+                          "Roofing & Waterproofing", "Plumbing & Mechanical", "Civil Infrastructure",
+                          "Real Estate Development", "Commercial HVAC", "Architecture & Engineering",
+                          "B2B SaaS", "Oil & Gas", "Logistics & Supply Chain"
                         ]}
                       />
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
-                        <label className="np-label">3. Industry / Keyword</label>
-                        <SuggestionInput
-                          value={huntNiche}
-                          onChange={setHuntNiche}
-                          listId="np-li-industries"
-                          clearTitle="Clear Industry"
-                          ariaLabel="Industry / Keyword"
-                          placeholder="Type or choose industry..."
-                          required
+                        <label className="np-label">4. Country / Market</label>
+                        <select
+                          value={huntLinkedInCountry}
+                          onChange={(e) => handleLinkedInCountryChange(e.target.value)}
+                          className="np-select text-xs"
                           disabled={isHunting}
-                          options={[
-                            "Commercial Construction", "General Contracting", "Electrical & MEP",
-                            "Civil Infrastructure", "Real Estate Development", "Commercial HVAC",
-                            "Architecture & Engineering", "B2B SaaS", "Oil & Gas", "Logistics & Supply Chain"
-                          ]}
-                        />
+                        >
+                          {Object.keys(LINKEDIN_COUNTRY_LOCATIONS_MAP).map(mk => (
+                            <option key={mk} value={mk}>{mk}</option>
+                          ))}
+                        </select>
                       </div>
                       <div>
-                        <label className="np-label">4. Location</label>
+                        <label className="np-label">5. City / Region <span className="text-[10px] text-theme-muted font-normal">(Cascades by Market)</span></label>
                         <SuggestionInput
                           value={huntLocation}
                           onChange={setHuntLocation}
                           listId="np-li-locations"
                           clearTitle="Clear Location"
                           ariaLabel="LinkedIn Location"
-                          placeholder="Type or choose location..."
+                          placeholder={`City or state in ${huntLinkedInCountry}...`}
                           required
                           disabled={isHunting}
-                          options={[
-                            "United States", "Texas, United States", "Florida, United States",
-                            "California, United States", "New York, United States", "Illinois, United States",
-                            "United Kingdom", "London, United Kingdom", "Canada", "Toronto, Canada",
-                            "United Arab Emirates", "Dubai, UAE", "Germany", "Australia"
-                          ]}
+                          options={LINKEDIN_COUNTRY_LOCATIONS_MAP[huntLinkedInCountry] || LINKEDIN_COUNTRY_LOCATIONS_MAP["United States"]}
                         />
                       </div>
                     </div>
@@ -7720,41 +8207,6 @@ function doPost(e) {
                         <span className="badge badge-warning text-xs">⚡ Fallback: {huntProgress.fallback_source}</span>
                       )}
                     </div>
-                    {editMbProvider !== "gmail" && (
-                      <div>
-                        <label className="np-label">Inbound Sync / Pull URL <span className="text-theme-muted font-normal">(Optional HTTPS Pull Endpoint)</span></label>
-                        <input
-                          type="url"
-                          value={editMbInboundWebhookUrl}
-                          onChange={(e) => setEditMbInboundWebhookUrl(e.target.value)}
-                          placeholder="Optional HTTPS endpoint returning { replies: [...] } for Sync Replies Now"
-                          className="np-input font-mono"
-                        />
-                      </div>
-                    )}
-                    {editMbProvider === "microsoft365" && (
-                      <div className="bg-elevated p-2.5 rounded border-theme text-[11px] font-mono text-theme-secondary space-y-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-theme-primary font-semibold">📥 Inbound M365 Reply Sync (Make.com Watch Messages)</span>
-                          <button
-                            type="button"
-                            onClick={() => handleCopyBridgeText(`${API_BASE || window.location.origin}/api/webhooks/inbound-reply/${selectedMailboxForEdit?.id || ""}`, "edit_inb_mb_url")}
-                            className="btn btn-secondary btn-xs text-theme-accent font-semibold shrink-0"
-                          >
-                            {copiedBridgeItem === "edit_inb_mb_url" ? "✓ Copied URL!" : "📋 Copy Inbound Push URL"}
-                          </button>
-                        </div>
-                        <div className="bg-surface px-2 py-1 rounded border border-[var(--border-subtle)] text-[10px] text-theme-accent break-all">
-                          POST {`${API_BASE || window.location.origin}/api/webhooks/inbound-reply/${selectedMailboxForEdit?.id || ""}`}
-                        </div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10px]">Forward incoming Outlook Inbox replies from Make.com directly to this isolated URL (zero IMAP needed).</span>
-                          <button type="button" onClick={() => setShowEditMbAdvanced(v => !v)} className="text-theme-accent hover:underline shrink-0 text-[10px]">
-                            {showEditMbAdvanced ? "Hide IMAP" : "Optional M365 IMAP"}
-                          </button>
-                        </div>
-                      </div>
-                    )}
                   </div>
                 )}
               </div>
@@ -7778,6 +8230,151 @@ function doPost(e) {
               </div>
             </form>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: PIPELINE LEAD & OUTREACH DETAIL VIEWER */}
+      {selectedPipelineLead && (
+        <div className="np-modal-backdrop" onClick={() => setSelectedPipelineLead(null)}>
+          <div className="np-modal max-w-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="np-modal-header">
+              <div>
+                <h3 className="font-bold text-sm text-theme-primary">
+                  {cleanCompanyDisplay(selectedPipelineLead.company_name, selectedPipelineLead.primary_email || selectedPipelineLead.recipient)}
+                </h3>
+                <p className="text-xs text-theme-accent font-mono mt-0.5">
+                  {selectedPipelineLead.primary_email || selectedPipelineLead.recipient}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedPipelineLead(null)}
+                className="text-theme-secondary hover:text-theme-primary font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="np-modal-body space-y-3 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 bg-elevated p-3 rounded border-theme font-mono">
+                <div>
+                  <div className="text-[10px] text-theme-muted uppercase">Status</div>
+                  <div className="font-semibold text-theme-primary mt-0.5">{selectedPipelineLead.status || "SENT"}</div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-theme-muted uppercase">Workspace Mode</div>
+                  <div className="font-semibold text-theme-accent uppercase mt-0.5">{selectedPipelineLead.workspace_mode || workspaceMode}</div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-theme-muted uppercase">Phone</div>
+                  <div className="text-theme-primary mt-0.5">{formatPhoneDisplay(selectedPipelineLead.phone_number)}</div>
+                </div>
+                <div className="col-span-2">
+                  <div className="text-[10px] text-theme-muted uppercase">Website / Profile</div>
+                  <div className="truncate mt-0.5">
+                    {selectedPipelineLead.website_url && selectedPipelineLead.website_url !== "N/A" ? (
+                      <a
+                        href={selectedPipelineLead.website_url.startsWith("http") ? selectedPipelineLead.website_url : `https://${selectedPipelineLead.website_url}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-theme-accent underline"
+                      >
+                        {selectedPipelineLead.website_url}
+                      </a>
+                    ) : "N/A"}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-theme-muted uppercase">Mailbox Used</div>
+                  <div className="truncate text-theme-secondary mt-0.5">{selectedPipelineLead.mailbox_used || "Pending"}</div>
+                </div>
+              </div>
+
+              {selectedPipelineLead.subject && (
+                <div>
+                  <div className="text-[11px] font-semibold text-theme-secondary mb-1">Outreach Subject</div>
+                  <div className="p-2.5 rounded bg-elevated border-theme font-medium text-theme-primary">
+                    {selectedPipelineLead.subject}
+                  </div>
+                </div>
+              )}
+
+              {selectedPipelineLead.message_body && (
+                <div>
+                  <div className="text-[11px] font-semibold text-theme-secondary mb-1">Outreach Message Body</div>
+                  <pre className="p-3 rounded bg-elevated border-theme font-mono text-[11px] text-theme-primary whitespace-pre-wrap leading-relaxed max-h-56 overflow-y-auto">
+                    {selectedPipelineLead.message_body}
+                  </pre>
+                </div>
+              )}
+
+              {selectedPipelineLead.reply_snippet && (
+                <div>
+                  <div className="text-[11px] font-semibold text-theme-success mb-1">💬 Prospect Reply</div>
+                  <div className="p-2.5 rounded bg-[var(--success-muted)] border border-[var(--success)] text-theme-primary whitespace-pre-wrap">
+                    {selectedPipelineLead.reply_snippet}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="np-modal-footer justify-between flex-wrap">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {String(selectedPipelineLead.status || "").toUpperCase() !== "CLOSED" && (
+                  <button
+                    type="button"
+                    disabled={pipelineActionBusyId === selectedPipelineLead.id}
+                    onClick={() => handlePipelineCardAction(selectedPipelineLead.id, "move_converted", selectedPipelineLead.company_name)}
+                    className="btn btn-success btn-sm"
+                  >
+                    ✓ Mark Converted
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={pipelineActionBusyId === selectedPipelineLead.id}
+                  onClick={() => handlePipelineCardAction(selectedPipelineLead.id, "retry_gate", selectedPipelineLead.company_name)}
+                  className="btn btn-warning btn-sm"
+                >
+                  🔄 Return to Approval Gate
+                </button>
+                {String(selectedPipelineLead.status || "").toUpperCase() === "ARCHIVED" || selectedPipelineLead.is_archived ? (
+                  <button
+                    type="button"
+                    disabled={pipelineActionBusyId === selectedPipelineLead.id}
+                    onClick={() => handlePipelineCardAction(selectedPipelineLead.id, "unarchive", selectedPipelineLead.company_name)}
+                    className="btn btn-primary btn-sm"
+                  >
+                    ↩ Restore
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={pipelineActionBusyId === selectedPipelineLead.id}
+                    onClick={() => handlePipelineCardAction(selectedPipelineLead.id, "archive", selectedPipelineLead.company_name)}
+                    className="btn btn-secondary btn-sm"
+                  >
+                    📥 Archive
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={pipelineActionBusyId === selectedPipelineLead.id}
+                  onClick={() => handlePipelineCardAction(selectedPipelineLead.id, "delete", selectedPipelineLead.company_name)}
+                  className="btn btn-danger btn-sm"
+                >
+                  🗑️ Delete
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedPipelineLead(null)}
+                className="btn btn-ghost btn-sm"
+              >
+                Close
+              </button>
+            </div>
           </div>
         </div>
       )}

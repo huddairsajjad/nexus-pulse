@@ -118,7 +118,9 @@ TITLE_SEPARATORS_PATTERN = re.compile(r'[\|\-\–\—\:\•]')
 # Generic navigation titles that should trigger brand name extraction from domain
 GENERIC_NAV_TITLES = {
     "contact us", "contact", "about us", "about", "home", "homepage",
-    "impressum", "kontakt", "ueber uns", "uber uns", "main page", "welcome", "index"
+    "impressum", "kontakt", "ueber uns", "uber uns", "main page", "welcome", "index",
+    "privacy policy", "privacy notice", "privacy", "terms of service", "terms of use",
+    "terms and conditions", "cookie policy", "cookie notice", "legal notice", "sitemap"
 }
 
 # Common commercial compound keywords for domain brand extraction
@@ -471,6 +473,10 @@ class LeadValidationFilter:
                 r"\byour\s+one[- ]stop\b",
                 r"\bserving\s+.+\s+since\s+\d{4}\b",
                 r"\bwe\s+(?:build|deliver|provide|create|specialize)\b",
+                r"^(?:schedule|request|book|get|claim|call|speak\s+with|talk\s+to|start)\s+(?:a|an|your|our|free|today)\b",
+                r"\b(?:consultation\s*(?:&|and)\s*quote|free\s+(?:quote|estimate|consultation)|request\s+a\s+quote)\b",
+                r"\b(?:privacy\s+(?:notice|policy|statement)|terms\s+of\s+(?:service|use)|cookie\s+policy)\b",
+                r"\b(?:services?|contractors?|builders?|companies|consultancy)\s+in\s+[a-z\s]{2,25}$",
             )
             return any(re.search(pat, low) for pat in slogan_pats)
 
@@ -662,12 +668,13 @@ class LeadValidationFilter:
         db_conn: Any,
         domain: Optional[str] = None,
         owner_username: Optional[str] = None,
-        operator_id: Optional[str] = None
+        operator_id: Optional[str] = None,
+        workspace_mode: Optional[str] = None,
     ) -> Tuple[bool, str]:
         """
         Verifies that newly scraped email does not already exist in:
-        1. Outreach Pipeline / History (outreach_queue - PENDING, APPROVED, SCHEDULED, SENT, REPLIED, etc.) scoped per user
-        2. Deduplication Registry (dedup_registry) scoped per user
+        1. Outreach Pipeline / History (outreach_queue) scoped per user & optional workspace_mode
+        2. Deduplication Registry (dedup_registry) scoped per user & optional workspace_mode
         3. Global Blacklist Rules (blacklist_rules)
         4. Suppression List (suppressed_entities / dnc_blacklist) scoped per user or global
         Returns: (is_blocked: bool, reason: str)
@@ -676,22 +683,33 @@ class LeadValidationFilter:
         clean_domain = (domain or clean_email.split("@")[-1]).strip().lower()
         owner = (owner_username or "").strip().lower()
         op_id = (operator_id or "").strip()
+        w_mode = (workspace_mode or "").strip().lower()
 
         # 0. Live MongoDB check (authoritative in production)
         try:
-            from database.mongo_engine import get_mongo_engine
+            from database.mongo_engine import get_mongo_engine, build_mode_filter
             mongo = get_mongo_engine()
             if mongo and mongo.db is not None and mongo.is_live_mongo():
                 m_scope = mongo._build_tenant_filter(owner_username=owner, operator_id=op_id)
-                oq: Dict[str, Any] = {"$or": [{"recipient": clean_email}, {"recipient_email": clean_email}]}
+                oq_parts: List[Dict[str, Any]] = [{"$or": [{"recipient": clean_email}, {"recipient_email": clean_email}]}]
                 if m_scope:
-                    oq = {"$and": [oq, m_scope]}
+                    oq_parts.append(m_scope)
+                if w_mode:
+                    mf = build_mode_filter(w_mode, allow_shared=False)
+                    if mf:
+                        oq_parts.append(mf)
+                oq = {"$and": oq_parts} if len(oq_parts) > 1 else oq_parts[0]
                 hit = mongo.db.outreach.find_one(oq, {"status": 1})
                 if hit:
                     return True, f"Lead already exists in your outreach queue/history (Status: {hit.get('status')})"
                 dq: Dict[str, Any] = {"normalized_key": clean_email, "status": {"$in": ["CONTACTED", "SENT", "BLACKLISTED"]}}
                 if owner:
                     dq["owner_username"] = owner
+                if w_mode:
+                    if w_mode == "google":
+                        dq["$or"] = [{"workspace_mode": "google"}, {"workspace_mode": {"$exists": False}}, {"workspace_mode": ""}, {"workspace_mode": None}]
+                    else:
+                        dq["workspace_mode"] = w_mode
                 d_hit = mongo.db.dedup_registry.find_one(dq, {"status": 1})
                 if d_hit:
                     return True, f"Email registered as {d_hit.get('status')} in your deduplication shield"
@@ -714,21 +732,23 @@ class LeadValidationFilter:
         if db_conn is None:
             return False, "Lead is fresh and unique"
 
-        # 1. Check outreach_queue for any record of this email in this user's workspace
+        # 1. Check outreach_queue for any record of this email in this user's workspace (and optional workspace_mode)
+        mode_sql = " AND lower(COALESCE(workspace_mode, 'google')) = ?" if w_mode else ""
+        mode_params = [w_mode] if w_mode else []
         if owner or op_id:
-            row = db_conn.execute("""
+            row = db_conn.execute(f"""
                 SELECT id, status, company_name, created_at
                 FROM outreach_queue
-                WHERE lower(recipient) = ? AND (lower(owner_username) = ? OR operator_id = ?)
+                WHERE lower(recipient) = ? AND (lower(owner_username) = ? OR operator_id = ?){mode_sql}
                 LIMIT 1
-            """, (clean_email, owner, op_id)).fetchone()
+            """, [clean_email, owner, op_id] + mode_params).fetchone()
         else:
-            row = db_conn.execute("""
+            row = db_conn.execute(f"""
                 SELECT id, status, company_name, created_at
                 FROM outreach_queue
-                WHERE lower(recipient) = ?
+                WHERE lower(recipient) = ?{mode_sql}
                 LIMIT 1
-            """, (clean_email,)).fetchone()
+            """, [clean_email] + mode_params).fetchone()
         if row:
             return True, f"Lead already exists in your outreach queue/history (Status: {row['status']})"
 

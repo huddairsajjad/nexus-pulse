@@ -85,6 +85,7 @@ class NexusPulseOrchestrator:
         dedup_by_email_only: bool = False,
         defer_export: bool = False,
         tenant_id: Optional[str] = None,
+        preverified_mx_ok: bool = False,
     ) -> Dict[str, Any]:
         """
         Takes a raw scraped Lead, applies Blacklist and Suppression checks,
@@ -134,11 +135,13 @@ class NexusPulseOrchestrator:
                 "primary_email": raw_lead.primary_email
             }
 
-        # 2. Pipeline, Sent History & Blacklist Deduplication Guard (scoped to this user)
+        lead_mode_scope = (getattr(raw_lead, "workspace_mode", None) or (raw_lead.metadata or {}).get("workspace_mode") or "").strip().lower() or None
+
+        # 2. Pipeline, Sent History & Blacklist Deduplication Guard (scoped to this user & workspace_mode)
         with self.db.get_connection() as conn:
             is_dup_guard, guard_reason = LeadValidationFilter.is_lead_duplicate_or_blacklisted(
                 raw_lead.primary_email, conn, domain=raw_lead.domain,
-                owner_username=owner, operator_id=op_id
+                owner_username=owner, operator_id=op_id, workspace_mode=lead_mode_scope,
             )
             if is_dup_guard:
                 return {
@@ -162,7 +165,7 @@ class NexusPulseOrchestrator:
                 "primary_email": raw_lead.primary_email
             }
 
-        # 3b. Deduplication Shield & MongoDB Unique Index Check (per user; email-only when multi-email loop)
+        # 3b. Deduplication Shield & MongoDB Unique Index Check (per user & workspace_mode; email-only when multi-email loop)
         try:
             from database.mongo_engine import get_mongo_engine
             mongo = get_mongo_engine()
@@ -172,11 +175,12 @@ class NexusPulseOrchestrator:
                 owner_username=owner,
                 operator_id=op_id,
                 check_domain=not dedup_by_email_only,
+                workspace_mode=lead_mode_scope,
             ):
                 return {
                     "success": False,
                     "reason": "DEDUPLICATION_BLOCKED",
-                    "details": f"Lead domain '{raw_lead.domain}' or email '{raw_lead.primary_email}' already indexed in MongoDB",
+                    "details": f"Lead domain '{raw_lead.domain}' or email '{raw_lead.primary_email}' already indexed in MongoDB ({lead_mode_scope or 'default'})",
                     "lead_domain": raw_lead.domain,
                     "primary_email": raw_lead.primary_email
                 }
@@ -190,6 +194,7 @@ class NexusPulseOrchestrator:
             owner_username=owner,
             check_domain=not dedup_by_email_only,
             check_company=not dedup_by_email_only,
+            workspace_mode=lead_mode_scope,
         )
 
         if is_dup:
@@ -201,8 +206,32 @@ class NexusPulseOrchestrator:
                 "primary_email": raw_lead.primary_email
             }
 
-        # 4. Zero-Bounce 3-Stage Hygiene Shield
-        hygiene_report = self.hygiene.validate_lead_email(raw_lead.primary_email)
+        # 4. Zero-Bounce 3-Stage Hygiene Shield (fast-path when MX already verified outside lock & cloud port 25 closed)
+        from core.models import HygieneReport
+        if preverified_mx_ok and not self.hygiene.is_port_25_available():
+            s1_ok, s1_disp, s1_msg = self.hygiene.verify_stage_1_syntax(raw_lead.primary_email)
+            if not s1_ok or s1_disp:
+                hygiene_report = HygieneReport(
+                    email=raw_lead.primary_email,
+                    status=HygieneStatus.DISPOSABLE_BLOCKED if s1_disp else HygieneStatus.SYNTAX_INVALID,
+                    syntax_valid=s1_ok,
+                    is_disposable=s1_disp,
+                    mx_found=False,
+                    smtp_diagnostic_message=s1_msg,
+                )
+            else:
+                em_dom = raw_lead.primary_email.split("@")[-1]
+                hygiene_report = HygieneReport(
+                    email=raw_lead.primary_email,
+                    status=HygieneStatus.VERIFIED,
+                    syntax_valid=True,
+                    is_disposable=False,
+                    mx_found=True,
+                    mx_records=[em_dom],
+                    smtp_diagnostic_message="Verified via Stage 1 RFC5322 + cached DNS MX pre-check (cloud port-25 fast path)",
+                )
+        else:
+            hygiene_report = self.hygiene.validate_lead_email(raw_lead.primary_email)
         raw_lead.hygiene_report = hygiene_report
 
         # If primary email fails syntax or has no MX, try secondary emails only when not in explicit per-email loop

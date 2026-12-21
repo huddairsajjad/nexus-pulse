@@ -49,63 +49,52 @@ class DeduplicationShield:
         owner_username: Optional[str] = None,
         check_domain: bool = True,
         check_company: bool = True,
+        workspace_mode: Optional[str] = None,
     ) -> Tuple[bool, str]:
         """
-        Checks if domain, email, or company has already been processed for this user.
+        Checks if domain, email, or company has already been processed for this user (and active workspace_mode).
         Set check_domain=False, check_company=False for multi-email extraction on a single domain.
         Returns: (is_duplicate: bool, reason: str)
         """
         clean_domain = _normalize_domain(domain)
         clean_email = _normalize_email(email)
         owner = (owner_username or "").strip().lower()
+        mode_norm = (workspace_mode or "").strip().lower()
 
         owner_filter = "AND lower(owner_username) = ?" if owner else ""
         owner_params = [owner] if owner else []
 
         try:
-            from database.mongo_engine import get_mongo_engine
+            from database.mongo_engine import get_mongo_engine, build_mode_filter
             mongo = get_mongo_engine()
             if mongo and mongo.db is not None:
                 m_own = {"owner_username": owner} if owner else {}
+                m_mode = build_mode_filter(mode_norm, allow_shared=False) if mode_norm else {}
                 if check_domain and clean_domain:
-                    doc = mongo.db.dedup_registry.find_one({"entity_type": "domain", "normalized_key": clean_domain, **m_own})
+                    q_dom: Dict[str, Any] = {"entity_type": "domain", "normalized_key": clean_domain, **m_own}
+                    if m_mode:
+                        q_dom = {"$and": [q_dom, m_mode]}
+                    doc = mongo.db.dedup_registry.find_one(q_dom)
                     if doc:
                         return True, f"Domain '{clean_domain}' already processed (Status: {doc.get('status')}, Date: {doc.get('last_processed_at')})"
                 if clean_email:
-                    doc = mongo.db.dedup_registry.find_one({"entity_type": "email", "normalized_key": clean_email, **m_own})
+                    q_em: Dict[str, Any] = {"entity_type": "email", "normalized_key": clean_email, **m_own}
+                    if m_mode:
+                        q_em = {"$and": [q_em, m_mode]}
+                    doc = mongo.db.dedup_registry.find_one(q_em)
                     if doc:
                         return True, f"Email '{clean_email}' already processed (Status: {doc.get('status')}, Date: {doc.get('last_processed_at')})"
                 if check_company and company_name and len(company_name.strip()) >= 3:
                     clean_comp = _normalize_company(company_name)
                     if len(clean_comp) >= 3:
-                        doc = mongo.db.dedup_registry.find_one({"entity_type": "company", "normalized_key": clean_comp, **m_own})
+                        q_co: Dict[str, Any] = {"entity_type": "company", "normalized_key": clean_comp, **m_own}
+                        if m_mode:
+                            q_co = {"$and": [q_co, m_mode]}
+                        doc = mongo.db.dedup_registry.find_one(q_co)
                         if doc:
                             return True, f"Company '{company_name}' already registered (Status: {doc.get('status')})"
                 if mongo.is_live_mongo():
                     return False, "NEW_ENTITY"
-        except Exception:
-            pass
-
-        try:
-            from database.mongo_engine import get_mongo_engine
-            mongo = get_mongo_engine()
-            if mongo and mongo.db is not None:
-                from datetime import datetime, timezone
-                now_iso = datetime.now(timezone.utc).isoformat()
-                for entity_type, key, sha in entities:
-                    mongo.db.dedup_registry.update_one(
-                        {"normalized_key": key, "owner_username": owner},
-                        {"$set": {
-                            "entity_type": entity_type,
-                            "normalized_key": key,
-                            "hash_fingerprint": sha,
-                            "status": status,
-                            "lead_id": lead_id,
-                            "owner_username": owner,
-                            "last_processed_at": now_iso,
-                        }},
-                        upsert=True,
-                    )
         except Exception:
             pass
 
@@ -172,6 +161,7 @@ class DeduplicationShield:
         if len(clean_comp) >= 3:
             entities.append(("company", clean_comp, compute_sha256(clean_comp)))
 
+        lead_mode = (getattr(lead, "workspace_mode", None) or "google").strip().lower()
         try:
             from database.mongo_engine import get_mongo_engine
             mongo = get_mongo_engine()
@@ -180,7 +170,7 @@ class DeduplicationShield:
                 now_iso = datetime.now(timezone.utc).isoformat()
                 for entity_type, key, sha in entities:
                     mongo.db.dedup_registry.update_one(
-                        {"normalized_key": key, "owner_username": owner},
+                        {"normalized_key": key, "owner_username": owner, "workspace_mode": lead_mode},
                         {"$set": {
                             "entity_type": entity_type,
                             "normalized_key": key,
@@ -188,6 +178,7 @@ class DeduplicationShield:
                             "status": status,
                             "lead_id": lead_id,
                             "owner_username": owner,
+                            "workspace_mode": lead_mode,
                             "last_processed_at": now_iso,
                         }},
                         upsert=True,

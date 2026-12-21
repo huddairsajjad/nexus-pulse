@@ -290,8 +290,9 @@ class MongoDatabaseEngine:
         operator_id: Optional[str] = None,
         tenant_id: Optional[str] = None,
         check_domain: bool = True,
+        workspace_mode: Optional[str] = None,
     ) -> bool:
-        """Checks if a domain or email already exists in MongoDB leads collection for this tenant."""
+        """Checks if a domain or email already exists in MongoDB leads collection for this tenant and optional workspace_mode."""
         self._ensure_connected()
         if self.db is None:
             return False
@@ -305,11 +306,16 @@ class MongoDatabaseEngine:
         if not query:
             return False
 
+        and_parts: List[Dict[str, Any]] = [{"$or": query}]
         tenant_filter = self._build_tenant_filter(owner_username=owner_username, operator_id=operator_id, tenant_id=tenant_id)
         if tenant_filter:
-            found = self.db.leads.find_one({"$and": [{"$or": query}, tenant_filter]})
-        else:
-            found = self.db.leads.find_one({"$or": query})
+            and_parts.append(tenant_filter)
+        if workspace_mode:
+            mf = build_mode_filter(workspace_mode, allow_shared=False)
+            if mf:
+                and_parts.append(mf)
+        final_q = {"$and": and_parts} if len(and_parts) > 1 else and_parts[0]
+        found = self.db.leads.find_one(final_q)
         return found is not None
 
     def find_lead(self, query: Dict[str, Any]) -> Optional[Dict[str, Any]]:

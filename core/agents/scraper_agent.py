@@ -476,9 +476,17 @@ class SearchDiscoveryAgent:
             return ""
         q = str(query)
         # Keep target domain/path tokens for thebluebook.com and linkedin.com/in or /company in simple mode
+        _protected_tokens: Dict[str, str] = {}
+
+        def _protect_domain_path(m: re.Match) -> str:
+            tok = m.group(1)
+            key = f"__NPPATH{len(_protected_tokens)}__"
+            _protected_tokens[key] = tok
+            return f" {key} "
+
         q = re.sub(
-            r'\bsite:(?:https?://)?(?:www\.)?(thebluebook\.com|linkedin\.com(?:/in|/company)?)\S*',
-            r' \1 ',
+            r'(?:\bsite:)?(?:https?://)?(?:www\.)?(thebluebook\.com(?:/iProView)?|linkedin\.com(?:/in|/company)?)\S*',
+            _protect_domain_path,
             q,
             flags=re.IGNORECASE,
         )
@@ -499,6 +507,9 @@ class SearchDiscoveryAgent:
         q = re.sub(r'[:;\|/\\~^,?!#$%=]', ' ', q)
         # Strip leading search inclusion/exclusion +/- operators on standalone tokens
         q = re.sub(r'(?:^|\s)[+-]+(?=[a-zA-Z0-9])', ' ', q)
+        # Restore protected directory/social path tokens with their slash intact
+        for _pk, _pv in _protected_tokens.items():
+            q = q.replace(_pk, _pv)
         # Collapse multiple spaces
         q = " ".join(q.split())
         return q.strip()
@@ -798,6 +809,7 @@ class SearchDiscoveryAgent:
         client: httpx.AsyncClient,
         num: int = 20,
         is_cancelled: Optional[Any] = None,
+        _allow_site_simple_retry: bool = True,
     ) -> List[Dict[str, Any]]:
         """Queries Serper Search API for Google organic search results with pagination."""
         if is_cancelled and is_cancelled():
@@ -869,22 +881,35 @@ class SearchDiscoveryAgent:
         if resp.status_code == 429:
             raise SerperAPIError(f"Serper.dev API error (429): Quota exceeded or rate limited ({(resp.text or '')[:160]}).")
 
-        # Automatic fallback on 400 restriction (free-tier pattern first, then num > 10 limit)
+        # Automatic fallback on 400 restriction:
+        # 1. Explicit free-tier pattern restriction -> switch to simple query (keeping domain/path tokens intact)
+        # 2. Non-free-tier 400 with num > 10 -> retry num=10 FIRST while preserving site: accuracy
+        # 3. Last-resort per-query simple fallback for site: queries without poisoning _free_tier_fallback_active
         if resp.status_code == 400:
             resp_text = resp.text or ""
             logger.warning(f"[SERPER:SEARCH] HTTP 400 for '{effective_query}' (num={num}, page={page}): {resp_text[:240]}")
-            if (self.is_free_tier_error(resp.status_code, resp_text) or "site:" in effective_query.lower()) and self.query_mode in ("auto", "simple") and not self._free_tier_fallback_active:
+            if self.is_free_tier_error(resp.status_code, resp_text) and self.query_mode in ("auto", "simple") and not self._free_tier_fallback_active:
                 self._free_tier_fallback_active = True
                 fallback_query = self.to_simple_query(effective_query)
                 if fallback_query and fallback_query != effective_query:
                     logger.info(f"[SERPER:SEARCH:FALLBACK] Retrying search with clean simple query: '{fallback_query}' (page={page})")
                     return await self.query_serper_search(
-                        fallback_query, country, page=page, client=client, num=min(num, 10), is_cancelled=is_cancelled
+                        fallback_query, country, page=page, client=client, num=min(num, 10),
+                        is_cancelled=is_cancelled, _allow_site_simple_retry=False
                     )
             if num > 10:
                 return await self.query_serper_search(
-                    query, country, page=page, client=client, num=10, is_cancelled=is_cancelled
+                    query, country, page=page, client=client, num=10,
+                    is_cancelled=is_cancelled, _allow_site_simple_retry=_allow_site_simple_retry
                 )
+            if "site:" in effective_query.lower() and self.query_mode in ("auto", "simple") and _allow_site_simple_retry:
+                fallback_query = self.to_simple_query(effective_query)
+                if fallback_query and fallback_query != effective_query:
+                    logger.info(f"[SERPER:SEARCH:FALLBACK] Per-query simple fallback for site query: '{fallback_query}' (page={page})")
+                    return await self.query_serper_search(
+                        fallback_query, country, page=page, client=client, num=min(num, 10),
+                        is_cancelled=is_cancelled, _allow_site_simple_retry=False
+                    )
             raise SerperAPIError(f"Serper.dev API error (400): {resp_text}")
 
         if resp.status_code >= 400:
@@ -949,39 +974,51 @@ class SearchDiscoveryAgent:
 
     @staticmethod
     def build_linkedin_queries(target_type: str, job_title: str, niche: str, location: str) -> List[str]:
-        """Builds B2B Serper queries targeting LinkedIn company pages, people, or custom roles/segments."""
+        """Builds B2B Serper queries targeting LinkedIn company pages, people, or custom roles/segments (free-tier safe)."""
         t = (target_type or "company").strip().lower()
         company_types = {"company", "companies", "organization", "business", "agency"}
         people_role_map = {
-            "people": "",
-            "executives": "CEO OR Founder OR President OR VP OR Director",
-            "estimating": "Estimator OR Preconstruction OR Bid",
-            "operations": "Project Manager OR Operations Director OR Superintendent",
-            "recruiters": "Recruiter OR Talent Acquisition OR HR",
-            "sales": "Business Development OR Sales Manager OR Account Executive",
+            "people": ("", ""),
+            "executives": ("CEO Founder President", "Director VP"),
+            "estimating": ("Estimator", "Preconstruction"),
+            "operations": ("Project Manager", "Operations Director"),
+            "recruiters": ("Recruiter", "Talent Acquisition"),
+            "sales": ("Business Development", "Sales Manager"),
         }
         is_people = (t in people_role_map) or any(k in t for k in ("people", "person", "exec", "founder", "manager", "director", "estimat", "recruit", "sales"))
         site_prefix = "site:linkedin.com/in" if is_people else "site:linkedin.com/company"
         role = (job_title or "").strip()
-        if not role and t in people_role_map and people_role_map[t]:
-            role = people_role_map[t]
+        alt_role = ""
+        if not role and t in people_role_map:
+            role, alt_role = people_role_map[t]
         elif not role and t not in company_types and t not in people_role_map:
             role = target_type.strip()
 
         ind = " ".join(re.sub(r'[&"\(\)]+', " ", niche or "").split())
         loc = " ".join(re.sub(r'[&"\(\)]+', " ", location or "").split())
-        role = " ".join(re.sub(r'[&"\(\)]+', " ", role or "").split()) if role else ""
-        raw_queries = [
-            f"{site_prefix} {role} {ind} {loc}",
-            f"{site_prefix} {ind} {loc} email",
-            f"{site_prefix} {role} {ind} {loc} contact",
-            f"{site_prefix} {ind} {loc}",
-            f"linkedin.com/{'in' if is_people else 'company'} {role} {ind} {loc}",
-        ]
+        role = " ".join(re.sub(r'\b(?:OR|AND|NOT)\b', " ", re.sub(r'[&"\(\)]+', " ", role or ""), flags=re.IGNORECASE).split()) if role else ""
+        alt_role = " ".join(re.sub(r'[&"\(\)]+', " ", alt_role or "").split()) if alt_role else ""
+
         if is_people:
-            raw_queries.append(f"site:linkedin.com/in {role} {ind} {loc} gmail OR outlook OR company")
+            raw_queries = [
+                f"{site_prefix} {role} {ind} {loc}",
+                f"{site_prefix} {role} {ind} {loc} contact",
+                f"{site_prefix} {alt_role or role} {ind} {loc} email",
+                f"{site_prefix} {ind} {loc}",
+                f"linkedin.com/in {role} {ind} {loc}",
+                f"site:linkedin.com/in {role} {ind} {loc} company",
+            ]
         else:
-            raw_queries.append(f"site:linkedin.com/company {ind} contractors OR builders {loc}")
+            # Company Pages: keep primary queries clean of individual job_title tokens so company pages match broadly
+            raw_queries = [
+                f"{site_prefix} {ind} {loc}",
+                f"{site_prefix} {ind} contractors {loc}",
+                f"{site_prefix} {ind} {loc} contact",
+                f"linkedin.com/company {ind} {loc}",
+                f"{site_prefix} {ind} companies {loc}",
+            ]
+            if role:
+                raw_queries.append(f"{site_prefix} {ind} {role} {loc}")
         cleaned = [" ".join(q.split()) for q in raw_queries if q and q.strip()]
         return [q for i, q in enumerate(cleaned) if q not in cleaned[:i]]
 
@@ -998,6 +1035,7 @@ class SearchDiscoveryAgent:
         state: str = "",
         linkedin_target_type: str = "company",
         job_title: str = "",
+        on_progress: Optional[Any] = None,
     ) -> List[str]:
         """
         Runs high-speed domain/profile discovery via Serper.dev Places and Search APIs
@@ -1017,18 +1055,19 @@ class SearchDiscoveryAgent:
         seen_urls_norm: Set[str] = set()
         excluded: Set[str] = {d.strip().lower() for d in (excluded_domains or set()) if d}
 
-        # Dynamic domain quota & pagination scaling (credit-safe for small counts, deep for >50)
+        # Dynamic domain quota & pagination scaling (credit-safe for small counts, deep for >50 & directory modes)
+        mult = 4 if mode in ("bluebook", "linkedin") else 3
         if limit <= 5:
-            needed_domains = max(5, limit * 3)
+            needed_domains = max(6 if mode in ("bluebook", "linkedin") else 5, limit * mult)
             max_pages = 2
         elif limit <= 20:
-            needed_domains = max(limit * 3, 18)
+            needed_domains = max(limit * mult, 22 if mode in ("bluebook", "linkedin") else 18)
             max_pages = 4
         elif limit <= 50:
-            needed_domains = max(limit * 3, 60)
+            needed_domains = max(limit * mult, 75 if mode in ("bluebook", "linkedin") else 60)
             max_pages = 7
         else:
-            needed_domains = max(limit * 3, 180)
+            needed_domains = max(limit * mult, 220 if mode in ("bluebook", "linkedin") else 180)
             max_pages = 10
 
         def _register_candidate(raw_url: str, title: str = "", phone: str = "", address: str = "", source: str = "", snippet: str = "") -> bool:
@@ -1114,39 +1153,57 @@ class SearchDiscoveryAgent:
                 elif limit <= 15:
                     places_queries = places_queries[:3]
 
+                places_to_run = []
                 for pq in places_queries:
-                    if is_cancelled and is_cancelled():
-                        logger.info("[SERPER:DISCOVERY] Cancellation observed during places discovery.")
-                        break
-                    if len(discovered_urls) >= needed_domains:
-                        break
                     pq_norm = (gl_key, pq.strip().lower())
-                    if pq_norm in self._executed_places_queries:
-                        continue
-                    self._executed_places_queries.add(pq_norm)
-                    try:
-                        places = await self.query_serper_places(pq, country, client, is_cancelled=is_cancelled)
-                        any_serper_success = True
-                        for pl in places:
-                            w = pl.get("website")
-                            if w:
-                                _register_candidate(
-                                    w,
-                                    title=pl.get("title", ""),
-                                    phone=pl.get("phoneNumber", ""),
-                                    address=pl.get("address", ""),
-                                    source="serper_places"
-                                )
-                                if len(discovered_urls) >= needed_domains:
-                                    break
-                    except SerperAPIError as ser_err:
-                        err_low = str(ser_err).lower()
-                        if "(401)" in err_low or "(403)" in err_low or "unauthorized" in err_low or "api key" in err_low:
-                            raise
-                        last_serper_err = ser_err
-                        logger.warning(f"[SERPER:DISCOVERY] Places query '{pq}' failed: {ser_err}")
-                    except Exception as ex:
-                        logger.warning(f"[SERPER:DISCOVERY] Places query '{pq}' warning: {ex}")
+                    if pq_norm not in self._executed_places_queries:
+                        places_to_run.append((pq, pq_norm))
+
+                disc_sem = asyncio.Semaphore(4)
+                fatal_places_err: Optional[SerperAPIError] = None
+
+                async def _run_place_q(pq_str: str, pq_key: tuple):
+                    nonlocal any_serper_success, last_serper_err, fatal_places_err
+                    async with disc_sem:
+                        if fatal_places_err or (is_cancelled and is_cancelled()) or len(discovered_urls) >= needed_domains:
+                            return
+                        self._executed_places_queries.add(pq_key)
+                        try:
+                            places = await self.query_serper_places(pq_str, country, client, is_cancelled=is_cancelled)
+                            any_serper_success = True
+                            added = False
+                            for pl in places:
+                                w = pl.get("website")
+                                if w:
+                                    if _register_candidate(
+                                        w,
+                                        title=pl.get("title", ""),
+                                        phone=pl.get("phoneNumber", ""),
+                                        address=pl.get("address", ""),
+                                        source="serper_places"
+                                    ):
+                                        added = True
+                                    if len(discovered_urls) >= needed_domains:
+                                        break
+                            if added and callable(on_progress):
+                                try:
+                                    on_progress(len(discovered_urls))
+                                except Exception:
+                                    pass
+                        except SerperAPIError as ser_err:
+                            err_low = str(ser_err).lower()
+                            if "(401)" in err_low or "(403)" in err_low or "unauthorized" in err_low or "api key" in err_low:
+                                fatal_places_err = ser_err
+                                return
+                            last_serper_err = ser_err
+                            logger.warning(f"[SERPER:DISCOVERY] Places query '{pq_str}' failed: {ser_err}")
+                        except Exception as ex:
+                            logger.warning(f"[SERPER:DISCOVERY] Places query '{pq_str}' warning: {ex}")
+
+                if places_to_run:
+                    await asyncio.gather(*[_run_place_q(pq_s, pq_k) for pq_s, pq_k in places_to_run])
+                if fatal_places_err is not None:
+                    raise fatal_places_err
 
             # 2. Serper Search API: Multi-page organic search (all modes)
             search_query_list: List[str] = []
@@ -1157,69 +1214,85 @@ class SearchDiscoveryAgent:
                     if q_str and q_str not in search_query_list:
                         search_query_list.append(q_str)
 
-            if mode == "bluebook":
-                built_queries = self.build_bluebook_queries(niche, city, state or country)
-            elif mode == "linkedin":
-                loc_parts = []
-                for p in (city, country):
-                    ps = (p or "").strip()
-                    if ps and ps.lower() != "global" and ps.lower() not in {x.lower() for x in loc_parts}:
-                        if not any(ps.lower() in x.lower() for x in loc_parts):
-                            loc_parts.append(ps)
-                loc_str = ", ".join(loc_parts) or country
-                built_queries = self.build_linkedin_queries(linkedin_target_type, job_title, niche, loc_str)
-            else:
-                built_queries = self.build_query_variations(niche, city, country)
-            for bq in built_queries:
-                if bq not in search_query_list:
-                    search_query_list.append(bq)
+            # Only generate default built_queries when caller did NOT pass an explicit wave batch
+            if not search_query_list:
+                if mode == "bluebook":
+                    built_queries = self.build_bluebook_queries(niche, city, state or country)
+                elif mode == "linkedin":
+                    loc_parts = []
+                    for p in (city, country):
+                        ps = (p or "").strip()
+                        if ps and ps.lower() != "global" and ps.lower() not in {x.lower() for x in loc_parts}:
+                            if not any(ps.lower() in x.lower() for x in loc_parts):
+                                loc_parts.append(ps)
+                    loc_str = ", ".join(loc_parts) or country
+                    built_queries = self.build_linkedin_queries(linkedin_target_type, job_title, niche, loc_str)
+                else:
+                    built_queries = self.build_query_variations(niche, city, country)
+                for bq in built_queries:
+                    if bq not in search_query_list:
+                        search_query_list.append(bq)
 
-            for sq in search_query_list:
-                if is_cancelled and is_cancelled():
-                    logger.info("[SERPER:DISCOVERY] Cancellation observed during organic search.")
-                    break
-                if len(discovered_urls) >= needed_domains:
-                    break
+            search_sem = asyncio.Semaphore(4)
+            fatal_search_err: Optional[SerperAPIError] = None
 
+            async def _run_search_query_pages(sq: str):
+                nonlocal any_serper_success, last_serper_err, fatal_search_err
                 for page in range(1, max_pages + 1):
-                    if is_cancelled and is_cancelled():
-                        break
-                    if len(discovered_urls) >= needed_domains:
+                    if fatal_search_err or (is_cancelled and is_cancelled()) or len(discovered_urls) >= needed_domains:
                         break
                     sq_norm = (mode, gl_key, sq.strip().lower(), page)
                     if sq_norm in self._executed_search_pages:
                         continue
-                    self._executed_search_pages.add(sq_norm)
-                    try:
-                        search_items = await self.query_serper_search(
-                            sq, country, page=page, client=client, num=20, is_cancelled=is_cancelled
-                        )
-                        any_serper_success = True
-                        if not search_items:
+                    async with search_sem:
+                        if fatal_search_err or (is_cancelled and is_cancelled()) or len(discovered_urls) >= needed_domains:
                             break
-                        for item in search_items:
-                            link = item.get("link")
-                            if link:
-                                _register_candidate(
-                                    link,
-                                    title=item.get("title", ""),
-                                    phone=item.get("phone", ""),
-                                    address=item.get("address", ""),
-                                    source=item.get("source", f"serper_{mode}"),
-                                    snippet=item.get("snippet", ""),
-                                )
-                                if len(discovered_urls) >= needed_domains:
-                                    break
-                    except SerperAPIError as ser_err:
-                        err_low = str(ser_err).lower()
-                        if "(401)" in err_low or "(403)" in err_low or "unauthorized" in err_low or "api key" in err_low:
-                            raise
-                        last_serper_err = ser_err
-                        logger.warning(f"[SERPER:DISCOVERY] Search query '{sq}' (page {page}) failed: {ser_err}")
-                        break
-                    except Exception as ex:
-                        logger.warning(f"[SERPER:DISCOVERY] Search query '{sq}' (page {page}) warning: {ex}")
-                        break
+                        if sq_norm in self._executed_search_pages:
+                            continue
+                        self._executed_search_pages.add(sq_norm)
+                        try:
+                            search_items = await self.query_serper_search(
+                                sq, country, page=page, client=client, num=20, is_cancelled=is_cancelled
+                            )
+                            any_serper_success = True
+                            if not search_items:
+                                break
+                            added = False
+                            for item in search_items:
+                                link = item.get("link")
+                                if link:
+                                    if _register_candidate(
+                                        link,
+                                        title=item.get("title", ""),
+                                        phone=item.get("phone", ""),
+                                        address=item.get("address", ""),
+                                        source=item.get("source", f"serper_{mode}"),
+                                        snippet=item.get("snippet", ""),
+                                    ):
+                                        added = True
+                                    if len(discovered_urls) >= needed_domains:
+                                        break
+                            if added and callable(on_progress):
+                                try:
+                                    on_progress(len(discovered_urls))
+                                except Exception:
+                                    pass
+                        except SerperAPIError as ser_err:
+                            err_low = str(ser_err).lower()
+                            if "(401)" in err_low or "(403)" in err_low or "unauthorized" in err_low or "api key" in err_low:
+                                fatal_search_err = ser_err
+                                break
+                            last_serper_err = ser_err
+                            logger.warning(f"[SERPER:DISCOVERY] Search query '{sq}' (page {page}) failed: {ser_err}")
+                            break
+                        except Exception as ex:
+                            logger.warning(f"[SERPER:DISCOVERY] Search query '{sq}' (page {page}) warning: {ex}")
+                            break
+
+            if search_query_list and len(discovered_urls) < needed_domains:
+                await asyncio.gather(*[_run_search_query_pages(sq) for sq in search_query_list])
+            if fatal_search_err is not None:
+                raise fatal_search_err
 
         if not any_serper_success and not discovered_urls and last_serper_err is not None:
             raise last_serper_err
@@ -1393,6 +1466,9 @@ class DeepScraperAgent:
             r"\bdatenschutz\b",
             r"\bimpressum\b",
             r"\bsite\s*map\b",
+            r"^(?:schedule|request|book|get|claim|call|speak\s+with|talk\s+to|start)\s+(?:a|an|your|our|free)?\b",
+            r"\bconsultation\s*(?:&|and)\s*quote\b",
+            r"\b(?:remodeling|consultancy|construction|roofing|plumbing|hvac|electrical|contracting)\s+(?:consultation|services?)\b",
         ]
 
         def _strip_contact(val: str) -> str:
@@ -2155,6 +2231,16 @@ class DeepScraperAgent:
         meta_phone = (meta.get("phone") or "").strip()
         meta_snippet = (meta.get("snippet") or "").strip()
 
+        # Guard against single-specialty off-trade mismatches (e.g., Fence company returned during Plumbing & Mechanical hunt)
+        _n_low = (niche or "").strip().lower()
+        _t_low = f"{meta_title} {raw_title}".lower()
+        if _n_low and any(k in _n_low for k in ("plumbing", "mechanical", "hvac", "electrical", "roofing", "concrete", "masonry", "drywall", "painting", "flooring")):
+            for _off_trade in ("fence", "fencing", "pest control", "lawn care", "moving company", "carpet cleaning"):
+                if _off_trade in _t_low and _off_trade not in _n_low:
+                    if not any(req_w in _t_low for req_w in re.findall(r"[a-z]{4,}", _n_low) if req_w not in ("contractors", "commercial", "construction", "services", "companies")):
+                        logger.debug(f"[BLUEBOOK] Skipping off-trade listing '{meta_title}' for niche='{niche}'")
+                        return None
+
         req_timeout = httpx.Timeout(connect=2.0, read=3.5, write=3.0, pool=3.0)
         ext_website = ""
         emails_found: Set[str] = set()
@@ -2375,6 +2461,13 @@ class DeepScraperAgent:
                 company_name = snip_at.group(1).strip()
             elif len(parts) == 2 and not any(k in parts[1].lower() for k in _role_words):
                 company_name = parts[1]
+            if not company_name and snippet:
+                corp_m = re.search(
+                    r'(?:at|@|·|\||-\s+)\s*([A-Z][A-Za-z0-9&.,\'\s-]{2,48}?\s+(?:LLC|Inc\.?|Corp\.?|Co\.?|Group|Construction|Contractors?|Builders?|Roofing|Plumbing|Mechanical|Electric(?:al)?|Engineering|Services|Solutions|Partners|Enterprises))\b',
+                    snippet,
+                )
+                if corp_m:
+                    company_name = corp_m.group(1).strip()
             if company_name and person_name and company_name.strip().lower() == person_name.strip().lower():
                 company_name = ""
             if company_name:
@@ -2391,11 +2484,18 @@ class DeepScraperAgent:
 
         company_site = ""
         li_site_snippets: List[str] = []
-        if discovery_agent and company_name and len(company_name) >= 3 and not (is_cancelled and is_cancelled()):
+        lookup_label = company_name if (company_name and len(company_name) >= 3) else (
+            f"{person_name} {niche}".strip() if (is_person_profile and person_name and len(person_name) >= 3) else ""
+        )
+        if discovery_agent and lookup_label and not (is_cancelled and is_cancelled()):
             try:
                 async with httpx.AsyncClient(headers=_rotated_headers(), timeout=8.0, follow_redirects=True, verify=False) as client:
-                    clean_co = " ".join(re.sub(r'[&"\(\)]+', " ", company_name).split())
-                    q = f"{clean_co} {clean_city} official website".strip()
+                    clean_co = " ".join(re.sub(r'[&"\(\)]+', " ", lookup_label).split())
+                    q = (
+                        f"{clean_co} {clean_city} official website".strip()
+                        if company_name
+                        else f"{clean_co} {clean_city} company website contact".strip()
+                    )
                     res_items = await discovery_agent.query_serper_search(
                         q, clean_country, page=1, client=client, num=6, is_cancelled=is_cancelled
                     )
@@ -2410,15 +2510,18 @@ class DeepScraperAgent:
                         c_url = SearchDiscoveryAgent.clean_candidate_url(it.get("link", ""), workspace_mode="google")
                         if not c_url:
                             continue
-                        if _domain_matches_company(company_name, c_url):
+                        if company_name and _domain_matches_company(company_name, c_url):
                             if not company_site:
                                 company_site = c_url
                         elif not fallback_site and not any(b in c_url.lower() for b in _LINKEDIN_NON_COMPANY_DOMAINS):
                             fallback_site = c_url
                     if not company_site and fallback_site:
                         company_site = fallback_site
+                        if not company_name:
+                            cand_dom = urlparse(company_site).netloc.replace("www.", "").lower()
+                            company_name = LeadValidationFilter.extract_brand_name_from_domain(cand_dom)
             except Exception as ex:
-                logger.debug(f"[LINKEDIN] Domain lookup warning for '{company_name}': {ex}")
+                logger.debug(f"[LINKEDIN] Domain lookup warning for '{lookup_label}': {ex}")
 
         if company_site and not (is_cancelled and is_cancelled()):
             site_lead = await self.scrape_url(

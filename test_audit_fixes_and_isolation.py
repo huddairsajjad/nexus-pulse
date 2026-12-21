@@ -2774,6 +2774,135 @@ class Test3ModeTrialMultiProviderAndExports(unittest.TestCase):
                 self.mongo.db.users.delete_many({"id": op_id})
                 self.mongo.db.leads.delete_many({"id": f"lead_mk_{self.tag}"})
 
+    def test_26_full_qa_audit_fixes_50states_pipeline_actions_scraper_and_antispam(self):
+        import asyncio
+        import re as _re
+        from core.agents.scraper_agent import SearchDiscoveryAgent
+        from core.hygiene.lead_validator import LeadValidationFilter
+        from core.outreach.dedup_engine import is_historically_seen
+
+        # 1. Scraper query hygiene: keep linkedin.com/company path, no OR chains, no job title on primary company query
+        simple = SearchDiscoveryAgent.to_simple_query("site:linkedin.com/company Roofing Houston")
+        self.assertIn("linkedin.com/company", simple)
+        li_q = SearchDiscoveryAgent.build_linkedin_queries("company", "Estimator", "Roofing", "Houston, Texas")
+        self.assertNotIn("Estimator", li_q[0])
+        self.assertTrue(all(" OR " not in q for q in li_q), li_q)
+        li_exec = SearchDiscoveryAgent.build_linkedin_queries("executives", "", "Construction", "Texas")
+        self.assertTrue(all(" OR " not in q for q in li_exec), li_exec)
+
+        # 2. Non-free-tier HTTP 400 on site: query retries num=10 FIRST with site: intact (no global fallback poisoning)
+        agent = SearchDiscoveryAgent(serper_api_key="test_k", query_mode="auto")
+        sent = []
+
+        class _R:
+            def __init__(self, code, data, text=""):
+                self.status_code, self._d, self.text = code, data, text
+
+            def json(self):
+                return self._d
+
+        class _C:
+            async def post(self, url, json=None, headers=None, timeout=None):
+                sent.append((json or {}).get("q"), ) if False else sent.append(((json or {}).get("q"), (json or {}).get("num")))
+                if (json or {}).get("num", 10) > 10:
+                    return _R(400, {}, '{"message": "num too large"}')
+                return _R(200, {"organic": [{"link": "https://www.linkedin.com/company/acme-roofing", "title": "Acme Roofing"}]})
+
+        items = asyncio.run(agent.query_serper_search("site:linkedin.com/company Roofing Houston", "United States", page=1, client=_C(), num=20))
+        self.assertEqual(len(items), 1)
+        self.assertEqual(sent[-1], ("site:linkedin.com/company Roofing Houston", 10))
+        self.assertFalse(agent._free_tier_fallback_active)
+
+        # 3. CTA headline company names fall back cleanly
+        cleaned = LeadValidationFilter.clean_company_name("Schedule a Remodeling Consultation & Quote", "level1gc.com")
+        self.assertNotIn("Schedule", cleaned or "")
+
+        # 4. Anti-spam copy: no raw search tokens / "Local" placeholder in rendered default template
+        rendered = self.tpl_mgr.match_and_render_template(
+            operator_id=f"no_tpl_{self.tag}", niche="Roofing gmail.com", company_name="Acme Roofing",
+            recipient_email=f"info_{self.tag}@acmeroofing.com", country="Texas", city="", workspace_mode="google",
+        )
+        self.assertNotIn("gmail.com", rendered["body"].lower())
+        self.assertNotIn("Local,", rendered["body"])
+        gate_src = (Path(__file__).resolve().parent / "core" / "outreach" / "approval_gate.py").read_text(encoding="utf-8")
+        self.assertIn('MIMEMultipart("alternative")', gate_src)
+        self.assertIn('payload["html_body"] = html_body', gate_src)
+        self.assertNotIn("smart_reply_to or c_sender", gate_src)
+
+        # 5. Pipeline single & bulk actions (Operator + Admin parity, strict cross-user isolation)
+        op_q = self.gate.queue_outreach(
+            lead_id=f"l_pa_{self.tag}", company_name="Pipeline Op Roofing", recipient=f"pa_{self.tag}@pipeop-roof.com",
+            country="United States", niche="Roofing", operator_id=self.op_id, owner_username=self.op_user,
+            tenant_id=self.op_id, workspace_mode="google", website_url="https://pipeop-roof.com", phone_number="N/A",
+        )
+        adm_q = self.gate.queue_outreach(
+            lead_id=f"l_pb_{self.tag}", company_name="Pipeline Admin Roofing", recipient=f"pb_{self.tag}@pipeadm-roof.com",
+            country="United States", niche="Roofing", operator_id=self.admin_id, owner_username=self.admin_user,
+            tenant_id=self.admin_id, workspace_mode="google", website_url="https://pipeadm-roof.com", phone_number="N/A",
+        )
+        op_qid, adm_qid = op_q["queue_id"], adm_q["queue_id"]
+        self.assertTrue(op_qid and adm_qid)
+
+        # Mode-scoped dedup: google lead does not block the same email in bluebook
+        with self.db.get_connection() as conn:
+            seen_g, _ = is_historically_seen("", f"pa_{self.tag}@pipeop-roof.com", conn, owner_username=self.op_user, operator_id=self.op_id, workspace_mode="google")
+            seen_b, _ = is_historically_seen("", f"pa_{self.tag}@pipeop-roof.com", conn, owner_username=self.op_user, operator_id=self.op_id, workspace_mode="bluebook")
+        self.assertTrue(seen_g)
+        self.assertFalse(seen_b)
+
+        # Cross-user isolation: operator cannot touch admin card, admin cannot touch operator card
+        r_x1 = self.client.post(f"/api/outreach/pipeline/{adm_qid}/action", headers=self.op_headers, json={"action": "archive"})
+        r_x2 = self.client.post(f"/api/outreach/pipeline/{op_qid}/action", headers=self.admin_headers, json={"action": "archive"})
+        self.assertEqual(r_x1.status_code, 403, r_x1.text)
+        self.assertEqual(r_x2.status_code, 403, r_x2.text)
+
+        def _kanban(hdrs, archived=False):
+            qs = "?workspace_mode=google" + ("&include_archived=true" if archived else "")
+            return {x.get("id"): x for x in self.client.get(f"/api/kanban/leads{qs}", headers=hdrs).json()}
+
+        for hdrs, qid in ((self.op_headers, op_qid), (self.admin_headers, adm_qid)):
+            r_a = self.client.post(f"/api/outreach/pipeline/{qid}/action", headers=hdrs, json={"action": "archive"})
+            self.assertEqual(r_a.status_code, 200, r_a.text)
+            self.assertNotIn(qid, _kanban(hdrs))
+            self.assertTrue(_kanban(hdrs, archived=True)[qid]["is_archived"])
+            r_u = self.client.post(f"/api/outreach/pipeline/{qid}/action", headers=hdrs, json={"action": "unarchive"})
+            self.assertEqual(r_u.status_code, 200, r_u.text)
+            self.assertIn(qid, _kanban(hdrs))
+            r_c = self.client.post(f"/api/outreach/pipeline/{qid}/action", headers=hdrs, json={"action": "move_converted"})
+            self.assertEqual(r_c.json()["status"], "CLOSED")
+            r_r = self.client.post(f"/api/outreach/pipeline/{qid}/action", headers=hdrs, json={"action": "retry_gate"})
+            self.assertEqual(r_r.json()["status"], "PENDING_APPROVAL")
+            r_s = self.client.post(f"/api/outreach/pipeline/{qid}/action", headers=hdrs, json={"action": "move_sent"})
+            self.assertEqual(r_s.status_code, 200, r_s.text)
+
+        r_bulk = self.client.post("/api/outreach/pipeline/bulk-action", headers=self.op_headers, json={"action": "archive_dispatched", "workspace_mode": "google"})
+        self.assertEqual(r_bulk.status_code, 200, r_bulk.text)
+        self.assertGreaterEqual(r_bulk.json()["affected_count"], 1)
+        self.assertNotIn(op_qid, _kanban(self.op_headers))
+        self.assertIn(adm_qid, _kanban(self.admin_headers))  # admin card untouched by operator bulk action
+        r_un = self.client.post("/api/outreach/pipeline/bulk-action", headers=self.op_headers, json={"action": "unarchive_all", "workspace_mode": "google"})
+        self.assertEqual(r_un.status_code, 200, r_un.text)
+        self.assertIn(op_qid, _kanban(self.op_headers))
+        bad = self.client.post("/api/outreach/pipeline/bulk-action", headers=self.op_headers, json={"action": "nuke_all", "workspace_mode": "google"})
+        self.assertEqual(bad.status_code, 400)
+
+        for hdrs, qid in ((self.op_headers, op_qid), (self.admin_headers, adm_qid)):
+            r_d = self.client.post(f"/api/outreach/pipeline/{qid}/action", headers=hdrs, json={"action": "delete"})
+            self.assertEqual(r_d.status_code, 200, r_d.text)
+            r_gone = self.client.post(f"/api/outreach/pipeline/{qid}/action", headers=hdrs, json={"action": "archive"})
+            self.assertEqual(r_gone.status_code, 404, r_gone.text)
+
+        # 6. Frontend markers: all 50 US states mapped, pipeline controls, Gmail guide intact
+        app_txt = (Path(__file__).resolve().parent / "ui" / "js" / "app.js").read_text(encoding="utf-8")
+        m_block = _re.search(r"const US_STATE_CITIES_MAP = \{(.*?)\n\};", app_txt, _re.S)
+        self.assertIsNotNone(m_block)
+        self.assertEqual(len(_re.findall(r'^\s*"[a-z ]+":\s*\[', m_block.group(1), _re.M)), 50)
+        for marker in ("handleBluebookStateChange", "LINKEDIN_COUNTRY_LOCATIONS_MAP", "LINKEDIN_ROLE_BY_TYPE_MAP",
+                       "Archive Dispatched", "Show Archived", "handlePipelineCardAction", "handleBulkPipelineAction",
+                       "selectedPipelineLead", "preserved_count", "WEBHOOK_SCRIPT_TEMPLATE"):
+            self.assertIn(marker, app_txt)
+        self.assertNotIn(".toUpperCase().strip()", app_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1204,6 +1204,7 @@ def get_kanban_leads(
     current_user: Dict[str, Any] = Depends(get_current_user),
     operator_id: Optional[str] = Query(None),
     workspace_mode: Optional[str] = Query(None),
+    include_archived: bool = Query(False),
 ):
     """
     Returns pipeline leads grouped by lifecycle status, partitioned by tenant AND workspace_mode.
@@ -1307,6 +1308,10 @@ def get_kanban_leads(
                 item["company_name"] = re.sub(r'^(?:contact\s+us\s*[:\-–—]?\s*|contact\s+)', '', str(item["company_name"]).strip(), flags=re.IGNORECASE).strip() or item["company_name"]
             if not str(item.get("workspace_mode") or "").strip():
                 item["workspace_mode"] = "google"
+            _st_u = str(item.get("status") or "").upper().strip()
+            item["is_archived"] = bool(_st_u == "ARCHIVED" or item.get("archived"))
+        if not include_archived:
+            items = [it for it in items if not it.get("is_archived") and str(it.get("status") or "").upper().strip() != "ARCHIVED"]
         return items
 
     # 2. Query local SQLite (for offline/test mode)
@@ -1454,6 +1459,11 @@ def get_kanban_leads(
                 item["phone_number"] = "N/A"
             if not str(item.get("workspace_mode") or "").strip():
                 item["workspace_mode"] = "google"
+            _st_u2 = str(item.get("status") or "").upper().strip()
+            item["is_archived"] = bool(_st_u2 == "ARCHIVED" or item.get("archived"))
+
+        if not include_archived:
+            items = [it for it in items if not it.get("is_archived") and str(it.get("status") or "").upper().strip() != "ARCHIVED"]
 
         return items
 
@@ -3308,6 +3318,16 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
     webhook_err = None
     used_mb = mb
 
+    import html as _hr_html_mod
+    from email.mime.multipart import MIMEMultipart as _HRMultipart
+    _hr_paras = [p.strip() for p in re.split(r"\n\s*\n", (req.response_body or "").strip()) if p.strip()]
+    _hr_html_body = (
+        '<div style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,Arial,sans-serif;'
+        'font-size:14px;line-height:1.55;color:#111827;">'
+        + "".join(f'<p style="margin:0 0 12px 0;">{_hr_html_mod.escape(p).replace(chr(10), "<br>")}</p>' for p in _hr_paras)
+        + "</div>"
+    )
+
     def _try_hr_webhook(wh_url: str, from_addr: str, disp: str) -> tuple[bool, Optional[str]]:
         from core.outreach.approval_gate import _send_webhook_request
         payload = {
@@ -3316,6 +3336,7 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
             "recipient": req.recipient.strip(),
             "subject": subject,
             "body": req.response_body,
+            "text_body": req.response_body,
             "sender_name": disp or "H.Huddair",
             "from_name": disp or "H.Huddair",
             "from_email": from_addr,
@@ -3324,6 +3345,8 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
             "user_id": str(target_op or ""),
             "provider": mb_prov,
         }
+        if mb_prov not in ("google", "gmail", ""):
+            payload["html_body"] = _hr_html_body
         try:
             resp_json = _send_webhook_request(wh_url, payload, max_retries=2)
             if isinstance(resp_json, dict) and str(resp_json.get("status", "")).strip().lower() in ("success", "ok", "sent", "delivered", "accepted", "queued"):
@@ -3333,8 +3356,8 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
         except Exception as wh_e:
             return False, str(wh_e)
 
-    def _build_hr_mime(from_addr: str, disp: str) -> MIMEText:
-        m = MIMEText(req.response_body, "plain", "utf-8")
+    def _build_hr_mime(from_addr: str, disp: str) -> Any:
+        m = _HRMultipart("alternative")
         m["From"] = formataddr((disp, from_addr)) if disp else from_addr
         m["Reply-To"] = formataddr((disp, from_addr)) if disp else from_addr
         m["To"] = req.recipient.strip()
@@ -3345,6 +3368,8 @@ def send_hot_reply(req: DispatchHotReplyRequest, current_user: Dict[str, Any] = 
         if orig_msg_id:
             m["In-Reply-To"] = orig_msg_id
             m["References"] = orig_msg_id
+        m.attach(MIMEText(req.response_body, "plain", "utf-8"))
+        m.attach(MIMEText(_hr_html_body, "html", "utf-8"))
         return m
 
     if active_webhook:
@@ -3721,6 +3746,252 @@ def update_outreach_lead_status(req: UpdateLeadStatusRequest, current_user: Dict
     except Exception:
         pass
     return {"success": True, "queue_id": _queue_id, "status": new_status}
+
+
+class PipelineCardActionRequest(BaseModel):
+    action: str = Field(..., description="archive | unarchive | move_converted | move_sent | retry_gate | delete")
+
+
+class PipelineBulkActionRequest(BaseModel):
+    action: str = Field(..., description="archive_dispatched | delete_dispatched | retry_failed | unarchive_all")
+    workspace_mode: Optional[str] = Field(default="google")
+
+
+def _user_owns_pipeline_doc(doc_or_row: Dict[str, Any], current_user: Dict[str, Any]) -> bool:
+    op_id = (current_user.get("id") or "").strip()
+    owner_u = (current_user.get("username") or "").strip().lower()
+    tenant_id = (current_user.get("tenant_id") or op_id or "").strip()
+    is_admin = current_user.get("role") == "admin"
+
+    d_owner = str(doc_or_row.get("owner_username") or "").strip().lower()
+    d_op = str(doc_or_row.get("operator_id") or "").strip()
+    d_tid = str(doc_or_row.get("tenant_id") or "").strip()
+
+    if not d_owner and not d_op and not d_tid:
+        return is_admin
+    if is_admin and (d_owner in ("admin", "") and d_op in ("admin", "global", "") and d_tid in ("admin", "global", "")):
+        return True
+    return (
+        (bool(owner_u) and d_owner == owner_u)
+        or (bool(op_id) and d_op == op_id)
+        or (bool(tenant_id) and d_tid == tenant_id)
+    )
+
+
+@router.post("/outreach/pipeline/bulk-action")
+def bulk_pipeline_action(req: PipelineBulkActionRequest, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Executes mode-scoped bulk pipeline housekeeping (archive_dispatched, retry_failed, unarchive_all, delete_dispatched) strictly isolated per user."""
+    act = (req.action or "").strip().lower()
+    valid_actions = {"archive_dispatched", "delete_dispatched", "retry_failed", "unarchive_all"}
+    if act not in valid_actions:
+        raise HTTPException(status_code=400, detail=f"Unsupported bulk pipeline action '{req.action}'.")
+
+    from database.mongo_engine import normalize_workspace_mode, build_mode_filter
+    mode_norm = normalize_workspace_mode(req.workspace_mode or "google")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    db = get_db_engine()
+    op_id = (current_user.get("id") or "").strip()
+    owner_u = (current_user.get("username") or "").strip().lower()
+    tenant_id = (current_user.get("tenant_id") or op_id or "").strip()
+    affected = 0
+
+    try:
+        mongo = get_mongo_engine()
+        if mongo and mongo.db is not None:
+            scope_f = mongo.build_scope_filter(current_user=current_user)
+            mode_f = build_mode_filter(mode_norm, allow_shared=False)
+            q_parts: List[Dict[str, Any]] = []
+            if scope_f:
+                q_parts.append(scope_f)
+            if mode_f:
+                q_parts.append(mode_f)
+            if act in ("archive_dispatched", "delete_dispatched"):
+                q_parts.append({"status": {"$in": ["SENT", "DISPATCHED"]}})
+            elif act == "retry_failed":
+                q_parts.append({"$or": [
+                    {"status": {"$in": ["FAILED", "DISPATCH_FAILED", "BOUNCED", "ERROR"]}},
+                    {"dispatch_error": {"$exists": True, "$nin": ["", None]}},
+                ]})
+            elif act == "unarchive_all":
+                q_parts.append({"$or": [{"status": "ARCHIVED"}, {"archived": True}]})
+            q_mongo = {"$and": q_parts} if len(q_parts) > 1 else (q_parts[0] if q_parts else {})
+            docs = list(mongo.db.outreach.find(q_mongo, {"_id": 1, "id": 1, "queue_id": 1, "lead_id": 1, "status": 1, "previous_status": 1}))
+            if docs:
+                doc_oids = [d["_id"] for d in docs]
+                if act == "archive_dispatched":
+                    for d in docs:
+                        prev_st = str(d.get("status") or "SENT").upper()
+                        mongo.db.outreach.update_one(
+                            {"_id": d["_id"]},
+                            {"$set": {"status": "ARCHIVED", "archived": True, "previous_status": prev_st, "archived_at": now_iso, "updated_at": now_iso}},
+                        )
+                    affected = len(doc_oids)
+                elif act == "delete_dispatched":
+                    res_del = mongo.db.outreach.delete_many({"_id": {"$in": doc_oids}})
+                    affected = int(res_del.deleted_count)
+                elif act == "retry_failed":
+                    res_up = mongo.db.outreach.update_many(
+                        {"_id": {"$in": doc_oids}},
+                        {"$set": {"status": "PENDING_APPROVAL", "archived": False, "dispatch_error": "", "bounce_reason": "", "updated_at": now_iso}},
+                    )
+                    affected = int(res_up.modified_count or len(doc_oids))
+                elif act == "unarchive_all":
+                    for d in docs:
+                        rest_st = str(d.get("previous_status") or "SENT").upper()
+                        if rest_st == "ARCHIVED":
+                            rest_st = "SENT"
+                        mongo.db.outreach.update_one(
+                            {"_id": d["_id"]},
+                            {"$set": {"status": rest_st, "archived": False, "updated_at": now_iso}},
+                        )
+                    affected = len(doc_oids)
+    except Exception as _mb_err:
+        logger.warning(f"[PIPELINE:BULK] MongoDB bulk action notice: {_mb_err}")
+
+    # Mirror in local SQLite cache if rows exist (for test/offline mode)
+    with db.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT id, status, bounce_reason, operator_id, owner_username, COALESCE(tenant_id, operator_id) as tenant_id, COALESCE(workspace_mode, 'google') as workspace_mode FROM outreach_queue"
+        ).fetchall()
+        matched_ids = []
+        for r in rows:
+            rd = dict(r)
+            if normalize_workspace_mode(rd.get("workspace_mode")) != mode_norm:
+                continue
+            if not _user_owns_pipeline_doc(rd, current_user):
+                continue
+            st_u = str(rd.get("status") or "").upper().strip()
+            if act in ("archive_dispatched", "delete_dispatched") and st_u in ("SENT", "DISPATCHED"):
+                matched_ids.append(rd["id"])
+            elif act == "retry_failed" and (st_u in ("FAILED", "DISPATCH_FAILED", "BOUNCED", "ERROR") or bool(str(rd.get("bounce_reason") or "").strip())):
+                matched_ids.append(rd["id"])
+            elif act == "unarchive_all" and st_u == "ARCHIVED":
+                matched_ids.append(rd["id"])
+        if matched_ids:
+            ph = ",".join(["?"] * len(matched_ids))
+            if act == "archive_dispatched":
+                conn.execute(f"UPDATE outreach_queue SET status = 'ARCHIVED' WHERE id IN ({ph})", matched_ids)
+            elif act == "delete_dispatched":
+                conn.execute(f"DELETE FROM outreach_queue WHERE id IN ({ph})", matched_ids)
+            elif act == "retry_failed":
+                conn.execute(f"UPDATE outreach_queue SET status = 'PENDING_APPROVAL', bounce_reason = NULL, bounced_at = NULL WHERE id IN ({ph})", matched_ids)
+            elif act == "unarchive_all":
+                conn.execute(f"UPDATE outreach_queue SET status = 'SENT' WHERE id IN ({ph})", matched_ids)
+            conn.commit()
+            if affected == 0:
+                affected = len(matched_ids)
+
+    return {"success": True, "action": act, "workspace_mode": mode_norm, "affected_count": affected}
+
+
+@router.post("/outreach/pipeline/{queue_id}/action")
+def single_pipeline_card_action(queue_id: str, req: PipelineCardActionRequest, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Executes an individual card action (archive, unarchive, move_converted, move_sent, retry_gate, delete) strictly scoped per user in live MongoDB."""
+    act = (req.action or "").strip().lower()
+    valid_actions = {"archive", "unarchive", "move_converted", "move_sent", "retry_gate", "delete"}
+    if act not in valid_actions:
+        raise HTTPException(status_code=400, detail=f"Unsupported pipeline action '{req.action}'.")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    db = get_db_engine()
+    op_id = (current_user.get("id") or "").strip()
+    owner_u = (current_user.get("username") or "").strip().lower()
+    tenant_id = (current_user.get("tenant_id") or op_id or "").strip()
+    found_any = False
+    new_status = ""
+    target_lead_id = ""
+    target_recipient = ""
+
+    # 1. Live MongoDB check & update
+    try:
+        mongo = get_mongo_engine()
+        if mongo and mongo.db is not None:
+            mdoc = mongo.db.outreach.find_one({"$or": [{"id": queue_id}, {"queue_id": queue_id}]})
+            if mdoc:
+                if not _user_owns_pipeline_doc(mdoc, current_user):
+                    raise HTTPException(status_code=403, detail="Access denied: pipeline card belongs to another workspace.")
+                found_any = True
+                target_lead_id = str(mdoc.get("lead_id") or "")
+                target_recipient = str(mdoc.get("recipient") or "").strip().lower()
+                cur_st = str(mdoc.get("status") or "SENT").upper().strip()
+                tf = mongo._build_tenant_filter(owner_username=owner_u, operator_id=op_id, tenant_id=tenant_id)
+                if act == "delete":
+                    mongo.db.outreach.delete_one({"_id": mdoc["_id"]})
+                    new_status = "DELETED"
+                elif act == "archive":
+                    prev_st = cur_st if cur_st != "ARCHIVED" else str(mdoc.get("previous_status") or "SENT")
+                    new_status = "ARCHIVED"
+                    mongo.db.outreach.update_one(
+                        {"_id": mdoc["_id"]},
+                        {"$set": {"status": "ARCHIVED", "archived": True, "previous_status": prev_st, "archived_at": now_iso, "updated_at": now_iso}},
+                    )
+                elif act == "unarchive":
+                    rest_st = str(mdoc.get("previous_status") or "SENT").upper().strip()
+                    if rest_st in ("", "ARCHIVED"):
+                        rest_st = "SENT"
+                    new_status = rest_st
+                    mongo.db.outreach.update_one(
+                        {"_id": mdoc["_id"]},
+                        {"$set": {"status": rest_st, "archived": False, "updated_at": now_iso}},
+                    )
+                elif act == "move_converted":
+                    new_status = "CLOSED"
+                    mongo.db.outreach.update_one(
+                        {"_id": mdoc["_id"]},
+                        {"$set": {"status": "CLOSED", "archived": False, "is_hot_lead": 0, "converted_at": now_iso, "replied_at": mdoc.get("replied_at") or now_iso, "updated_at": now_iso}},
+                    )
+                    if target_lead_id:
+                        lq = {"$or": [{"lead_id": target_lead_id}, {"id": target_lead_id}]}
+                        mongo.db.leads.update_one({"$and": [lq, tf]} if tf else lq, {"$set": {"status": "converted", "is_hot_lead": 0, "converted_at": now_iso, "updated_at": now_iso}})
+                elif act == "move_sent":
+                    new_status = "SENT"
+                    mongo.db.outreach.update_one(
+                        {"_id": mdoc["_id"]},
+                        {"$set": {"status": "SENT", "archived": False, "is_hot_lead": 0, "updated_at": now_iso}},
+                    )
+                elif act == "retry_gate":
+                    new_status = "PENDING_APPROVAL"
+                    mongo.db.outreach.update_one(
+                        {"_id": mdoc["_id"]},
+                        {"$set": {"status": "PENDING_APPROVAL", "archived": False, "dispatch_error": "", "bounce_reason": "", "updated_at": now_iso}},
+                    )
+    except HTTPException:
+        raise
+    except Exception as _ms_err:
+        logger.warning(f"[PIPELINE:ACTION] MongoDB single action notice: {_ms_err}")
+
+    # 2. Local SQLite mirror (for test/offline mode)
+    with db.get_connection() as conn:
+        row = conn.execute(
+            "SELECT id, lead_id, recipient, status, operator_id, owner_username, COALESCE(tenant_id, operator_id) as tenant_id FROM outreach_queue WHERE id = ?",
+            (queue_id,),
+        ).fetchone()
+        if row:
+            rd = dict(row)
+            if not _user_owns_pipeline_doc(rd, current_user):
+                raise HTTPException(status_code=403, detail="Access denied: pipeline card belongs to another workspace.")
+            found_any = True
+            if act == "delete":
+                conn.execute("DELETE FROM outreach_queue WHERE id = ?", (queue_id,))
+                new_status = "DELETED"
+            elif act == "archive":
+                conn.execute("UPDATE outreach_queue SET status = 'ARCHIVED' WHERE id = ?", (queue_id,))
+                new_status = "ARCHIVED"
+            elif act in ("unarchive", "move_sent"):
+                conn.execute("UPDATE outreach_queue SET status = 'SENT' WHERE id = ?", (queue_id,))
+                new_status = new_status or "SENT"
+            elif act == "move_converted":
+                conn.execute("UPDATE outreach_queue SET status = 'CLOSED', replied_at = COALESCE(replied_at, CURRENT_TIMESTAMP) WHERE id = ?", (queue_id,))
+                new_status = "CLOSED"
+            elif act == "retry_gate":
+                conn.execute("UPDATE outreach_queue SET status = 'PENDING_APPROVAL', bounce_reason = NULL, bounced_at = NULL WHERE id = ?", (queue_id,))
+                new_status = "PENDING_APPROVAL"
+            conn.commit()
+
+    if not found_any:
+        raise HTTPException(status_code=404, detail="Pipeline item not found.")
+
+    return {"success": True, "queue_id": queue_id, "action": act, "status": new_status}
 
 
 @router.post("/webhooks/inbound-reply/{mailbox_id}")
@@ -4646,6 +4917,18 @@ async def _run_scrape_job(
         crawl_concurrency = 10 if mode == "bluebook" else 8
         crawl_sem = asyncio.Semaphore(crawl_concurrency)
         db_lock = asyncio.Lock()
+        _mx_cache: Dict[str, Dict[str, Any]] = {}
+
+        # Initialize live non-null progress immediately so /api/scrape/status/{job_id} streams real-time counts from second 0
+        _update_job(job_id, progress={
+            "phase": "discovering",
+            "scraped_raw": 0,
+            "filtered_count": 0,
+            "clean_count": 0,
+            "current_lead_count": 0,
+            "target_lead_count": limit,
+            "discovered_candidates": total_domains_found,
+        })
 
         # Build progressive query batches per active workspace mode
         if mode == "bluebook":
@@ -4740,7 +5023,7 @@ async def _run_scrape_job(
 
                 try:
                     with db.get_connection() as _dedup_conn:
-                        _hist_seen, _hist_reason = is_historically_seen(domain_part, "", _dedup_conn, owner_username=owner, operator_id=op_id)
+                        _hist_seen, _hist_reason = is_historically_seen(domain_part, "", _dedup_conn, owner_username=owner, operator_id=op_id, workspace_mode=mode)
                     if _hist_seen:
                         async with db_lock:
                             rejected_leads.append({"domain": domain_part, "url": clean_url, "reason": "HISTORICAL_DUPLICATE", "details": _hist_reason})
@@ -4788,20 +5071,36 @@ async def _run_scrape_job(
                     rejected_leads.append({"domain": domain_part, "url": clean_url, "reason": "NO_CONTACTS_FOUND"})
                 return
 
+            # Pre-verify MX domains in parallel OUTSIDE db_lock (with per-job cache) so worker threads never serialize on DNS
+            candidate_emails = [
+                em for em in lead.all_emails
+                if em.email and not scraper._is_junk_email(em.email)
+            ][:3]
+            if not candidate_emails:
+                async with db_lock:
+                    rejected_leads.append({"domain": domain_part, "url": clean_url, "reason": "NO_CONTACTS_FOUND"})
+                return
+
+            prechecked_mx: Dict[str, Dict[str, Any]] = {}
+            for _cem in candidate_emails:
+                if _cancelled() or len(verified_leads) >= limit:
+                    break
+                _tem = (_cem.email or "").strip().lower()
+                if not _tem or "@" not in _tem:
+                    continue
+                _edom = _tem.split("@")[-1]
+                if _edom in _mx_cache:
+                    prechecked_mx[_edom] = _mx_cache[_edom]
+                else:
+                    _mx_r = await asyncio.to_thread(verify_mx_record, _edom, 3)
+                    _mx_cache[_edom] = _mx_r
+                    prechecked_mx[_edom] = _mx_r
+
             async with db_lock:
                 if _cancelled() or len(verified_leads) >= limit:
                     return
 
                 total_emails_extracted += len(lead.all_emails)
-
-                # Multi-Email Extraction: Queue up to 3 commercial/operational valid emails per organization
-                candidate_emails = [
-                    em for em in lead.all_emails
-                    if em.email and not scraper._is_junk_email(em.email)
-                ][:3]
-                if not candidate_emails:
-                    rejected_leads.append({"domain": domain_part, "url": clean_url, "reason": "NO_CONTACTS_FOUND"})
-                    return
                 saved_any_for_company = False
 
                 for scraped_em in candidate_emails:
@@ -4813,9 +5112,10 @@ async def _run_scrape_job(
                         continue
 
                     em_domain = target_email.split("@")[-1]
-
-                    # Non-blocking MX verification on the target email domain
-                    mx_result = await asyncio.to_thread(verify_mx_record, em_domain, 3)
+                    mx_result = prechecked_mx.get(em_domain) or _mx_cache.get(em_domain)
+                    if mx_result is None:
+                        mx_result = await asyncio.to_thread(verify_mx_record, em_domain, 3)
+                        _mx_cache[em_domain] = mx_result
                     if _cancelled():
                         break
                     if not mx_result.get("deliverable", True):
@@ -4825,9 +5125,9 @@ async def _run_scrape_job(
                         })
                         continue
 
-                    # Check if this specific email is already queued for this user
+                    # Check if this specific email is already queued for this user in this workspace_mode
                     with db.get_connection() as _check_c:
-                        is_seen_em, _ = is_historically_seen("", target_email, _check_c, owner_username=owner, operator_id=op_id)
+                        is_seen_em, _ = is_historically_seen("", target_email, _check_c, owner_username=owner, operator_id=op_id, workspace_mode=mode)
                     if is_seen_em:
                         rejected_leads.append({
                             "domain": domain_part, "email": target_email,
@@ -4869,7 +5169,8 @@ async def _run_scrape_job(
                         owner_username=owner,
                         dedup_by_email_only=True,
                         defer_export=True,
-                        tenant_id=t_id
+                        tenant_id=t_id,
+                        preverified_mx_ok=True,
                     )
                     if pres.get("partition_dir"):
                         touched_partition_dirs.add(pres["partition_dir"])
@@ -4912,7 +5213,7 @@ async def _run_scrape_job(
                             try:
                                 _reg_dom = "" if is_directory_mode else lead.domain
                                 with db.get_connection() as _reg_conn:
-                                    register_domain_seen(_reg_dom, target_email, pres.get("lead_id"), _reg_conn, owner_username=owner)
+                                    register_domain_seen(_reg_dom, target_email, pres.get("lead_id"), _reg_conn, owner_username=owner, workspace_mode=mode)
                             except Exception:
                                 pass
                             if len(verified_leads) >= limit:
@@ -4935,11 +5236,13 @@ async def _run_scrape_job(
                     _existing_domains.add(lead.domain.lower())
 
                 _update_job(job_id, progress={
+                    "phase": "scraping",
                     "scraped_raw": len(scraped_leads_summary),
                     "filtered_count": len(rejected_leads),
                     "clean_count": len(verified_leads),
                     "current_lead_count": len(verified_leads),
-                    "target_lead_count": limit
+                    "target_lead_count": limit,
+                    "discovered_candidates": total_domains_found,
                 })
 
         # Dynamic Target-Scaling Discovery & Parallel Worker-Pool Crawl Loop
@@ -5051,9 +5354,28 @@ async def _run_scrape_job(
                 else:
                     wave_lead_target = min(max(remaining_quota * 2, 5), 100)
                 _disc_stop = lambda: _cancelled() or len(verified_leads) >= limit
+
+                def _on_disc_progress(wave_found_count: int):
+                    _update_job(job_id, progress={
+                        "phase": "discovering",
+                        "scraped_raw": max(len(scraped_leads_summary), total_domains_found + int(wave_found_count)),
+                        "filtered_count": len(rejected_leads),
+                        "clean_count": len(verified_leads),
+                        "current_lead_count": len(verified_leads),
+                        "target_lead_count": limit,
+                        "discovered_candidates": total_domains_found + int(wave_found_count),
+                    })
+
                 logger.info(f"[HUNT:{job_id}] Discovering [{mode}/{discovery_mode_for_batch}] with queries: {next_queries[:2]} (wave lead target {wave_lead_target})")
                 print(f"[HUNT:{job_id}] 🔍 DISCOVERY [{mode}] queries_run={queries_run} wave_target={wave_lead_target} sample={str(next_queries[0])[:80]}", flush=True)
                 try:
+                    import inspect as _disc_inspect
+                    _disc_sig = _disc_inspect.signature(discovery_agent.discover_candidate_urls)
+                    _supports_prog = (
+                        "on_progress" in _disc_sig.parameters
+                        or any(p.kind == _disc_inspect.Parameter.VAR_KEYWORD for p in _disc_sig.parameters.values())
+                    )
+                    _prog_kw = {"on_progress": _on_disc_progress} if _supports_prog else {}
                     if discovery_mode_for_batch == "google":
                         discovered = await discovery_agent.discover_candidate_urls(
                             queries=next_queries,
@@ -5063,6 +5385,7 @@ async def _run_scrape_job(
                             niche=niche,
                             excluded_domains=tried_domains,
                             is_cancelled=_disc_stop,
+                            **_prog_kw,
                         )
                     else:
                         discovered = await discovery_agent.discover_candidate_urls(
@@ -5077,6 +5400,7 @@ async def _run_scrape_job(
                             state=state_str,
                             linkedin_target_type=linkedin_type,
                             job_title=job_title,
+                            **_prog_kw,
                         )
                 except (MissingSerperApiKeyError, SerperAPIError) as serper_err:
                     err_msg = str(serper_err).strip() or repr(serper_err)
@@ -5355,7 +5679,15 @@ def cancel_scrape_job(job_id: str, current_user: Dict[str, Any] = Depends(get_cu
             if ev is not None:
                 ev.set()
 
-    return {"success": True, "job_id": job_id, "message": "Cancellation signal sent. Hunt stopped immediately."}
+    _prog = job.get("progress") or {}
+    _preserved = int(_prog.get("clean_count") or _prog.get("current_lead_count") or 0)
+    return {
+        "success": True,
+        "job_id": job_id,
+        "preserved_count": _preserved,
+        "clean_count": _preserved,
+        "message": f"Cancellation signal sent. Hunt stopped ({_preserved} verified leads preserved).",
+    }
 
 
 # -------------------------------------------------------------

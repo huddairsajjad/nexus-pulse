@@ -707,9 +707,17 @@ class TemplateManager:
         Interpolates template variables:
           {{company_name}}, {{recipient_email}}, {{niche}}, {{country}}, {{city}}, {{tech_stack}}, {{unsubscribe_link}}
         """
-        clean_niche = (niche or "").strip()
+        raw_niche = (niche or "").strip()
+        # Strip raw search/domain tokens (e.g., "Roofing gmail.com", "site:...", "OR/AND") from rendered email copy
+        clean_niche = re.sub(
+            r'\b(?:site:\S+|inurl:\S+|intitle:\S+|mailto:\S+|gmail\.com|googlemail\.com|outlook\.com|hotmail\.com|yahoo\.com|icloud\.com|OR|AND|NOT)\b',
+            ' ',
+            raw_niche,
+            flags=re.IGNORECASE,
+        )
+        clean_niche = " ".join(re.sub(r'["\(\)\|\*]+', ' ', clean_niche).split()).strip(" ,;-")
         stack_str = ", ".join(tech_stack) if tech_stack else ""
-        _app_base = os.getenv("APP_BASE_URL", os.getenv("RAILWAY_PUBLIC_DOMAIN", os.getenv("RAILWAY_STATIC_URL", "nexus-pulse-production.up.railway.app"))).strip()
+        _app_base = os.getenv("APP_BASE_URL", os.getenv("RENDER_EXTERNAL_URL", "https://nexus-pulse-71dp.onrender.com")).strip()
         if _app_base and not _app_base.startswith("http"):
             _app_base = f"https://{_app_base}"
         _recip_enc = urllib.parse.quote(recipient_email, safe="@")
@@ -798,25 +806,35 @@ class TemplateManager:
         if country_display.upper() in ("UK", "US", "USA", "UAE"):
             country_display = f"the {country_display.upper()}"
 
+        clean_city = (city or "").strip()
+        if clean_city.lower() in ("", "local", "n/a", "none", "global", (country or "").strip().lower(), country_display.lower()):
+            clean_city = ""
+
+        # Collapse "{{city}}, {{country}}" cleanly when city is absent so emails never say "in Local, Texas"
+        subj = subject_tpl
+        body = body_tpl
+        if not clean_city:
+            for _pat in (r"\{\{city\}\}\s*,\s*\{\{country\}\}", r"\{\{city\}\}\s+\{\{country\}\}"):
+                subj = re.sub(_pat, "{{country}}", subj)
+                body = re.sub(_pat, "{{country}}", body)
+
         # Interpolate variables
         replacements = {
             "{{company_name}}": clean_company,
             "{{recipient_email}}": recipient_email,
             "{{niche}}": clean_niche or "Commercial Projects",
             "{{country}}": country_display,
-            "{{city}}": city or "Local",
+            "{{city}}": clean_city or country_display,
             "{{tech_stack}}": stack_str,
             "{{unsubscribe_link}}": unsub_link
         }
 
-        subj = subject_tpl
-        body = body_tpl
         for var, val in replacements.items():
             subj = subj.replace(var, val)
             body = body.replace(var, val)
 
         # Ensure polite, natural 1:1 closing without spam-triggering "reply STOP" footers
-        if not re.search(r"reply\s+['\"]?stop['\"]?|prefer\s+(?:not|i\s+don'?t)|not\s+follow\s+up|opt[- ]?out|unsubscribe", body, re.IGNORECASE):
+        if not re.search(r"reply\s+['\"]?stop['\"]?|prefer\s+(?:not|i\s+don'?t)|not\s+follow\s+up|won'?t\s+follow\s+up|shouldn'?t\s+reach\s+out|isn'?t\s+(?:relevant|a\s+fit)|opt[- ]?out|unsubscribe", body, re.IGNORECASE):
             body += "\n\nLet me know if you'd prefer I not follow up."
 
         # Sanitize spam triggers (normalize excessive '!' and ALL-CAPS subject)
@@ -879,6 +897,15 @@ class TemplateManager:
             (
                 "We are reaching out",
                 ["We are reaching out", "We wanted to connect", "We're writing to you"],
+            ),
+            (
+                "Let me know if you'd prefer I not follow up.",
+                [
+                    "Let me know if you'd prefer I not follow up.",
+                    "If this isn't relevant for your team right now, just let me know.",
+                    "No worries at all if now isn't a fit — just let me know and I won't follow up.",
+                    "Feel free to let me know if I shouldn't reach out again.",
+                ],
             ),
         ]
         # Seed randomness from content hash so each unique lead gets its own variation

@@ -256,10 +256,10 @@ class HumanApprovalGate:
             domain or "",
         )
 
-        # 1. Compliance & Deduplication Guard: Check Pipeline, Sent history, Blacklist & Suppression scoped to this user
+        # 1. Compliance & Deduplication Guard: Check Pipeline, Sent history, Blacklist & Suppression scoped to this user & workspace_mode
         with self.db.get_connection() as conn:
             is_dup_guard, guard_reason = LeadValidationFilter.is_lead_duplicate_or_blacklisted(
-                recipient, conn, domain=domain, owner_username=owner, operator_id=op_id
+                recipient, conn, domain=domain, owner_username=owner, operator_id=op_id, workspace_mode=workspace_mode
             )
             if is_dup_guard:
                 return {
@@ -307,8 +307,8 @@ class HumanApprovalGate:
 
         queue_id = str(uuid.uuid4())
         tracking_id = str(uuid.uuid4())
-        # Use full application base URL so unsubscribe links work outside Railway's proxy
-        _app_base = os.getenv("APP_BASE_URL", os.getenv("RAILWAY_PUBLIC_DOMAIN", os.getenv("RAILWAY_STATIC_URL", "nexus-pulse-production.up.railway.app"))).strip()
+        # Use full application base URL so unsubscribe links work behind Render reverse proxy
+        _app_base = os.getenv("APP_BASE_URL", os.getenv("RENDER_EXTERNAL_URL", "https://nexus-pulse-71dp.onrender.com")).strip()
         if _app_base and not _app_base.startswith("http"):
             _app_base = f"https://{_app_base}"
         _unsub_email = urllib.parse.quote(recipient, safe="")
@@ -1157,7 +1157,7 @@ class HumanApprovalGate:
                 sanitized = self.template_manager.sanitize_content(raw_subj, strip_links_and_html(raw_body))
                 clean_subject = sanitized["subject"]
                 msg_body = sanitized["body"]
-                if not re.search(r"reply\s+['\"]?stop['\"]?|prefer\s+(?:not|i\s+don'?t)|not\s+follow\s+up|opt[- ]?out|unsubscribe", msg_body, re.IGNORECASE):
+                if not re.search(r"reply\s+['\"]?stop['\"]?|prefer\s+(?:not|i\s+don'?t)|not\s+follow\s+up|won'?t\s+follow\s+up|shouldn'?t\s+reach\s+out|isn'?t\s+(?:relevant|a\s+fit)|opt[- ]?out|unsubscribe", msg_body, re.IGNORECASE):
                     msg_body = msg_body.rstrip() + "\n\nLet me know if you'd prefer I not follow up."
                 recip_actual = recip_clean
                 tracking_id = row["tracking_id"] or str(uuid.uuid4())
@@ -1168,34 +1168,39 @@ class HumanApprovalGate:
                 platform_relay_url = os.getenv("OUTBOUND_RELAY_WEBHOOK_URL", "").strip()
                 webhook_secret = os.getenv("GMAIL_WEBHOOK_SECRET", "NEXUS_PULSE_2026")
 
-                # Resolve optional Reply-To failover if primary mailbox's direct IMAP is blocked (e.g. M365 basic auth disabled)
-                smart_reply_to = ""
-                if mb.get("imap_ok") is False and (target_op or target_owner):
-                    try:
-                        sibs = self.rotator.find_fallback_mailboxes(
-                            exclude_ids=[str(mb.get("id") or ""), sender_email],
-                            operator_id=target_op,
-                            owner_username=target_owner,
-                            tenant_id=effective_tid,
-                            workspace_mode=row.get("workspace_mode"),
-                        )
-                        healthy_imap_sib = next((s for s in sibs if s.get("imap_ok") is True and s.get("email_address")), None)
-                        if healthy_imap_sib:
-                            smart_reply_to = healthy_imap_sib["email_address"].strip()
-                    except Exception:
-                        pass
+                # Keep Reply-To strictly aligned with the sending mailbox domain (prevents cross-domain Reply-To spam penalties)
+                import html as _html_mod
+                from email.mime.multipart import MIMEMultipart
 
-                def _build_mime(from_addr: str, disp: str, reply_addr: str) -> tuple[MIMEText, str]:
-                    m = MIMEText(msg_body, "plain", "utf-8")
+                def _plain_to_clean_html(plain_txt: str) -> str:
+                    paras = [p.strip() for p in re.split(r"\n\s*\n", (plain_txt or "").strip()) if p.strip()]
+                    html_paras = [
+                        f'<p style="margin:0 0 12px 0;">{_html_mod.escape(p).replace(chr(10), "<br>")}</p>'
+                        for p in paras
+                    ]
+                    return (
+                        '<div style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,Arial,sans-serif;'
+                        'font-size:14px;line-height:1.55;color:#111827;">'
+                        + "".join(html_paras)
+                        + "</div>"
+                    )
+
+                html_body = _plain_to_clean_html(msg_body)
+
+                def _build_mime(from_addr: str, disp: str, reply_addr: str) -> tuple[Any, str]:
+                    m = MIMEMultipart("alternative")
                     m["From"] = formataddr((disp, from_addr)) if disp else from_addr
-                    r_addr = reply_addr or from_addr
-                    m["Reply-To"] = formataddr((disp, r_addr)) if (disp and r_addr == from_addr) else r_addr
+                    r_addr = from_addr
+                    m["Reply-To"] = formataddr((disp, r_addr)) if disp else r_addr
                     m["To"] = recip_actual
                     m["Subject"] = clean_subject
                     m["Date"] = formatdate(localtime=True)
                     dom_s = from_addr.split("@")[-1] if "@" in from_addr else "gmail.com"
-                    mid = f"<{tracking_id}@{dom_s}>"
+                    clean_tok = re.sub(r"[^a-zA-Z0-9]", "", str(tracking_id or ""))[:10] or uuid.uuid4().hex[:10]
+                    mid = f"<np.{int(time.time())}.{clean_tok}@{dom_s}>"
                     m["Message-ID"] = mid
+                    m.attach(MIMEText(msg_body, "plain", "utf-8"))
+                    m.attach(MIMEText(html_body, "html", "utf-8"))
                     return m, mid
 
                 def _try_webhook(url_wh: str, from_addr: str, disp: str, prov_name: str, reply_addr: str, msg_id: str = "", mb_id_val: str = "", uid_val: str = "") -> tuple[bool, Optional[str]]:
@@ -1205,15 +1210,19 @@ class HumanApprovalGate:
                         "recipient": recip_actual,
                         "subject": clean_subject,
                         "body": msg_body,
+                        "text_body": msg_body,
                         "sender_name": disp or "H.Huddair",
                         "from_name": disp or "H.Huddair",
                         "from_email": from_addr,
-                        "reply_to": reply_addr or from_addr,
+                        "reply_to": from_addr,
                         "message_id": msg_id or "",
                         "mailbox_id": mb_id_val or "",
                         "user_id": uid_val or "",
                         "provider": prov_name,
                     }
+                    # Keep Gmail Apps Script pure plain-text (zero HTML spam footprint); send crisp HTML paragraphs for M365/Custom bridges
+                    if (prov_name or "").strip().lower() not in ("google", "gmail", ""):
+                        payload["html_body"] = html_body
                     try:
                         logger.info(f"[WEBHOOK DISPATCH] Posting to relay for {from_addr} -> {recip_actual}...")
                         resp_json = _send_webhook_request(url_wh, payload, max_retries=2)
@@ -1251,7 +1260,7 @@ class HumanApprovalGate:
                     c_prov = (cand_mb.get("provider") or "google").strip().lower()
                     if c_prov == "gmail":
                         c_prov = "google"
-                    c_reply_to = smart_reply_to or c_sender
+                    c_reply_to = c_sender
                     c_msg, c_mid = _build_mime(c_sender, c_disp, c_reply_to)
                     c_wh_err: Optional[str] = None
 
